@@ -334,9 +334,10 @@ with Podman passed all six live TLS cases and both SSH-over-TLS cases on
 disposable PostgreSQL and MySQL fixtures.
 
 The `7c248df` release artifact was built inside Ubuntu 24.04 from the same
-product source as the signed PR head. Its Debian package declared
-`libc6 >= 2.39`. In a second clean Ubuntu 24.04 container, apt install
-and remove passed, the installed binary matched the release artifact,
+product tree as the candidate containing the multiline-grid crash fix.
+Its Debian package declared `libc6 >= 2.39`. In a second clean Ubuntu
+24.04 container, apt install and remove passed, the installed binary
+matched the release artifact,
 the desktop launcher existed, and `ldd` found every linked library.
 Package SHA-256 was
 `23e7a07a81a58dd45f638ec0bbe57dfc5bb384ffbe69cfec6a0829a207823a77`.
@@ -2328,9 +2329,10 @@ gives 23 required IDs. Each has a matching entry in the desktop index.
 | Pass (16) | C02, C04, B02, B03, G01, G02, G03, S01, T03, X01, X03, X05, X06, L01, L02, L04 |
 | Fail (7) | B01, S05, S06, T02, X02, X04, L03 |
 
-The current PR's crate sources, Cargo inputs, resources and packaging
-scripts match the tested product tree at `4197887`. The seven failures
-below still require a corrected candidate. The engine and app CI jobs
+The tested candidate included the grid-crash fix at `4197887`, which
+merged to `main` in [PR #30](https://github.com/Matrix-I/fastdb/pull/30)
+at `6ca6156`. The results below apply to that tested candidate. The seven
+failures still require a corrected candidate. The engine and app CI jobs
 cover automated checks. The runbook also requires the desktop outcomes
 above, including GUI entry points and native read-back.
 
@@ -2383,6 +2385,10 @@ The phase checks and standalone provider fixtures have separate results.
 
 ## Open acceptance cases
 
+Product fixes and acceptance retests remain open, including the
+MySQL-to-SQLite BLOB fidelity failure. Linux P0-05 remains failed until
+all seven required cases pass on a corrected candidate.
+
 | Scope | Remaining work or prerequisite |
 | --- | --- |
 | Linux P0-05 | Retest B01, S05, S06, T02, X02, X04 and L03 on a fixed candidate. The crash fix is already present in this package. B01 still clips the second line, and X04 still records BLOB fidelity and cleanup failures. |
@@ -2403,7 +2409,6 @@ The phase checks and standalone provider fixtures have separate results.
 
 The candidate package SHA-256 is
 `23e7a07a81a58dd45f638ec0bbe57dfc5bb384ffbe69cfec6a0829a207823a77`.
-Comparing the current tracked tree directly to `7c248df` finds only
-acceptance-documentation differences.
+This hash identifies the tested Linux package.
 Local links and anchors in the two plans, both reports and the native-tool checklist were checked
 along with `git diff --check` and `cargo fmt --all -- --check`.
