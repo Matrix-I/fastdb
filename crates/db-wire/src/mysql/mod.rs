@@ -372,7 +372,21 @@ impl MySqlDriver {
             .as_ref()
             .map(|cols| {
                 cols.iter()
-                    .map(|c| ColumnMeta::new(c.name_str().to_string(), mysql_column_data_type(c)))
+                    .map(|c| {
+                        let data_type = mysql_column_data_type(c);
+                        let meta = ColumnMeta::new(c.name_str().to_string(), data_type);
+                        if data_type != DataType::Bytea {
+                            return meta;
+                        }
+                        use mysql_async::consts::ColumnType;
+                        match c.column_type() {
+                            ColumnType::MYSQL_TYPE_TINY_BLOB => meta.with_raw_type("tinyblob"),
+                            ColumnType::MYSQL_TYPE_MEDIUM_BLOB => meta.with_raw_type("mediumblob"),
+                            ColumnType::MYSQL_TYPE_LONG_BLOB => meta.with_raw_type("longblob"),
+                            ColumnType::MYSQL_TYPE_BLOB => meta.with_raw_type("blob"),
+                            _ => meta,
+                        }
+                    })
                     .collect()
             })
             .unwrap_or_default();
