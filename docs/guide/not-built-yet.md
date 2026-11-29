@@ -16,7 +16,7 @@
 
 - **Navigator session restore acceptance.** Manual verification of the hidden state and visible width after relaunch is pending.
 
-- **Navigator search acceptance.** The single search field, mode menu, tooltips and mode-specific results are implemented; manual acceptance of connection, schema/object, saved-file filtering and selection remains pending. Retest the **Browse catalog objects…** row and the Enter shortcut with a connected PostgreSQL profile.
+- **Navigator search acceptance.** The single search field, mode menu, tooltips and mode-specific results are implemented; manual acceptance of connection, schema/object, saved-file filtering and selection remains pending. Retest the **Browse catalog objects…** row and the Enter shortcut with a connected PostgreSQL profile. Retest **Reveal active object** with a search that hides the target and from a tab owned by another connection.
 
 - **Scoped database search.** The Connections panel omits definition search and multi-table data search. Search table data is available from the open table’s footer.
 
