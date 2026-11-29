@@ -135,6 +135,13 @@ catalog output, including quoted identifiers and partitions):
 FASTDB_TEST_PG_PORT=5432 cargo test -p db-wire --test postgres_test test_postgres_ddl_round_trip
 ```
 
+On Unix, this regression test uses a local socket listener to verify that the
+PostgreSQL driver reaches the discovered socket on the configured port.
+
+```bash
+cargo test -p db-wire --lib postgres_connects_to_discovered_socket_on_the_configured_port
+```
+
 Run the metadata integration test against a disposable database with schema/table
 creation privileges:
 
