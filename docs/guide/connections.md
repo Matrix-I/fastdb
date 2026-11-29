@@ -8,7 +8,7 @@ do not imply that a deferred provider is enabled in the desktop app.
 
 - **PostgreSQL** (`tokio-postgres`), **MySQL / MariaDB** (`mysql_async`) and **SQLite** (`rusqlite`, bundled). MariaDB has its own provider preset, saved identity and MySQL-compatible SQL handling.
 - **Db2 for LUW**, **Oracle** and **SQL Server** support connections, SQL execution and streamed results through installed vendor ODBC drivers. The driver manager is bundled. See [provider setup and live tests](../PROVIDERS.md).
-- TCP, or automatic local **Unix domain socket** discovery for PostgreSQL (`/tmp/.s.PGSQL.*`, `/var/run/postgresql`, `/run/postgresql`) and MySQL.
+- TCP, or automatic local **Unix domain socket** discovery for PostgreSQL and MySQL. For PostgreSQL, FastDB looks for `.s.PGSQL.<port>` using the port in the profile. It checks `/tmp`, `/var/run/postgresql`, and `/run/postgresql`.
 - Saved connections with create / edit / delete / test, plus quick presets per driver.
 - **TLS for PostgreSQL and MySQL**: enable TLS in the connection dialog to require encryption and verify the server certificate and hostname. Leave the root CA path empty for system trust, or supply a PEM/DER root CA certificate for a private CA. TLS uses TCP even when Unix socket discovery is enabled. Existing connections default to TLS disabled.
 - Saved connection passwords use the OS keychain (macOS Keychain / Linux Secret Service). Existing plaintext passwords migrate automatically after successful keychain storage; config files retain only credential references. Save failures are shown in the workspace with a retry action. Missing credentials at startup are logged without a persistent workspace banner.

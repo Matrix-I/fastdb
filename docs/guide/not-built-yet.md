@@ -57,6 +57,8 @@ The [audited roadmap](../ROADMAP.md) separates working paths, partial features, 
 
 - **Result tab close acceptance.** Each script result tab has a × button; closing results and selecting the adjacent result have automated coverage. Manual desktop acceptance remains pending.
 
+- **PostgreSQL Unix socket acceptance.** Retest desktop Test Connection and Connect with a local PostgreSQL server on a non-default port, then enable TLS and verify TCP transport.
+
 - **Two-step connection dialog acceptance.** Database selection and tabbed configuration share a fixed-size frame with no scrolling form; manual desktop acceptance of spacing, all tab contents and footer visibility remains pending.
 
 - **Execute boundary acceptance.** Automatic whole-script syntax warnings are disabled. Selected SQL and caret-based statement boundaries have automated coverage; manual desktop acceptance remains pending.

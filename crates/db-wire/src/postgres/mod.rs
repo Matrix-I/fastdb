@@ -242,9 +242,10 @@ impl PostgresDriver {
             None
         };
 
-        if let Some(socket_path) = unix_socket {
+        if let Some(socket_dir) = unix_socket.as_deref().and_then(std::path::Path::parent) {
             info!("Connecting to PostgreSQL via Unix domain socket");
-            pg_config.host_path(socket_path);
+            // tokio-postgres joins the socket directory with .s.PGSQL.<port>.
+            pg_config.host_path(socket_dir).port(config.port);
         } else {
             info!("Connecting to PostgreSQL via TCP");
             pg_config.host(&config.host);
@@ -913,6 +914,59 @@ async fn stream_client(
 mod tests {
     use super::*;
     use mem_engine::DataType;
+
+    #[cfg(unix)]
+    #[test]
+    fn postgres_connects_to_discovered_socket_on_the_configured_port() {
+        use std::io::ErrorKind;
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::os::unix::net::UnixListener;
+        use std::time::Duration;
+
+        let (_tcp, port, listener, _socket_file) = (0..8)
+            .find_map(|_| {
+                let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let port = tcp.local_addr().unwrap().port();
+                if port == 5432 {
+                    return None;
+                }
+                let path = format!("/tmp/.s.PGSQL.{port}");
+                match UnixListener::bind(&path) {
+                    Ok(listener) => {
+                        let socket_file = tempfile::TempPath::try_from_path(path).unwrap();
+                        Some((tcp, port, listener, socket_file))
+                    }
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => None,
+                    Err(error) => panic!("could not bind the PostgreSQL test socket: {error}"),
+                }
+            })
+            .expect("could not reserve a PostgreSQL test socket");
+        listener.set_nonblocking(true).unwrap();
+        let config = ConnectionConfig {
+            port,
+            connect_timeout: Duration::from_secs(3),
+            ..ConnectionConfig::default()
+        };
+
+        crate::get_runtime().block_on(async {
+            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+            let accept = async {
+                let (stream, _) = listener.accept().await?;
+                // This fixture verifies transport selection. A real server handles authentication.
+                drop(stream);
+                Ok::<_, std::io::Error>(())
+            };
+            let (accepted, connection) = tokio::join!(
+                tokio::time::timeout(config.connect_timeout, accept),
+                PostgresDriver::connect_with_task(config),
+            );
+            assert!(
+                matches!(accepted, Ok(Ok(()))),
+                "PostgreSQL did not reach the selected Unix socket on port {port}: {:#}",
+                connection.expect_err("the fixture does not speak PostgreSQL")
+            );
+        });
+    }
 
     #[test]
     fn test_info_schema_column_mapping() {
