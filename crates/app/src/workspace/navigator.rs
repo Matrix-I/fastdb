@@ -30,6 +30,7 @@ impl Workspace {
                     .child("Connections"),
             )
             .child(self.render_navigator_filter(cx))
+            .children(self.render_navigator_catalog_browser_row(cx))
             .when(self.active_reveal_target().is_some(), |panel| {
                 panel.child(script_tools::tool("Reveal active object").on_click(
                     cx.listener(|this, _, window, cx| this.reveal_active_object(window, cx)),

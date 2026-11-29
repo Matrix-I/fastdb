@@ -57,6 +57,12 @@ impl Default for NavigatorFilter {
 }
 
 impl NavigatorFilter {
+    fn shows_catalog_browser_row(&self, connected: bool) -> bool {
+        connected
+            && self.mode == NavigatorFilterMode::TablesAndObjects
+            && self.query.trim().is_empty()
+    }
+
     fn accepts_keyboard_input(&self, session_monitor_open: bool) -> bool {
         !session_monitor_open && (self.menu_open || self.field_focused)
     }
@@ -543,6 +549,22 @@ impl Workspace {
         row
     }
 
+    pub(super) fn render_navigator_catalog_browser_row(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        self.navigator_filter
+            .shows_catalog_browser_row(self.connections.active().driver.is_some())
+            .then(|| {
+                search_result_row("Catalog", "Browse catalog objects…", &self.theme).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.navigator_filter.field_focused = false;
+                        this.open_object_browser(cx);
+                    }),
+                )
+            })
+    }
+
     pub(super) fn render_navigator_filter_results(
         &self,
         cx: &mut Context<Self>,
@@ -650,16 +672,6 @@ impl Workspace {
                 }
             }
             NavigatorFilterMode::TablesAndObjects => {
-                if query.is_empty() && self.connections.active().driver.is_some() {
-                    results = results.child(
-                        search_result_row("Catalog", "Browse catalog objects…", theme).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.navigator_filter.field_focused = false;
-                                this.open_object_browser(cx);
-                            }),
-                        ),
-                    );
-                }
                 let Some(connection_id) = self.connections.active_connection_id.clone() else {
                     return results
                         .child(search_empty_message(query, "Connect to a database first"));
@@ -791,6 +803,25 @@ mod tests {
             };
             assert!(filter.accepts_keyboard_input(false));
             assert!(!filter.accepts_keyboard_input(true));
+        }
+    }
+
+    #[test]
+    fn browse_row_appears_for_a_connected_empty_tables_filter() {
+        for mode in NavigatorFilterMode::ALL {
+            for (query, is_empty) in [("", true), ("  ", true), ("orders", false)] {
+                let filter = NavigatorFilter {
+                    mode,
+                    query: query.into(),
+                    ..NavigatorFilter::default()
+                };
+                assert_eq!(
+                    filter.shows_catalog_browser_row(true),
+                    mode == NavigatorFilterMode::TablesAndObjects && is_empty,
+                    "{mode:?}, query {query:?}"
+                );
+                assert!(!filter.shows_catalog_browser_row(false));
+            }
         }
     }
 
