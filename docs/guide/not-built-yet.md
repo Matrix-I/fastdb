@@ -14,6 +14,8 @@
 
 - **Navigator context menu acceptance.** Manual verification of menu placement, node-specific actions and metadata refresh is pending. PostgreSQL schema and database deletion dialogs also await desktop acceptance.
 
+- **Navigator session restore acceptance.** Manual verification of the hidden state and visible width after relaunch is pending.
+
 - **Navigator search acceptance.** The single search field, mode menu, tooltips and mode-specific results are implemented; manual acceptance of connection, schema/object, saved-file filtering and selection remains pending.
 
 - **Scoped database search.** The Connections panel omits definition search and multi-table data search. Search table data is available from the open table’s footer.
