@@ -279,6 +279,146 @@ fn mysql_transfer_batch_roundtrips_and_rolls_back() {
 }
 
 #[test]
+fn mysql_to_sqlite_transfer_preserves_blob_bytes() {
+    use db_wire::transfer::import::run_table_transfer;
+
+    let Some(config) = config(DbDriverKind::MySql, "MYSQL", "fastdb_test", "root") else {
+        return;
+    };
+    db_wire::get_runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let source = Arc::new(db_wire::MySqlDriver::new(config));
+            let table = format!("fastdb_blob_transfer_{}", uuid::Uuid::new_v4().simple());
+            source
+                .execute_schema_ddl(&format!(
+                    "CREATE TABLE {table} (id INT PRIMARY KEY, payload BLOB)"
+                ))
+                .await?;
+            let result: Result<()> = async {
+                source
+                    .execute_schema_ddl(&format!(
+                        "INSERT INTO {table} VALUES (1, X'5C7834313432'), (2, X'414243'), \
+                         (3, X''), (4, X'E99BAA'), (5, X'00FF'), (6, NULL)"
+                    ))
+                    .await?;
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("target.sqlite");
+                let native = rusqlite::Connection::open(&path)?;
+                native.execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, payload BLOB, \
+                     auto_text TEXT, explicit_text TEXT)",
+                )?;
+                let dest = Arc::new(db_wire::SqliteDriver::new(ConnectionConfig {
+                    driver: DbDriverKind::Sqlite,
+                    database: path.to_str().unwrap().into(),
+                    ..Default::default()
+                })?);
+                for (predicate, include_text, expected) in [
+                    ("id = 1", true, vec![Some(b"\\x4142".to_vec())]),
+                    (
+                        "id > 1",
+                        false,
+                        vec![
+                            Some(b"ABC".to_vec()),
+                            Some(vec![]),
+                            Some("雪".as_bytes().to_vec()),
+                            Some(vec![0, 255]),
+                            None,
+                        ],
+                    ),
+                ] {
+                    let outcome = run_table_transfer(
+                        source.clone(),
+                        format!("SELECT id, payload FROM {table} WHERE {predicate}"),
+                        dest.clone(),
+                        blob_transfer_settings(dest.as_ref(), include_text).await?,
+                        Arc::default(),
+                    )
+                    .await;
+                    ensure!(
+                        outcome.error.is_none() && outcome.cleanup_error.is_none(),
+                        "{outcome:?}"
+                    );
+                    ensure!(
+                        outcome.progress.committed == expected.len() as u64,
+                        "{outcome:?}"
+                    );
+                    let actual = native
+                        .prepare(&format!(
+                            "SELECT payload FROM items WHERE {predicate} ORDER BY id"
+                        ))?
+                        .query_map([], |row| row.get::<_, Option<Vec<u8>>>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    ensure!(
+                        actual == expected,
+                        "SQLite read-back for {predicate}: expected {expected:?}, got {actual:?}"
+                    );
+                }
+                let expected_text = "\\x4142";
+                let text: (String, String) = native.query_row(
+                    "SELECT auto_text, explicit_text FROM items WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                ensure!(
+                    text.0 == expected_text && text.1 == expected_text,
+                    "Text changed: {text:?}"
+                );
+                Ok(())
+            }
+            .await;
+            source
+                .execute_schema_ddl(&format!("DROP TABLE {table}"))
+                .await?;
+            result
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    });
+}
+
+async fn blob_transfer_settings(
+    dest: &dyn DatabaseDriver,
+    include_text: bool,
+) -> Result<db_wire::transfer::import::ImportSettings> {
+    use db_wire::transfer::{
+        import::{CommitPolicy, ImportSettings},
+        mapping::{ColumnMapping, Conversion, Mapping},
+    };
+
+    let columns = dest.list_columns("main", "items").await?;
+    Ok(ImportSettings {
+        schema: "main".into(),
+        table: "items".into(),
+        expected_object_id: None,
+        csv: Default::default(),
+        mapping: Mapping::new(
+            2,
+            columns
+                .into_iter()
+                .filter_map(|target| {
+                    let (source, conversion) = match target.name.as_str() {
+                        "id" => (0, Conversion::Auto),
+                        "payload" => (1, Conversion::Auto),
+                        "auto_text" if include_text => (1, Conversion::Auto),
+                        "explicit_text" if include_text => (1, Conversion::Text),
+                        _ => return None,
+                    };
+                    Some(ColumnMapping {
+                        source,
+                        target,
+                        conversion,
+                    })
+                })
+                .collect(),
+        )?,
+        commit: CommitPolicy::Atomic,
+        skip_invalid_values: false,
+    })
+}
+
+#[test]
 fn postgres_transfer_preserves_native_types_and_rejects_nul_without_truncating() {
     let Some(config) = config(DbDriverKind::Postgres, "PG", "postgres", "postgres") else {
         return;

@@ -5,7 +5,7 @@ use super::{
     mapping::{Mapping, Value},
     preview::csv_values,
 };
-use crate::{DatabaseDriver, script::ScriptSession};
+use crate::{DataType, DatabaseDriver, script::ScriptSession};
 use anyhow::{Result, anyhow, ensure};
 use std::{io::Read, sync::Arc, time::Duration};
 use tokio::sync::watch;
@@ -38,7 +38,41 @@ impl<T: AsRef<[u8]> + Send> CsvSource for std::io::Cursor<T> {
     }
 }
 
-type Record = Result<Option<(u64, Vec<Value>)>>;
+type Record = Result<Option<InputRecord>>;
+
+struct InputRecord {
+    number: u64,
+    fields: Vec<Value>,
+    native_blob_columns: Option<Arc<[bool]>>,
+}
+
+struct TransferSource {
+    pager: Arc<mem_engine::QueryResultPager>,
+    native_blob_columns: Option<Arc<[bool]>>,
+}
+
+impl TransferSource {
+    fn new(pager: Arc<mem_engine::QueryResultPager>) -> Self {
+        let native_blob_columns: Vec<_> = pager
+            .columns
+            .iter()
+            .map(|column| {
+                // MySQL streams native BLOB bytes. PostgreSQL and ODBC stream hex text.
+                column.data_type == DataType::Bytea
+                    && matches!(
+                        column.raw_type.as_deref(),
+                        Some("tinyblob" | "blob" | "mediumblob" | "longblob")
+                    )
+            })
+            .collect();
+        Self {
+            pager,
+            native_blob_columns: native_blob_columns
+                .contains(&true)
+                .then(|| native_blob_columns.into()),
+        }
+    }
+}
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,34 +194,39 @@ pub async fn run_table_transfer(
 }
 
 async fn drain_stream_rows(
-    pager: &Option<Arc<mem_engine::QueryResultPager>>,
+    source: Option<&TransferSource>,
     total_rows: u64,
     read_rows: &mut u64,
     record_num: &mut u64,
     cancel: &ImportControl,
     sender: &flume::Sender<Record>,
 ) -> Result<()> {
-    if let Some(p) = pager {
-        let num_cols = p.num_cols() as usize;
+    if let Some(source) = source {
+        let pager = &source.pager;
+        let num_cols = usize::from(pager.num_cols());
         while *read_rows < total_rows {
             if *cancel.cancel.borrow() {
                 break;
             }
             *record_num += 1;
-            let mut values = Vec::with_capacity(num_cols);
-            for c in 0..num_cols {
-                let val = match p.get_cell(*read_rows, c) {
+            let mut fields = Vec::with_capacity(num_cols);
+            for column in 0..num_cols {
+                let val = match pager.get_cell(*read_rows, column) {
                     None => Value::Null,
                     Some(bytes) => match String::from_utf8(bytes) {
                         Ok(s) => Value::Text(s),
                         Err(e) => Value::Binary(e.into_bytes()),
                     },
                 };
-                values.push(val);
+                fields.push(val);
             }
             *read_rows += 1;
             if sender
-                .send_async(Ok(Some((*record_num, values))))
+                .send_async(Ok(Some(InputRecord {
+                    number: *record_num,
+                    fields,
+                    native_blob_columns: source.native_blob_columns.clone(),
+                })))
                 .await
                 .is_err()
             {
@@ -227,7 +266,7 @@ async fn run_transfer(
             let source_sql = source_sql.clone();
             async move { source_driver.execute_streaming(&source_sql, event_tx).await }
         });
-        let mut pager: Option<Arc<mem_engine::QueryResultPager>> = None;
+        let mut source = None;
         let mut read_rows: u64 = 0;
         let mut record_num: u64 = 0;
         while let Ok(event) = event_rx.recv_async().await {
@@ -236,12 +275,12 @@ async fn run_transfer(
                 break;
             }
             match event {
-                crate::StreamEvent::SchemaReady(p) => {
-                    pager = Some(p);
+                crate::StreamEvent::SchemaReady(pager) => {
+                    source = Some(TransferSource::new(pager));
                 }
                 crate::StreamEvent::PageAppended { total_rows } => {
                     drain_stream_rows(
-                        &pager,
+                        source.as_ref(),
                         total_rows,
                         &mut read_rows,
                         &mut record_num,
@@ -252,7 +291,7 @@ async fn run_transfer(
                 }
                 crate::StreamEvent::Completed { total_rows, .. } => {
                     drain_stream_rows(
-                        &pager,
+                        source.as_ref(),
                         total_rows,
                         &mut read_rows,
                         &mut record_num,
@@ -331,7 +370,11 @@ async fn run_import(
             let mut csv = CsvReader::new(input, options)?;
             while let Some(fields) = csv.next_record()? {
                 if sender
-                    .send(Ok(Some((csv.record_number(), csv_values(fields)))))
+                    .send(Ok(Some(InputRecord {
+                        number: csv.record_number(),
+                        fields: csv_values(fields),
+                        native_blob_columns: None,
+                    })))
                     .is_err()
                 {
                     return Ok(());
@@ -401,15 +444,18 @@ async fn import(
     loop {
         let next = control.step(async { records.recv_async().await? }).await?;
         let finished = next.is_none();
-        let converted = if let Some((record, fields)) = next {
+        let converted = if let Some(record) = next {
             outcome.progress.processed += 1;
-            match settings.mapping.convert(&fields) {
+            match settings.mapping.convert_record(
+                &record.fields,
+                record.native_blob_columns.as_deref().unwrap_or_default(),
+            ) {
                 Ok(row) => Some(row),
                 Err(_) if settings.skip_invalid_values => {
                     outcome.progress.rejected += 1;
                     None
                 }
-                Err(error) => return Err(error.context(format!("CSV record {record}"))),
+                Err(error) => return Err(error.context(format!("CSV record {}", record.number))),
             }
         } else {
             None

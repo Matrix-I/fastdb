@@ -102,6 +102,14 @@ impl Mapping {
 
     /// Unmapped destination columns are omitted, so native defaults remain native.
     pub fn convert(&self, row: &[Value]) -> Result<Vec<Value>> {
+        self.convert_record(row, &[])
+    }
+
+    pub(super) fn convert_record(
+        &self,
+        row: &[Value],
+        native_blob_columns: &[bool],
+    ) -> Result<Vec<Value>> {
         ensure!(
             row.len() == self.source_width,
             "Source row width does not match the mapping"
@@ -118,10 +126,15 @@ impl Mapping {
         let mut output = Vec::with_capacity(self.columns.len());
         let mut bytes = 0usize;
         for column in &self.columns {
-            let value = convert_value(&row[column.source], column).map_err(|error| {
-                let message = format!("Column {}: {error}", column.target.name);
-                error.context(message)
-            })?;
+            let native_blob = native_blob_columns
+                .get(column.source)
+                .copied()
+                .unwrap_or(false);
+            let value =
+                convert_value(&row[column.source], column, native_blob).map_err(|error| {
+                    let message = format!("Column {}: {error}", column.target.name);
+                    error.context(message)
+                })?;
             ensure!(
                 value.byte_len() <= MAX_FIELD_BYTES,
                 "Converted field exceeds 256 KiB"
@@ -150,7 +163,7 @@ fn automatic(kind: DataType) -> Conversion {
         _ => Conversion::Text,
     }
 }
-fn convert_value(value: &Value, column: &ColumnMapping) -> Result<Value> {
+fn convert_value(value: &Value, column: &ColumnMapping, native_blob: bool) -> Result<Value> {
     if *value == Value::Null {
         ensure!(
             column.target.nullable || column.target.generates_key_on_null,
@@ -194,6 +207,8 @@ fn convert_value(value: &Value, column: &ColumnMapping) -> Result<Value> {
     let valid = match conversion {
         Conversion::Auto => unreachable!("Automatic conversion resolved above"),
         Conversion::Text => true,
+        // A native BLOB can also be valid UTF-8. Preserve its bytes for binary mappings.
+        Conversion::BinaryHex if native_blob => return Ok(Value::Binary(text.as_bytes().to_vec())),
         Conversion::BinaryHex => return Ok(Value::Binary(crate::value::parse_hex(text)?)),
         Conversion::Integer => integer(text, &column.target),
         Conversion::Decimal => decimal(text),

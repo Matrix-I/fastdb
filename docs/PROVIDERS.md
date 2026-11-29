@@ -299,6 +299,13 @@ checks that an independent connection can write the same primary key after
 the session closes. SQLite also reopens the file and reads committed data.
 See the [workflow matrix](WORKFLOW_ACCEPTANCE.md) for pending desktop cases.
 
+With `FASTDB_TEST_MYSQL_PORT` set, `cargo test -p db-wire --test
+transfer_batch_test mysql_to_sqlite_transfer_preserves_blob_bytes` transfers
+MySQL BLOBs to a temporary SQLite file and reads them back through an independent
+SQLite connection. It checks empty values, ASCII, multibyte UTF-8, invalid
+UTF-8, hex-looking bytes and SQL NULL. It also verifies the existing UTF-8
+conversion when a source BLOB maps to both binary and text columns.
+
 ### Workflow acceptance (2026-11-09)
 
 `FASTDB_TEST_PG_PORT=… FASTDB_TEST_MYSQL_PORT=… cargo test -p db-wire --test
