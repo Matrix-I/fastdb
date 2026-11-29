@@ -11,6 +11,8 @@ use db_wire::{
         },
     },
 };
+use futures::channel::oneshot;
+use std::path::PathBuf;
 
 /// Matching destination tables are capped so the picker stays cheap to render.
 pub(super) const DESTINATION_LIMIT: usize = 100;
@@ -112,6 +114,7 @@ pub struct ImportModal {
     pub status: Option<String>,
     pub error: Option<String>,
     pub control: Option<Arc<ImportControl>>,
+    csv_picker_task: Option<Task<()>>,
 }
 
 impl ImportModal {
@@ -138,6 +141,7 @@ impl ImportModal {
             status: None,
             error: None,
             control: None,
+            csv_picker_task: None,
         }
     }
 
@@ -223,6 +227,25 @@ impl ImportModal {
                 false
             }
             None => true,
+        }
+    }
+
+    fn finish_csv_picker(
+        &mut self,
+        outcome: Result<anyhow::Result<Option<Vec<PathBuf>>>, oneshot::Canceled>,
+    ) {
+        self.csv_picker_task = None;
+        if self.is_running {
+            return;
+        }
+        match outcome {
+            Ok(Ok(paths)) => {
+                if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
+                    self.load_file(path.display().to_string());
+                }
+            }
+            Ok(Err(error)) => self.error = Some(format!("Cannot open CSV file picker: {error}")),
+            Err(_) => self.error = Some("The CSV file picker closed unexpectedly.".into()),
         }
     }
 
@@ -384,6 +407,31 @@ impl Workspace {
             columns,
             relation,
         })
+    }
+
+    pub(super) fn browse_csv_file(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.import_modal else {
+            return;
+        };
+        if modal.is_running || modal.csv_picker_task.is_some() || modal.is_transfer() {
+            return;
+        }
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select CSV File".into()),
+        });
+        // The modal owns the task so a dismissed picker cannot update a reopened import.
+        modal.csv_picker_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = dialog.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(modal) = &mut this.import_modal {
+                    modal.finish_csv_picker(outcome);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(super) fn open_import_modal(
@@ -728,6 +776,43 @@ mod tests {
         assert!(modal.error.is_some());
         assert!(csv(&mut modal).preview_rows.is_empty());
         assert_eq!(modal.mapping.sources, vec!["id", "NAME", "score"]);
+    }
+
+    #[test]
+    fn csv_picker_errors_preserve_the_selection_and_allow_retry() {
+        let original_dir = tempfile::tempdir().unwrap();
+        let original = csv_file(&original_dir, b"id,name\n1,alice\n");
+        let mut modal = ImportModal::csv(destination());
+        modal.finish_csv_picker(Ok(Ok(Some(vec![original.clone().into()]))));
+        assert_eq!(csv(&mut modal).preview_rows[0], vec!["1", "alice"]);
+
+        modal.finish_csv_picker(Ok(Err(anyhow::anyhow!("Desktop portal unavailable"))));
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("Cannot open CSV file picker: Desktop portal unavailable")
+        );
+        assert_eq!(csv(&mut modal).file_path, original);
+        assert_eq!(csv(&mut modal).preview_rows[0], vec!["1", "alice"]);
+
+        modal.finish_csv_picker(Err(futures::channel::oneshot::Canceled));
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("The CSV file picker closed unexpectedly.")
+        );
+        assert_eq!(csv(&mut modal).file_path, original);
+
+        let replacement_dir = tempfile::tempdir().unwrap();
+        let replacement = csv_file(&replacement_dir, b"id,name\n2,bob\n");
+        modal.finish_csv_picker(Ok(Ok(Some(vec![replacement.clone().into()]))));
+        assert!(modal.error.is_none());
+        assert_eq!(csv(&mut modal).file_path, replacement);
+        assert_eq!(csv(&mut modal).preview_rows[0], vec!["2", "bob"]);
+
+        for canceled in [None, Some(Vec::new())] {
+            modal.finish_csv_picker(Ok(Ok(canceled)));
+            assert!(modal.error.is_none());
+            assert_eq!(csv(&mut modal).file_path, replacement);
+        }
     }
 
     #[test]

@@ -131,32 +131,9 @@ impl Workspace {
                     })
                     .child(display),
             )
-            .child(tool("Browse…").on_click(cx.listener(|this, _, _, cx| {
-                if this.import_modal.as_ref().is_some_and(|m| m.is_running) {
-                    return;
-                }
-                let dialog = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: Some("Select CSV File".into()),
-                });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Ok(Some(paths))) = dialog.await
-                        && let Some(path) = paths.into_iter().next()
-                    {
-                        let _ = this.update(cx, |this, cx| {
-                            if let Some(modal) = &mut this.import_modal
-                                && !modal.is_running
-                            {
-                                modal.load_file(path.display().to_string());
-                                cx.notify();
-                            }
-                        });
-                    }
-                })
-                .detach();
-            })));
+            .child(
+                tool("Browse…").on_click(cx.listener(|this, _, _, cx| this.browse_csv_file(cx))),
+            );
 
         let mut format_row = div().flex().flex_wrap().items_center().gap_1();
         for (label, delim) in [
