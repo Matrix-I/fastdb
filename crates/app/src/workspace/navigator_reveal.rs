@@ -37,9 +37,16 @@ impl Workspace {
         let Some((owner, relation)) = self.active_reveal_target() else {
             return;
         };
-        if !self.activate_live_connection(&owner, cx) {
+        if self.connections.active_connection_id.as_deref() != Some(owner.as_str())
+            && !self.activate_live_connection(&owner, cx)
+        {
             return;
         }
+        self.navigator_filter.ensure_relation_visible(
+            &owner,
+            self.connections.active().metadata_generation,
+            &relation,
+        );
         reveal_relation(self.connections.navigator_mut(), &relation);
         self.layout.focus_data = false;
         let anchor = self.navigator_anchor.clone();

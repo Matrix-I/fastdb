@@ -66,6 +66,47 @@ impl NavigatorFilter {
     fn accepts_keyboard_input(&self, session_monitor_open: bool) -> bool {
         !session_monitor_open && (self.menu_open || self.field_focused)
     }
+
+    fn has_relation_hit(&self, schema: &str, name: &str) -> bool {
+        self.relations
+            .iter()
+            .any(|hit| hit.schema == schema && hit.name == name)
+    }
+
+    pub(super) fn ensure_relation_visible(
+        &mut self,
+        owner: &str,
+        generation: u64,
+        relation: &TableSummary,
+    ) {
+        if self.query.trim().is_empty()
+            || (self.mode == NavigatorFilterMode::TablesAndObjects
+                && self.relations_owner.as_deref() == Some(owner)
+                && self.relations_generation == Some(generation)
+                && self.has_relation_hit(&relation.schema, &relation.name))
+        {
+            return;
+        }
+
+        self.history.record(
+            (std::mem::take(&mut self.query), self.caret),
+            ui_core::history::EditKind::Other,
+        );
+        self.caret = 0;
+        self.anchor = None;
+
+        // Invalidate pending results before the next search can reuse this filter.
+        self.files_task = None;
+        self.files_request = self.files_request.wrapping_add(1);
+        self.files_loading = false;
+        self.files.clear();
+        self.relations_task = None;
+        self.relations_request = self.relations_request.wrapping_add(1);
+        self.relations_loading = false;
+        self.relations.clear();
+        self.relations_owner = None;
+        self.relations_generation = None;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -196,11 +237,7 @@ impl Workspace {
 
     pub(super) fn navigator_relation_matches(&self, schema: &str, name: &str) -> bool {
         !self.navigator_relation_filter_active()
-            || self
-                .navigator_filter
-                .relations
-                .iter()
-                .any(|hit| hit.schema == schema && hit.name == name)
+            || self.navigator_filter.has_relation_hit(schema, name)
     }
 
     fn set_navigator_filter_mode(&mut self, mode: NavigatorFilterMode, cx: &mut Context<Self>) {
@@ -789,8 +826,8 @@ fn search_empty_message(query: &str, message: &str) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        NavigatorFilter, NavigatorFilterMode, active_database_name, matches_text,
-        relation_snapshot_is_current,
+        NavigatorFilter, NavigatorFilterMode, RelationHit, TableSummary, active_database_name,
+        matches_text, relation_snapshot_is_current,
     };
 
     #[test]
@@ -856,6 +893,61 @@ mod tests {
             active_database_name(connections.iter().copied(), Some("missing")),
             ""
         );
+    }
+
+    #[test]
+    fn reveal_keeps_only_filters_with_a_current_hit_for_the_target() {
+        use NavigatorFilterMode::{CatalogsAndSchemas, Connections, Files, TablesAndObjects};
+
+        let target = TableSummary {
+            schema: "public".into(),
+            name: "qa_anchor".into(),
+            table_type: "BASE TABLE".into(),
+            estimated_rows: None,
+        };
+        for (mode, owner, generation, schema, name, keep) in [
+            (TablesAndObjects, "pg", 2, "public", "qa_anchor", true),
+            (TablesAndObjects, "pg", 2, "public", "qa_view", false),
+            (TablesAndObjects, "pg", 2, "archive", "qa_anchor", false),
+            (TablesAndObjects, "pg", 1, "public", "qa_anchor", false),
+            (TablesAndObjects, "mysql", 2, "public", "qa_anchor", false),
+            (Connections, "pg", 2, "public", "qa_anchor", false),
+            (CatalogsAndSchemas, "pg", 2, "public", "qa_anchor", false),
+            (Files, "pg", 2, "public", "qa_anchor", false),
+        ] {
+            let mut filter = NavigatorFilter {
+                mode,
+                query: "qa_".into(),
+                caret: 3,
+                anchor: Some(0),
+                relations_owner: Some(owner.into()),
+                relations_generation: Some(generation),
+                relations: vec![RelationHit {
+                    schema: schema.into(),
+                    name: name.into(),
+                    kind: "BASE TABLE".into(),
+                }],
+                ..NavigatorFilter::default()
+            };
+
+            filter.ensure_relation_visible("pg", 2, &target);
+
+            assert_eq!(filter.mode, mode);
+            assert_eq!(
+                filter.query,
+                if keep { "qa_" } else { "" },
+                "{mode:?}, {owner}, generation {generation}, {schema}.{name}"
+            );
+            if !keep {
+                assert_eq!((filter.files_request, filter.relations_request), (1, 1));
+                assert!(filter.relations.is_empty());
+                assert_eq!((filter.caret, filter.anchor), (0, None));
+                assert_eq!(
+                    filter.history.undo((String::new(), 0)),
+                    Some(("qa_".into(), 3))
+                );
+            }
+        }
     }
 
     #[test]
