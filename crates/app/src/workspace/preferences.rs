@@ -129,6 +129,15 @@ pub struct WorkspaceSession {
     pub tabs: Vec<PersistedTab>,
 }
 
+impl WorkspaceSession {
+    fn restored_navigator_width(&self) -> f32 {
+        if self.navigator_width == 0.0 {
+            return 0.0;
+        }
+        self.navigator_width.clamp(160.0, 800.0)
+    }
+}
+
 impl Default for WorkspaceSession {
     fn default() -> Self {
         Self {
@@ -247,7 +256,7 @@ impl Workspace {
         let Some(session) = load_workspace_session(&config_dir) else {
             return;
         };
-        self.layout.navigator_width = session.navigator_width.clamp(160.0, 800.0);
+        self.layout.navigator_width = session.restored_navigator_width();
         self.layout.value_panel_width = session.value_panel_width.clamp(180.0, 1000.0);
         self.layout.show_right_panels = session.show_right_panels;
 
@@ -497,6 +506,22 @@ mod tests {
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert_eq!(loaded.editor_font_size, 13.0);
         assert_eq!(loaded.default_fetch_size, 200);
+    }
+
+    #[test]
+    fn workspace_session_restores_navigator_visibility_and_width() {
+        let dir = tempfile::tempdir().unwrap();
+        for (saved_width, restored_width) in
+            [(0.0, 0.0), (320.0, 320.0), (80.0, 160.0), (900.0, 800.0)]
+        {
+            let session = WorkspaceSession {
+                navigator_width: saved_width,
+                ..Default::default()
+            };
+            save_workspace_session(dir.path(), &session).unwrap();
+            let loaded = load_workspace_session(dir.path()).expect("session should load");
+            assert_eq!(loaded.restored_navigator_width(), restored_width);
+        }
     }
 
     #[test]
