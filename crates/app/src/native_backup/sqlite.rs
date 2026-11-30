@@ -179,10 +179,15 @@ pub(crate) async fn restore(
     }
     let mut command = command_for(tool);
     command.current_dir(staging.path());
+    // `-ifexists` arrived in SQLite 3.46; older shells reject it. The symlink and
+    // regular-file checks above already guarantee the destination exists.
+    if supports_ifexists(tool) {
+        command.arg("-ifexists");
+    }
     // Exclusive locking retains the write lock after COMMIT on this connection.
     // The shell's backup API needs the guard transaction closed before .restore.
     command
-        .args(["-ifexists", "-nofollow"])
+        .arg("-nofollow")
         .arg(destination)
         .args([
             "PRAGMA locking_mode=EXCLUSIVE",
@@ -297,6 +302,25 @@ fn copy_command(tool: &Path, source: &Path, artifact: &BackupArtifact) -> Result
         .arg(source)
         .arg(format!(".backup {name}"));
     Ok(command)
+}
+
+const IFEXISTS_MIN_VERSION: (u32, u32, u32) = (3, 46, 0);
+
+/// Parses the leading `major.minor.patch` of `sqlite3 -version` output.
+fn parse_sqlite_version(output: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = output.split_whitespace().next()?.split('.');
+    let mut next = || parts.next()?.parse().ok();
+    Some((next()?, next()?, next()?))
+}
+
+fn supports_ifexists(tool: &Path) -> bool {
+    Command::new(tool)
+        .arg("-version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| parse_sqlite_version(&String::from_utf8_lossy(&output.stdout)))
+        .is_some_and(|version| version >= IFEXISTS_MIN_VERSION)
 }
 
 fn database_file(path: &Path) -> Result<PathBuf> {
@@ -436,6 +460,49 @@ mod tests {
             "excluded-private-fixture-value\n"
         );
         Ok(())
+    }
+
+    #[test]
+    fn parses_sqlite_versions_and_gates_ifexists() {
+        assert_eq!(
+            parse_sqlite_version("3.45.1 2024-01-30 16:01:20 abcdef (64-bit)\n"),
+            Some((3, 45, 1))
+        );
+        assert_eq!(parse_sqlite_version("3.37.2"), Some((3, 37, 2)));
+        assert_eq!(parse_sqlite_version("3.46"), None);
+        assert_eq!(parse_sqlite_version("unknown"), None);
+        assert_eq!(parse_sqlite_version(""), None);
+        let supports = |text| parse_sqlite_version(text).is_some_and(|v| v >= IFEXISTS_MIN_VERSION);
+        assert!(!supports("3.45.1 2024-01-30"));
+        assert!(supports("3.46.0 2024-05-23"));
+        assert!(supports("3.49.1 2025-02-18"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_the_installed_shell_version_for_ifexists() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir()?;
+        let fake = |name: &str, version: &str| -> Result<PathBuf> {
+            let path = directory.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho '{version}'\n"))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            Ok(path)
+        };
+        assert!(!supports_ifexists(&fake(
+            "old",
+            "3.45.1 2024-01-30 abc (64-bit)"
+        )?));
+        assert!(supports_ifexists(&fake(
+            "new",
+            "3.46.0 2024-05-23 abc (64-bit)"
+        )?));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_tool_does_not_claim_ifexists_support() {
+        assert!(!supports_ifexists(Path::new("/nonexistent/fastdb-sqlite3")));
     }
 
     #[test]
