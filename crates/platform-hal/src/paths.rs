@@ -111,7 +111,7 @@ pub fn ensure_spill_dir() -> Result<PathBuf> {
 /// another user, so spill files and logs never land somewhere others control.
 #[cfg(unix)]
 fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -127,6 +127,7 @@ fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
     // A directory made by someone else is not ours to use.
     #[cfg(target_os = "linux")]
     if let Some(own_uid) = linux_uid() {
+        use std::os::unix::fs::MetadataExt;
         anyhow::ensure!(
             meta.uid() == own_uid,
             "Spill directory is owned by another user: {}",
@@ -190,14 +191,15 @@ fn cleanup_spill_dir(dir: &std::path::Path, require_owner: Option<u32>) -> usize
 /// Automatically clean up abandoned `.spill` files on app startup
 pub fn cleanup_old_spill_files() -> Result<usize> {
     let dir = spill_dir();
-    let mut removed = cleanup_spill_dir(&dir, None);
-
     // Opportunistically sweep our own abandoned spill files from the legacy shared
     // `/var/tmp/fastdb` directory if it still exists.
     #[cfg(target_os = "linux")]
-    if let Some(uid) = linux_uid() {
-        removed += cleanup_spill_dir(std::path::Path::new("/var/tmp/fastdb"), Some(uid));
-    }
+    let removed = cleanup_spill_dir(&dir, None)
+        + linux_uid().map_or(0, |uid| {
+            cleanup_spill_dir(std::path::Path::new("/var/tmp/fastdb"), Some(uid))
+        });
+    #[cfg(not(target_os = "linux"))]
+    let removed = cleanup_spill_dir(&dir, None);
 
     if removed > 0 {
         info!(
