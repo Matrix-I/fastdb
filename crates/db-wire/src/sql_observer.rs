@@ -149,7 +149,10 @@ pub fn apply_redactions(sql: &str, redactions: &[(String, String)]) -> String {
 }
 
 /// Redacts statement fragments and bound parameter values from a database error
-/// message (e.g. PostgreSQL `invalid input syntax for type integer: "secret"`).
+/// or notice (e.g. PostgreSQL `invalid input syntax for type integer: "secret"`).
+/// Quoted values (`'...'` and `"..."`) of any length are masked; unquoted values
+/// of three or more bytes are masked at ASCII word boundaries (which also masks
+/// matching error words, while 1–2 byte unquoted tokens stay intact).
 pub fn redact_error(error: &str, rules: &RedactionRules) -> String {
     let mut out = apply_redactions(error, &rules.statements);
     let mut values: Vec<&str> = rules
@@ -458,12 +461,29 @@ mod tests {
         assert!(!redacted_pg.contains("abc_secret"));
         assert!(redacted_pg.contains("\"<redacted>\""));
 
-        // Single-char value is only redacted when quoted so common words like "syntax" stay intact.
+        // Short (< 3 byte) values are redacted when quoted, while unquoted 1-2 byte
+        // tokens stay intact so ordinary words like "syntax" are not corrupted.
         let short_err = "syntax error near 'x' at position 10";
         let redacted_short = redact_error(short_err, &rules);
         assert_eq!(
             redacted_short,
             "syntax error near '<redacted>' at position 10"
+        );
+        let two_byte_rules = RedactionRules {
+            statements: Vec::new(),
+            values: vec!["ab".into(), "integer".into()],
+        };
+        assert_eq!(
+            redact_error("no such table: 'ab'", &two_byte_rules),
+            "no such table: '<redacted>'"
+        );
+        assert_eq!(
+            redact_error("no such table: ab", &two_byte_rules),
+            "no such table: ab"
+        );
+        assert_eq!(
+            redact_error("invalid input syntax for type integer", &two_byte_rules),
+            "invalid input syntax for type <redacted>"
         );
 
         let unquoted_err = "bad literal abc_secret in query";

@@ -18,7 +18,7 @@ impl SqlObserver for Collector {
 
 #[test]
 fn script_log_keeps_the_template_and_never_the_bound_value() {
-    let _guard = OBSERVER_LOCK.lock().unwrap();
+    let _guard = OBSERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let collector = Arc::new(Collector::default());
     let _registration = sql_observer::install(collector.clone()).unwrap();
     db_wire::get_runtime().block_on(async {
@@ -80,7 +80,7 @@ fn script_log_keeps_the_template_and_never_the_bound_value() {
 
 #[test]
 fn execute_with_timeout_redacts_bound_value() {
-    let _guard = OBSERVER_LOCK.lock().unwrap();
+    let _guard = OBSERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let collector = Arc::new(Collector::default());
     let _registration = sql_observer::install(collector.clone()).unwrap();
     let rules = Arc::new(RedactionRules {
@@ -137,7 +137,7 @@ fn execute_with_timeout_redacts_bound_value() {
 
 #[test]
 fn script_error_redacts_bound_value_from_result_column() {
-    let _guard = OBSERVER_LOCK.lock().unwrap();
+    let _guard = OBSERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let collector = Arc::new(Collector::default());
     let _registration = sql_observer::install(collector.clone()).unwrap();
     db_wire::get_runtime().block_on(async {

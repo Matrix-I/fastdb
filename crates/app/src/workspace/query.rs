@@ -365,15 +365,9 @@ impl Workspace {
                 let event = if redactions.is_empty() {
                     event
                 } else {
-                    match event {
-                        StreamEvent::Error(error) => StreamEvent::Error(
-                            db_wire::sql_observer::redact_error(&error, &redactions),
-                        ),
-                        StreamEvent::Notice(notice) => StreamEvent::Notice(
-                            db_wire::sql_observer::redact_error(&notice, &redactions),
-                        ),
-                        other => other,
-                    }
+                    super::pinned_script::redact_stream_event(event, |text| {
+                        db_wire::sql_observer::redact_error(text, &redactions)
+                    })
                 };
                 let keep_listening = this
                     .update(cx, |this, cx| {

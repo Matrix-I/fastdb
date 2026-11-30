@@ -96,22 +96,17 @@ impl Workspace {
         statements: Vec<String>,
         cx: &mut Context<Self>,
     ) -> Option<Vec<String>> {
-        match super::transaction_mode::manual_statements(
+        let tab_id = self.tabs[index].id;
+        match plan_tab_transactions(
             self.tab_provider(index),
             self.tabs[index].manual_transactions,
             &self.tabs[index].transaction_state,
+            tab_id,
             statements,
+            &mut self.pending_redactions,
         ) {
             Ok(statements) => Some(statements),
             Err(error) => {
-                let tab_id = self.tabs[index].id;
-                if self
-                    .pending_redactions
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == tab_id)
-                {
-                    self.pending_redactions = None;
-                }
                 self.tabs[index].current_result.last_error = Some(error);
                 cx.notify();
                 None
@@ -300,13 +295,7 @@ impl Workspace {
                 {
                     tab.transaction_state = state.into();
                 }
-                let event = match event {
-                    StreamEvent::Error(error) => StreamEvent::Error(control.redact_error(&error)),
-                    StreamEvent::Notice(notice) => {
-                        StreamEvent::Notice(control.redact_error(&notice))
-                    }
-                    other => other,
-                };
+                let event = redact_stream_event(event, |text| control.redact_error(text));
                 tab.apply_stream_event(event);
             }
             ScriptEvent::CleaningUp => {
@@ -314,9 +303,8 @@ impl Workspace {
                 tab.script_status =
                     Some("Closing script session and rolling back any open transaction…".into());
             }
-            ScriptEvent::Finished(mut outcome) => {
-                outcome.error = outcome.error.map(|err| control.redact_error(&err));
-                outcome.cleanup_error = outcome.cleanup_error.map(|err| control.redact_error(&err));
+            ScriptEvent::Finished(outcome) => {
+                let mut outcome = redact_script_outcome(outcome, control);
                 if let ExecutionKind::Settings(setting) = kind
                     && outcome.error.is_none()
                     && outcome.cleanup_error.is_none()
@@ -411,10 +399,54 @@ fn outcome_message(outcome: &ScriptOutcome) -> String {
     message
 }
 
+fn plan_tab_transactions(
+    provider: DbDriverKind,
+    manual: bool,
+    initial_state: &str,
+    tab_id: u64,
+    statements: Vec<String>,
+    pending_redactions: &mut Option<(u64, db_wire::sql_observer::RedactionRules)>,
+) -> Result<Vec<String>, String> {
+    let result =
+        super::transaction_mode::manual_statements(provider, manual, initial_state, statements);
+    if result.is_err()
+        && pending_redactions
+            .as_ref()
+            .is_some_and(|(id, _)| *id == tab_id)
+    {
+        *pending_redactions = None;
+    }
+    result
+}
+
+pub(super) fn redact_stream_event(
+    event: StreamEvent,
+    redact: impl Fn(&str) -> String,
+) -> StreamEvent {
+    match event {
+        StreamEvent::Error(error) => StreamEvent::Error(redact(&error)),
+        StreamEvent::Notice(notice) => StreamEvent::Notice(redact(&notice)),
+        other => other,
+    }
+}
+
+fn redact_script_outcome(outcome: ScriptOutcome, control: &ScriptControl) -> ScriptOutcome {
+    ScriptOutcome {
+        cancelled: outcome.cancelled,
+        error: outcome.error.map(|err| control.redact_error(&err)),
+        cleanup_error: outcome.cleanup_error.map(|err| control.redact_error(&err)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::outcome_message;
-    use db_wire::script::ScriptOutcome;
+    use super::{
+        outcome_message, plan_tab_transactions, redact_script_outcome, redact_stream_event,
+    };
+    use crate::workspace::TabState;
+    use db_wire::StreamEvent;
+    use db_wire::script::{ScriptControl, ScriptOutcome};
+    use db_wire::sql_observer::{RedactionRules, redact_error};
 
     #[test]
     fn transaction_errors_do_not_assume_postgres_failure_semantics() {
@@ -457,6 +489,114 @@ mod tests {
                 ..Default::default()
             })
             .contains("Script cancelled")
+        );
+    }
+
+    #[test]
+    fn redacts_bound_values_from_stream_errors_notices_and_script_outcomes() {
+        let secret = "qa_hidden_binding_w04";
+        let rules = RedactionRules {
+            statements: vec![(
+                format!("SELECT * FROM t WHERE id = '{secret}'"),
+                "SELECT * FROM t WHERE id = :id".into(),
+            )],
+            values: vec![secret.into()],
+        };
+        let control = ScriptControl::default()
+            .with_redactions(rules.statements.clone(), rules.values.clone());
+
+        let err_event = redact_stream_event(
+            StreamEvent::Error(format!(
+                r#"invalid input syntax for type integer: "{secret}""#
+            )),
+            |text| redact_error(text, &rules),
+        );
+        let notice_event = redact_stream_event(
+            StreamEvent::Notice(format!("NOTICE: parameter '{secret}' coerced")),
+            |text| control.redact_error(text),
+        );
+        let passthrough = redact_stream_event(
+            StreamEvent::Completed {
+                total_rows: 3,
+                elapsed_ms: 5,
+            },
+            |text| control.redact_error(text),
+        );
+        assert!(matches!(
+            passthrough,
+            StreamEvent::Completed {
+                total_rows: 3,
+                elapsed_ms: 5
+            }
+        ));
+
+        let mut tab = TabState::blank(1);
+        tab.begin_session_statement(
+            format!("SELECT * FROM t WHERE id = '{secret}'"),
+            "SELECT * FROM t WHERE id = :id",
+            false,
+        );
+        tab.apply_stream_event(notice_event);
+        tab.apply_stream_event(err_event);
+        assert!(
+            !tab.current_result
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains(secret)
+        );
+        assert!(
+            tab.execution_log
+                .messages()
+                .all(|msg| !msg.contains(secret))
+        );
+
+        let outcome = redact_script_outcome(
+            ScriptOutcome {
+                cancelled: false,
+                error: Some(format!("syntax error near '{secret}'")),
+                cleanup_error: Some(format!("cleanup failed on {secret}")),
+            },
+            &control,
+        );
+        assert!(!outcome.error.as_deref().unwrap().contains(secret));
+        assert!(!outcome.cleanup_error.as_deref().unwrap().contains(secret));
+    }
+
+    #[test]
+    fn plan_error_clears_matching_pending_redactions_only() {
+        let sample_rules = RedactionRules {
+            statements: vec![("SELECT 'secret'".into(), "SELECT :p".into())],
+            values: vec!["secret".into()],
+        };
+        let mut pending = Some((7, sample_rules.clone()));
+        let err = plan_tab_transactions(
+            db_wire::DbDriverKind::Postgres,
+            true,
+            "Unknown state",
+            7,
+            vec!["SELECT 'secret'".into()],
+            &mut pending,
+        );
+        assert!(err.is_err());
+        assert!(
+            pending.is_none(),
+            "matching tab's pending redactions cleared"
+        );
+
+        let mut other_tab_pending = Some((99, sample_rules));
+        let err = plan_tab_transactions(
+            db_wire::DbDriverKind::Postgres,
+            true,
+            "Unknown state",
+            7,
+            vec!["SELECT 'secret'".into()],
+            &mut other_tab_pending,
+        );
+        assert!(err.is_err());
+        assert!(
+            other_tab_pending.is_some(),
+            "unrelated tab's pending redactions preserved"
         );
     }
 }
