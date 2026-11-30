@@ -963,16 +963,29 @@ mod metadata_tests {
         clean_target.current_result.last_error =
             Some("Save or Cancel row edits before continuing".into());
 
-        let mut unrelated_conn = crate::workspace::TabState::blank(2);
+        let mut dirty_target = crate::workspace::TabState::blank(2);
+        dirty_target.connection_id = Some("conn_a".into());
+        dirty_target
+            .current_result
+            .grid
+            .stage(|changes| changes.set_cell(0, 0, None, Some("draft".into())));
+        dirty_target.current_result.last_error =
+            Some("Save or Cancel row edits before continuing".into());
+
+        let mut unrelated_conn = crate::workspace::TabState::blank(3);
         unrelated_conn.connection_id = Some("conn_b".into());
         unrelated_conn.current_result.last_error =
             Some("Save or Cancel row edits before continuing".into());
 
-        let mut tabs = [clean_target, unrelated_conn];
+        let mut tabs = [clean_target, dirty_target, unrelated_conn];
         super::disconnect_tabs_for_connection(&mut tabs, "conn_a");
 
         assert_eq!(tabs[0].current_result.last_error, None);
         assert_eq!(tabs[0].transaction_state, "Session closed");
-        assert!(tabs[1].current_result.last_error.is_some());
+        assert!(
+            tabs[1].current_result.last_error.is_some(),
+            "dirty matching tab keeps its guard banner"
+        );
+        assert!(tabs[2].current_result.last_error.is_some());
     }
 }
