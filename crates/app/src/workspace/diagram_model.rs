@@ -38,6 +38,7 @@ pub(super) struct DiagramNode {
     pub y: f32,
     pub height: f32,
     pub width: f32,
+    pub heading_width: f32,
     pub outgoing: Vec<usize>,
     pub incoming: Vec<usize>,
     side: Option<usize>,
@@ -83,6 +84,7 @@ impl DiagramModel {
                 y: 0.0,
                 height: 0.0,
                 width: WIDTH,
+                heading_width: 0.0,
                 outgoing: Vec::new(),
                 incoming: Vec::new(),
                 side: None,
@@ -302,7 +304,8 @@ impl DiagramModel {
         };
         for node in &mut self.nodes {
             let header = format!("{}.{}", node.schema, node.table);
-            let mut width = measure(&single_line_label(&header), HEADER_FONT, true);
+            node.heading_width = measure(&single_line_label(&header), HEADER_FONT, true);
+            let mut width = node.heading_width;
             if node.columns.is_empty() {
                 width = width.max(measure("Columns unavailable", 10.0, false));
             }

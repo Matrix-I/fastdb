@@ -79,7 +79,7 @@ fn render(writer: &mut impl Write, graph: &DiagramModel) -> std::io::Result<()> 
             text_x,
             y + HEADER / 2.0,
             HEADER_FONT,
-            true,
+            Some(node.heading_width),
             &heading,
         )?;
         if node.columns.is_empty() {
@@ -88,7 +88,7 @@ fn render(writer: &mut impl Write, graph: &DiagramModel) -> std::io::Result<()> 
                 text_x,
                 y + HEADER + ROW / 2.0,
                 NAME_FONT,
-                false,
+                None,
                 "Columns unavailable",
             )?;
         }
@@ -99,7 +99,7 @@ fn render(writer: &mut impl Write, graph: &DiagramModel) -> std::io::Result<()> 
                 text_x,
                 text_y,
                 NAME_FONT,
-                false,
+                None,
                 &single_line_label(&column.name),
             )?;
         }
@@ -112,14 +112,26 @@ fn label(
     x: f32,
     y: f32,
     size: f32,
-    bold: bool,
+    heading_width: Option<f32>,
     text: &str,
 ) -> std::io::Result<()> {
-    let weight = if bold { "bold" } else { "normal" };
+    let weight = if heading_width.is_some() {
+        "bold"
+    } else {
+        "normal"
+    };
     write!(
         writer,
-        r#"<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" dominant-baseline="middle">"#
+        r#"<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" dominant-baseline="middle""#
     )?;
+    if let Some(width) = heading_width.filter(|width| width.is_finite() && *width > 0.0) {
+        // Keep the heading's measured advance when the viewer substitutes a different font.
+        write!(
+            writer,
+            r#" textLength="{width}" lengthAdjust="spacingAndGlyphs""#
+        )?;
+    }
+    writer.write_all(b">")?;
     xml_text(writer, text)?;
     writeln!(writer, "</text>")
 }
@@ -178,7 +190,12 @@ mod tests {
             None,
         ));
         let mut state = DiagramState::default();
-        let initial = state.graph(base.clone(), "app", "orders", |_, _, _| 0.0);
+        let measure = |text: &str, _, bold| match (text, bold) {
+            ("app.orders", true) => 64.5,
+            ("app.users", true) => 54.0,
+            _ => 105.0,
+        };
+        let initial = state.graph(base.clone(), "app", "orders", measure);
         let index = initial
             .nodes
             .iter()
@@ -192,7 +209,7 @@ mod tests {
             card.y,
         ));
         state.move_card(gpui::point(gpui::px(55.0), gpui::px(30.0)));
-        let graph = state.graph(base, "app", "orders", |_, _, _| 0.0);
+        let graph = state.graph(base, "app", "orders", measure);
         assert_eq!(graph.nodes[index].x, card.x + 55.0);
         assert_eq!(graph.nodes[index].y, card.y + 30.0);
         assert_ne!(initial.route(0), graph.route(0));
@@ -217,8 +234,14 @@ mod tests {
         assert!(svg.contains("marker-end=\"url(#fk-arrow)\""));
         assert!(svg.contains("&lt;&amp;fk&gt;"));
         assert!(svg.contains("user&lt;&amp;&gt;id"));
-        assert!(svg.contains("app.orders"));
-        assert!(svg.contains("app.users"));
+        assert!(
+            svg.contains(r#"textLength="64.5" lengthAdjust="spacingAndGlyphs">app.orders</text>"#),
+            "the wider card must still size its title to the measured heading width"
+        );
+        assert!(
+            svg.contains(r#"textLength="54" lengthAdjust="spacingAndGlyphs">app.users</text>"#)
+        );
+        assert_eq!(svg.matches("textLength=").count(), 2);
         assert_eq!(svg.matches("<polyline ").count(), 1);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
