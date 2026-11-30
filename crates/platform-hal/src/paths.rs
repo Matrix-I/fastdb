@@ -85,11 +85,19 @@ pub fn spill_dir() -> PathBuf {
     }
 }
 
-/// Effective user of this process, read from the owner of `/proc/self`.
+/// Effective UID of this process from `/proc/self/status` (`Uid: real eff saved fs`),
+/// which stays accurate even when `PR_SET_DUMPABLE` is disabled (where `/proc/self`
+/// itself is owned by root).
 #[cfg(target_os = "linux")]
 fn linux_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_euid(&status)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_euid(status: &str) -> Option<u32> {
+    let uid_line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    uid_line.split_whitespace().nth(2)?.parse().ok()
 }
 
 /// Ensure the spill directory exists
@@ -117,8 +125,8 @@ fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
         dir.display()
     );
     // A directory made by someone else is not ours to use.
-    let own_uid = fs::metadata("/proc/self").map(|m| m.uid()).ok();
-    if let Some(own_uid) = own_uid {
+    #[cfg(target_os = "linux")]
+    if let Some(own_uid) = linux_uid() {
         anyhow::ensure!(
             meta.uid() == own_uid,
             "Spill directory is owned by another user: {}",
@@ -138,21 +146,36 @@ fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
         .with_context(|| format!("Failed to create spill directory: {}", dir.display()))
 }
 
-/// Automatically clean up abandoned `.spill` files on app startup
-pub fn cleanup_old_spill_files() -> Result<usize> {
-    let dir = spill_dir();
-    if !dir.exists() {
-        return Ok(0);
+fn cleanup_spill_dir(dir: &std::path::Path, require_owner: Option<u32>) -> usize {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if !dir_meta.is_dir() {
+        return 0;
     }
 
     let mut removed = 0;
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && let Some(ext) = path.extension()
-                && ext == "spill"
-            {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if let Some(uid) = require_owner {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.uid() != uid {
+                        continue;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = uid;
+            }
+            if path.extension().is_some_and(|ext| ext == "spill") {
                 if let Err(e) = fs::remove_file(&path) {
                     warn!("Failed to remove old spill file {}: {}", path.display(), e);
                 } else {
@@ -160,6 +183,20 @@ pub fn cleanup_old_spill_files() -> Result<usize> {
                 }
             }
         }
+    }
+    removed
+}
+
+/// Automatically clean up abandoned `.spill` files on app startup
+pub fn cleanup_old_spill_files() -> Result<usize> {
+    let dir = spill_dir();
+    let mut removed = cleanup_spill_dir(&dir, None);
+
+    // Opportunistically sweep our own abandoned spill files from the legacy shared
+    // `/var/tmp/fastdb` directory if it still exists.
+    #[cfg(target_os = "linux")]
+    if let Some(uid) = linux_uid() {
+        removed += cleanup_spill_dir(std::path::Path::new("/var/tmp/fastdb"), Some(uid));
     }
 
     if removed > 0 {
@@ -201,8 +238,21 @@ mod tests {
     fn test_cleanup_old_spill_files() {
         let temp_dir = tempfile::tempdir().unwrap();
         let spill_file = temp_dir.path().join("test.spill");
+        let keep_file = temp_dir.path().join("keep.txt");
         fs::write(&spill_file, b"test").unwrap();
-        assert!(spill_file.exists());
+        fs::write(&keep_file, b"keep").unwrap();
+        assert_eq!(cleanup_spill_dir(temp_dir.path(), None), 1);
+        assert!(!spill_file.exists());
+        assert!(keep_file.exists());
+    }
+
+    #[test]
+    fn parses_effective_uid_from_proc_status() {
+        let sample = "Name:\tfastdb\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_proc_status_euid(sample), Some(1001));
+        assert_eq!(parse_proc_status_euid("Name:\tfastdb\n"), None);
+        assert_eq!(parse_proc_status_euid("Uid:\t1000\n"), None);
+        assert_eq!(parse_proc_status_euid("Uid:\t1000\tabc\t0\t0\n"), None);
     }
 
     #[test]
