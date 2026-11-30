@@ -89,10 +89,9 @@ impl NavContextTarget {
             | Self::Database { .. }
             | Self::Schemas { .. }
             | Self::Schema { .. }
-            | Self::Folder {
-                is_views: false, ..
-            }
-            | Self::Table { .. } => Some(connected && !connecting),
+            | Self::Folder { .. }
+            | Self::Table { .. }
+            | Self::View { .. } => Some(connected && !connecting),
             _ => None,
         }
     }
@@ -923,6 +922,33 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::NavContextTarget;
+
+    #[test]
+    fn refresh_is_available_on_the_views_folder_and_view_only_when_connected() {
+        let targets = [
+            NavContextTarget::Folder {
+                conn_id: "owner".into(),
+                schema: "public".into(),
+                is_views: true,
+            },
+            NavContextTarget::View {
+                conn_id: "owner".into(),
+                schema: "public".into(),
+                view: "orders_view".into(),
+            },
+        ];
+
+        assert_eq!(
+            targets
+                .each_ref()
+                .map(|target| target.refresh_enabled(true, false)),
+            [Some(true), Some(true)]
+        );
+        for target in targets {
+            assert_eq!(target.refresh_enabled(false, false), Some(false));
+            assert_eq!(target.refresh_enabled(true, true), Some(false));
+        }
+    }
 
     #[test]
     fn refresh_is_available_on_navigator_branches_and_tables_only_when_connected() {
