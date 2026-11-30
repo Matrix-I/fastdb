@@ -50,6 +50,23 @@ pub(super) fn build_redactions(
     pairs
 }
 
+/// Collects non-empty bound values from `bindings` (ignoring NULL parameters) so
+/// error redaction can scrub echoed literals without touching SQL keywords.
+pub(super) fn collect_bound_values(bindings: &[ParamInputState]) -> Vec<String> {
+    let mut values = Vec::new();
+    for binding in bindings {
+        if binding.param_type == ParamType::Null {
+            continue;
+        }
+        for candidate in [&binding.value_text, &binding.value_text.trim().to_owned()] {
+            if !candidate.is_empty() && !values.contains(candidate) {
+                values.push(candidate.clone());
+            }
+        }
+    }
+    values
+}
+
 pub(super) fn at_sign_mode(provider: DbDriverKind) -> AtSignMode {
     match provider {
         DbDriverKind::MySql | DbDriverKind::MariaDb | DbDriverKind::SqlServer => {
@@ -219,6 +236,7 @@ impl Workspace {
         let explain_analyze = modal.explain_analyze;
         let substituted_sql = modal.preview_sql.clone();
         let original_sql = modal.original_sql.clone();
+        let bound_values = collect_bound_values(&modal.bindings);
 
         // Save parameter bindings in tab session
         if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) {
@@ -257,7 +275,13 @@ impl Workspace {
                             &[],
                         ));
                     }
-                    self.pending_redactions = Some((tab_id, redactions));
+                    self.pending_redactions = Some((
+                        tab_id,
+                        db_wire::sql_observer::RedactionRules {
+                            statements: redactions,
+                            values: bound_values,
+                        },
+                    ));
                     self.start_pinned_plan(tab_idx, driver, explain_stmt, explain_analyze, cx);
                 }
                 Err(error) => {
@@ -284,12 +308,15 @@ impl Workspace {
                     .unwrap_or_default();
                     self.pending_redactions = Some((
                         tab_id,
-                        build_redactions(
-                            &substituted_sql,
-                            &original_sql,
-                            &statements,
-                            &template_statements,
-                        ),
+                        db_wire::sql_observer::RedactionRules {
+                            statements: build_redactions(
+                                &substituted_sql,
+                                &original_sql,
+                                &statements,
+                                &template_statements,
+                            ),
+                            values: bound_values,
+                        },
                     ));
                     self.start_pinned_script(tab_idx, driver, statements, cx)
                 }
@@ -309,15 +336,17 @@ impl Workspace {
             let mut redactions = build_redactions(&substituted_sql, &original_sql, &[], &[]);
             // The paged wrapper may embed the statement differently, so also map the
             // whole first page onto the template.
-            let template_page = redactions
-                .iter()
-                .fold(paged_sql.clone(), |page, (executed, template)| {
-                    page.replace(executed.as_str(), template)
-                });
+            let template_page = db_wire::sql_observer::apply_redactions(&paged_sql, &redactions);
             if template_page != paged_sql {
                 redactions.insert(0, (paged_sql.clone(), template_page));
             }
-            self.pending_redactions = Some((tab_id, redactions));
+            self.pending_redactions = Some((
+                tab_id,
+                db_wire::sql_observer::RedactionRules {
+                    statements: redactions,
+                    values: bound_values,
+                },
+            ));
             self.start_query(tab_idx, paged_sql, paged, false, cx);
         }
 
@@ -651,10 +680,46 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{OMITTED_STATEMENT, ParameterBindingModal, build_redactions};
-    use db_wire::sql_observer::apply_redactions;
+    use super::{
+        OMITTED_STATEMENT, ParamInputState, ParameterBindingModal, build_redactions,
+        collect_bound_values,
+    };
+    use db_wire::sql_observer::{RedactionRules, apply_redactions, redact_error};
+    use ui_editor::line_input::LineHistory;
 
     const SECRET: &str = "qa_hidden_binding_w04";
+
+    #[test]
+    fn collects_non_null_bound_values_and_redacts_postgres_syntax_errors() {
+        let bindings = vec![
+            ParamInputState {
+                name: "n".into(),
+                param_type: ParamType::Integer,
+                value_text: SECRET.into(),
+                value_caret: 0,
+                value_anchor: None,
+                value_history: LineHistory::default(),
+            },
+            ParamInputState {
+                name: "empty".into(),
+                param_type: ParamType::Null,
+                value_text: "NULL".into(),
+                value_caret: 0,
+                value_anchor: None,
+                value_history: LineHistory::default(),
+            },
+        ];
+        let values = collect_bound_values(&bindings);
+        assert_eq!(values, vec![SECRET.to_owned()]);
+        let rules = RedactionRules {
+            statements: Vec::new(),
+            values,
+        };
+        let pg_err = format!(r#"invalid input syntax for type integer: "{SECRET}""#);
+        let redacted = redact_error(&pg_err, &rules);
+        assert!(!redacted.contains(SECRET));
+        assert!(redacted.contains("\"<redacted>\""));
+    }
 
     #[test]
     fn single_statement_log_shows_the_template_not_the_bound_value() {

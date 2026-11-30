@@ -42,10 +42,22 @@ pub fn with_thread_session<T>(session: String, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-/// Pairs of `(executed text, logged replacement)`. A statement that embeds an
-/// executed text is logged with the replacement instead, so literal values the
-/// user typed into a parameter prompt never reach the SQL log.
-pub type Redactions = Arc<Vec<(String, String)>>;
+/// Rules applied to SQL statements and error messages before they enter
+/// diagnostics/logs, so literal values typed into a parameter prompt never
+/// reach the Transaction log, SQL history, or execution log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedactionRules {
+    pub statements: Vec<(String, String)>,
+    pub values: Vec<String>,
+}
+
+impl RedactionRules {
+    pub fn is_empty(&self) -> bool {
+        self.statements.is_empty() && self.values.is_empty()
+    }
+}
+
+pub type Redactions = Arc<RedactionRules>;
 
 tokio::task_local! {
     static TASK_REDACTIONS: Redactions;
@@ -86,9 +98,43 @@ pub fn current_redactions() -> Option<Redactions> {
         .or_else(|| THREAD_REDACTIONS.with(|slot| slot.borrow().clone()))
 }
 
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn replace_bounded(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let check_start = needle_bytes.first().is_some_and(|&b| is_token_byte(b));
+    let check_end = needle_bytes.last().is_some_and(|&b| is_token_byte(b));
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find(needle) {
+        let pos = cursor + rel;
+        let end = pos + needle.len();
+        let start_ok = !check_start || pos == 0 || !is_token_byte(bytes[pos - 1]);
+        let end_ok = !check_end || end == bytes.len() || !is_token_byte(bytes[end]);
+        if start_ok && end_ok {
+            out.push_str(&input[cursor..pos]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            let step = input[pos..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&input[cursor..pos + step]);
+            cursor = pos + step;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
 /// Replaces executed text with its logged replacement: a whole-statement match
-/// wins, otherwise every embedded occurrence is replaced (e.g. inside an
-/// `EXPLAIN` wrapper). Statements that contain no executed text are unchanged.
+/// wins, otherwise token-bounded embedded occurrences are replaced (e.g. inside
+/// an `EXPLAIN` wrapper without mangling `SELECT 50` from `SELECT 5`).
 pub fn apply_redactions(sql: &str, redactions: &[(String, String)]) -> String {
     if let Some((_, replacement)) = redactions.iter().find(|(executed, _)| executed == sql) {
         return replacement.clone();
@@ -96,17 +142,47 @@ pub fn apply_redactions(sql: &str, redactions: &[(String, String)]) -> String {
     let mut logged = sql.to_owned();
     for (executed, replacement) in redactions {
         if !executed.is_empty() {
-            logged = logged.replace(executed.as_str(), replacement);
+            logged = replace_bounded(&logged, executed, replacement);
         }
     }
     logged
 }
 
-fn redact(sql: &str) -> String {
-    match current_redactions() {
-        Some(redactions) => apply_redactions(sql, &redactions),
-        None => sql.to_owned(),
+/// Redacts statement fragments and bound parameter values from a database error
+/// message (e.g. PostgreSQL `invalid input syntax for type integer: "secret"`).
+pub fn redact_error(error: &str, rules: &RedactionRules) -> String {
+    let mut out = apply_redactions(error, &rules.statements);
+    let mut values: Vec<&str> = rules
+        .values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    for value in values {
+        if value.contains('\'') {
+            let sql_escaped = format!("'{}'", value.replace('\'', "''"));
+            out = out.replace(&sql_escaped, "'<redacted>'");
+        }
+        let single_quoted = format!("'{value}'");
+        out = out.replace(&single_quoted, "'<redacted>'");
+        let double_quoted = format!("\"{value}\"");
+        out = out.replace(&double_quoted, "\"<redacted>\"");
+        if value.len() >= 3 {
+            out = replace_bounded(&out, value, "<redacted>");
+        }
     }
+    out
+}
+
+fn redact(sql: &str) -> (String, Option<Redactions>) {
+    let redactions = current_redactions();
+    let logged = match &redactions {
+        Some(rules) => apply_redactions(sql, &rules.statements),
+        None => sql.to_owned(),
+    };
+    (logged, redactions)
 }
 
 pub fn current_session(provider: &'static str) -> String {
@@ -181,6 +257,7 @@ impl Drop for Registration {
 
 pub(crate) struct Statement {
     observer: Option<Arc<dyn SqlObserver>>,
+    redactions: Option<Redactions>,
     record: Option<SqlRecord>,
     started: Instant,
 }
@@ -192,21 +269,24 @@ impl Statement {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .and_then(Weak::upgrade);
-        let record = observer.as_ref().map(|_| {
-            let sql = redact(sql);
-            SqlRecord {
-                started_at: Utc::now(),
-                provider,
-                session: current_session(provider),
-                kind: classify_sql(&sql),
-                sql,
-                elapsed_ms: 0,
-                rows: None,
-                result: "Cancelled or interrupted".into(),
-            }
+        let (sql, redactions) = if observer.is_some() {
+            redact(sql)
+        } else {
+            (String::new(), None)
+        };
+        let record = observer.as_ref().map(|_| SqlRecord {
+            started_at: Utc::now(),
+            provider,
+            session: current_session(provider),
+            kind: classify_sql(&sql),
+            sql,
+            elapsed_ms: 0,
+            rows: None,
+            result: "Cancelled or interrupted".into(),
         });
         Self {
             observer,
+            redactions,
             record,
             started: Instant::now(),
         }
@@ -220,7 +300,14 @@ impl Statement {
             record.rows = rows;
             record.result = match result {
                 Ok(_) => "Success".into(),
-                Err(error) => format!("Error: {error}"),
+                Err(error) => {
+                    let message = error.to_string();
+                    let redacted = match &self.redactions {
+                        Some(rules) => redact_error(&message, rules),
+                        None => message,
+                    };
+                    format!("Error: {redacted}")
+                }
             };
         }
         self.emit();
@@ -276,6 +363,7 @@ mod tests {
         let collector = Arc::new(Collector::default());
         let make = || Statement {
             observer: Some(collector.clone()),
+            redactions: None,
             record: Some(SqlRecord {
                 started_at: DateTime::from_timestamp(0, 0).unwrap(),
                 provider: "test",
@@ -327,11 +415,14 @@ mod tests {
     }
 
     #[test]
-    fn redactions_replace_whole_and_embedded_text_but_not_other_statements() {
-        let pairs = vec![(
-            "SELECT 'secret' AS v".to_owned(),
-            "SELECT :p AS v".to_owned(),
-        )];
+    fn redactions_replace_whole_and_embedded_text_at_token_boundaries() {
+        let pairs = vec![
+            (
+                "SELECT 'secret' AS v".to_owned(),
+                "SELECT :p AS v".to_owned(),
+            ),
+            ("SELECT 5".to_owned(), "SELECT :n".to_owned()),
+        ];
         assert_eq!(
             apply_redactions("SELECT 'secret' AS v", &pairs),
             "SELECT :p AS v"
@@ -340,6 +431,13 @@ mod tests {
             apply_redactions("EXPLAIN SELECT 'secret' AS v", &pairs),
             "EXPLAIN SELECT :p AS v"
         );
+        assert_eq!(
+            apply_redactions("EXPLAIN SELECT 5", &pairs),
+            "EXPLAIN SELECT :n"
+        );
+        // Token boundary prevents short statements from mangling longer numbers/identifiers.
+        assert_eq!(apply_redactions("SELECT 50", &pairs), "SELECT 50");
+        assert_eq!(apply_redactions("SELECT 5_000", &pairs), "SELECT 5_000");
         for untouched in ["BEGIN", "SHOW WARNINGS LIMIT 20", "SELECT 1"] {
             assert_eq!(apply_redactions(untouched, &pairs), untouched);
         }
@@ -347,17 +445,50 @@ mod tests {
     }
 
     #[test]
+    fn error_redaction_scrubs_quoted_and_token_bounded_bound_values() {
+        let rules = RedactionRules {
+            statements: vec![(
+                "SELECT * FROM t WHERE id = 'abc_secret'".into(),
+                "SELECT * FROM t WHERE id = :id".into(),
+            )],
+            values: vec!["abc_secret".into(), "x".into()],
+        };
+        let pg_err = r#"invalid input syntax for type integer: "abc_secret""#;
+        let redacted_pg = redact_error(pg_err, &rules);
+        assert!(!redacted_pg.contains("abc_secret"));
+        assert!(redacted_pg.contains("\"<redacted>\""));
+
+        // Single-char value is only redacted when quoted so common words like "syntax" stay intact.
+        let short_err = "syntax error near 'x' at position 10";
+        let redacted_short = redact_error(short_err, &rules);
+        assert_eq!(
+            redacted_short,
+            "syntax error near '<redacted>' at position 10"
+        );
+
+        let unquoted_err = "bad literal abc_secret in query";
+        assert_eq!(
+            redact_error(unquoted_err, &rules),
+            "bad literal <redacted> in query"
+        );
+    }
+
+    #[test]
     fn redaction_scopes_apply_and_restore() {
-        assert_eq!(redact("SELECT 'secret'"), "SELECT 'secret'");
-        let pairs: Redactions = Arc::new(vec![("'secret'".into(), ":p".into())]);
-        let inside = with_thread_redactions(Some(pairs.clone()), || {
+        assert_eq!(redact("SELECT 'secret'").0, "SELECT 'secret'");
+        let rules: Redactions = Arc::new(RedactionRules {
+            statements: vec![("'secret'".into(), ":p".into())],
+            values: vec!["secret".into()],
+        });
+        let inside = with_thread_redactions(Some(rules.clone()), || {
             assert!(current_redactions().is_some());
-            redact("SELECT 'secret'")
+            redact("SELECT 'secret'").0
         });
         assert_eq!(inside, "SELECT :p");
         assert!(current_redactions().is_none(), "scope restored on exit");
-        let in_task = crate::get_runtime()
-            .block_on(with_redactions(pairs, async { redact("SELECT 'secret'") }));
+        let in_task = crate::get_runtime().block_on(with_redactions(rules, async {
+            redact("SELECT 'secret'").0
+        }));
         assert_eq!(in_task, "SELECT :p");
     }
 }

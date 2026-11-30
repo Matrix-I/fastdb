@@ -225,10 +225,10 @@ pub struct Workspace {
     pub schema_action_modal: Option<schema_action_modal::SchemaActionModal>,
     pub import_modal: Option<import_modal::ImportModal>,
     pub params_modal: Option<params_modal::ParameterBindingModal>,
-    /// Per tab: executed text of the last parameterised run mapped to the text the
-    /// SQL log may show. Kept for the tab because paging re-runs the same statement.
-    tab_redactions: HashMap<u64, Vec<(String, String)>>,
-    pending_redactions: Option<(u64, Vec<(String, String)>)>,
+    /// Per tab: statement & bound-value redaction rules for the last parameterised run.
+    /// Kept for the tab because paging re-runs the same statement.
+    tab_redactions: HashMap<u64, db_wire::sql_observer::RedactionRules>,
+    pending_redactions: Option<(u64, db_wire::sql_observer::RedactionRules)>,
     pub snippet_modal: Option<snippet_modal::SnippetModal>,
     pub script_chooser: Option<ScriptChooser>,
 

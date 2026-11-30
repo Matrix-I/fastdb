@@ -101,11 +101,28 @@ impl ScriptControl {
         self.plan = Some((provider, analyze));
         self
     }
-    /// Logs `(executed text, replacement)` pairs instead of the executed text,
-    /// so values typed into a parameter prompt stay out of the SQL log.
-    pub fn with_redactions(mut self, redactions: Vec<(String, String)>) -> Self {
-        self.redactions = (!redactions.is_empty()).then(|| std::sync::Arc::new(redactions));
+    /// Logs `(executed text, replacement)` pairs and scrubs bound parameter values
+    /// from errors before they enter diagnostics, while keeping executed SQL intact.
+    pub fn with_redactions(
+        mut self,
+        statements: Vec<(String, String)>,
+        values: Vec<String>,
+    ) -> Self {
+        let rules = crate::sql_observer::RedactionRules { statements, values };
+        self.redactions = (!rules.is_empty()).then(|| std::sync::Arc::new(rules));
         self
+    }
+    pub fn redact_sql(&self, sql: &str) -> String {
+        match &self.redactions {
+            Some(rules) => crate::sql_observer::apply_redactions(sql, &rules.statements),
+            None => sql.to_owned(),
+        }
+    }
+    pub fn redact_error(&self, error: &str) -> String {
+        match &self.redactions {
+            Some(rules) => crate::sql_observer::redact_error(error, rules),
+            None => error.to_owned(),
+        }
     }
     pub fn with_timeout(timeout: Option<Duration>) -> Self {
         Self {
@@ -302,10 +319,6 @@ async fn run_script_inner(
                 })
             })
             .unwrap_or_else(|| sql.clone());
-        let display_sql = match &control.redactions {
-            Some(redactions) => crate::sql_observer::apply_redactions(&display_sql, redactions),
-            None => display_sql,
-        };
         send(
             &tx,
             &control,

@@ -47,10 +47,13 @@ pub async fn execute_with_timeout(
     let worker_driver = driver.clone();
     let control = Arc::new(ExecutionControl::default());
     let worker_control = control.clone();
+    let redactions = crate::sql_observer::current_redactions();
     let worker = tokio::spawn(async move {
-        worker_driver
-            .execute_streaming_controlled(&sql, events, worker_control)
-            .await
+        let run = worker_driver.execute_streaming_controlled(&sql, events, worker_control);
+        match redactions {
+            Some(rules) => crate::sql_observer::with_redactions(rules, run).await,
+            None => run.await,
+        }
     });
     let timer = deadline(timeout);
     tokio::pin!(timer);

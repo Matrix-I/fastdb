@@ -104,6 +104,14 @@ impl Workspace {
         ) {
             Ok(statements) => Some(statements),
             Err(error) => {
+                let tab_id = self.tabs[index].id;
+                if self
+                    .pending_redactions
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == tab_id)
+                {
+                    self.pending_redactions = None;
+                }
                 self.tabs[index].current_result.last_error = Some(error);
                 cx.notify();
                 None
@@ -146,7 +154,7 @@ impl Workspace {
             control = control.with_plan(self.tab_provider(index), analyze);
         }
         if !redactions.is_empty() {
-            control = control.with_redactions(redactions);
+            control = control.with_redactions(redactions.statements, redactions.values);
         }
         let control = Arc::new(control);
         let tab = &mut self.tabs[index];
@@ -272,14 +280,16 @@ impl Workspace {
                 tab.transaction_state = "Transaction failed; Rollback required".into();
             }
             ScriptEvent::StatementStarted { sql } => {
+                let logged_sql = control.redact_sql(&sql);
                 if let Some(connection) = &tab.connection_id {
-                    self.query_history.record(connection.clone(), sql.clone());
+                    self.query_history
+                        .record(connection.clone(), logged_sql.clone());
                 }
                 let is_plan = super::transaction_mode::statement_is_plan(
                     matches!(kind, ExecutionKind::Plan { .. }),
                     &sql,
                 );
-                tab.begin_session_statement(sql, is_plan);
+                tab.begin_session_statement(sql, &logged_sql, is_plan);
                 tab.requested_plan_provider = is_plan.then_some(provider);
                 tab.script_status = Some("Running script on a dedicated session…".into());
             }
@@ -290,6 +300,13 @@ impl Workspace {
                 {
                     tab.transaction_state = state.into();
                 }
+                let event = match event {
+                    StreamEvent::Error(error) => StreamEvent::Error(control.redact_error(&error)),
+                    StreamEvent::Notice(notice) => {
+                        StreamEvent::Notice(control.redact_error(&notice))
+                    }
+                    other => other,
+                };
                 tab.apply_stream_event(event);
             }
             ScriptEvent::CleaningUp => {
@@ -298,6 +315,8 @@ impl Workspace {
                     Some("Closing script session and rolling back any open transaction…".into());
             }
             ScriptEvent::Finished(mut outcome) => {
+                outcome.error = outcome.error.map(|err| control.redact_error(&err));
+                outcome.cleanup_error = outcome.cleanup_error.map(|err| control.redact_error(&err));
                 if let ExecutionKind::Settings(setting) = kind
                     && outcome.error.is_none()
                     && outcome.cleanup_error.is_none()

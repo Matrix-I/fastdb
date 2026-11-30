@@ -315,7 +315,7 @@ impl Workspace {
             let recorded = tab.current_result.script_sql.clone().unwrap_or(sql.clone());
             self.query_history.record(
                 connection.clone(),
-                db_wire::sql_observer::apply_redactions(&recorded, &redactions),
+                db_wire::sql_observer::apply_redactions(&recorded, &redactions.statements),
             );
         }
         if !tab.is_script() && tab.column_editor.is_none() && !append {
@@ -328,7 +328,10 @@ impl Workspace {
                 });
         }
         tab.execution_log
-            .start(&db_wire::sql_observer::apply_redactions(&sql, &redactions));
+            .start(&db_wire::sql_observer::apply_redactions(
+                &sql,
+                &redactions.statements,
+            ));
         let timeout = tab.statement_timeout();
         tab.begin_fetch(paged, append);
         let tab_id = tab.id;
@@ -345,19 +348,33 @@ impl Workspace {
         cx.notify();
 
         let (event_tx, event_rx) = flume::unbounded();
+        let redactions = std::sync::Arc::new(redactions);
         let execution =
             db_wire::execution::execute_with_timeout(driver.clone(), sql, event_tx, timeout);
         if redactions.is_empty() {
             db_wire::get_runtime().spawn(execution);
         } else {
             db_wire::get_runtime().spawn(db_wire::sql_observer::with_redactions(
-                std::sync::Arc::new(redactions),
+                redactions.clone(),
                 execution,
             ));
         }
 
         cx.spawn(async move |this, cx| {
             while let Ok(event) = event_rx.recv_async().await {
+                let event = if redactions.is_empty() {
+                    event
+                } else {
+                    match event {
+                        StreamEvent::Error(error) => StreamEvent::Error(
+                            db_wire::sql_observer::redact_error(&error, &redactions),
+                        ),
+                        StreamEvent::Notice(notice) => StreamEvent::Notice(
+                            db_wire::sql_observer::redact_error(&notice, &redactions),
+                        ),
+                        other => other,
+                    }
+                };
                 let keep_listening = this
                     .update(cx, |this, cx| {
                         let keep = this.apply_query_event(generation, tab_id, event);
