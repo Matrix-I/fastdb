@@ -688,6 +688,40 @@ impl TabState {
         self.close_record_view();
         true
     }
+
+    /// Closes the in-place cell editor without saving typed text and drops any
+    /// departure-guard error once no staged changes remain.
+    pub(super) fn cancel_cell_edit(&mut self) {
+        self.current_result.grid.editing_cell = None;
+        super::data_edit::clear_pending_edit_guard_error(self);
+    }
+
+    /// Drops every staged edit on this tab and clears any departure-guard error.
+    pub(super) fn discard_pending_edits(&mut self) {
+        self.current_result.grid.editing_cell = None;
+        if self.record_view.as_ref().is_some_and(|view| view.compact) {
+            self.leave_record_view();
+        }
+        let had_rows = !self.current_result.grid.changeset.inserted_rows.is_empty();
+        self.current_result
+            .grid
+            .stage(|changeset| changeset.clear());
+        if had_rows {
+            self.current_result.grid.selection.clear();
+        }
+        super::data_edit::clear_pending_edit_guard_error(self);
+    }
+
+    /// Undoes (`redo == false`) or redoes the last staged change and clears any
+    /// departure-guard error if the changeset returns to clean.
+    pub(super) fn step_pending_edits(&mut self, redo: bool) {
+        if self.current_result.grid.step_staged_edits(redo)
+            && self.record_view.as_ref().is_some_and(|view| view.compact)
+        {
+            self.leave_record_view();
+        }
+        super::data_edit::clear_pending_edit_guard_error(self);
+    }
 }
 #[cfg(test)]
 mod relocated_tests {

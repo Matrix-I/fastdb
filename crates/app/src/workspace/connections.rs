@@ -441,22 +441,7 @@ impl Workspace {
         self.save_then(ids, AfterSave::Disconnect(conn_id.to_string()), cx);
     }
     pub(super) fn disconnect_by_id_now(&mut self, conn_id: &str) {
-        for tab in &mut self.tabs {
-            if tab.connection_id.as_deref() == Some(conn_id) {
-                tab.tab_session.close();
-                tab.tab_session = Arc::default();
-                if let Some(session) = &mut tab.context_session {
-                    session.driver = None;
-                }
-                if let Some(c) = &mut tab.column_editor {
-                    c.source_driver = None;
-                }
-                tab.current_result.query_edit_driver = None;
-                super::data_edit::clear_pending_edit_guard_error(tab);
-                tab.transaction_state = "Session closed".into();
-                tab.script_status = Some("Session closed by disconnect".into());
-            }
-        }
+        disconnect_tabs_for_connection(&mut self.tabs, conn_id);
         if let Some(operation) = self
             .operations
             .active()
@@ -895,6 +880,25 @@ impl Workspace {
     }
 }
 
+fn disconnect_tabs_for_connection(tabs: &mut [TabState], conn_id: &str) {
+    for tab in tabs {
+        if tab.connection_id.as_deref() == Some(conn_id) {
+            tab.tab_session.close();
+            tab.tab_session = Arc::default();
+            if let Some(session) = &mut tab.context_session {
+                session.driver = None;
+            }
+            if let Some(c) = &mut tab.column_editor {
+                c.source_driver = None;
+            }
+            tab.current_result.query_edit_driver = None;
+            super::data_edit::clear_pending_edit_guard_error(tab);
+            tab.transaction_state = "Session closed".into();
+            tab.script_status = Some("Session closed by disconnect".into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod metadata_tests {
     use super::fetch_schema_metadata;
@@ -950,5 +954,25 @@ mod metadata_tests {
             assert!(metadata.indexes.is_empty());
             assert_eq!(metadata.states.get(&F::ForeignKeys),Some(&MetadataState::Ready));
         });
+    }
+
+    #[test]
+    fn disconnect_clears_stale_guard_banner_only_on_clean_matching_tabs() {
+        let mut clean_target = crate::workspace::TabState::blank(1);
+        clean_target.connection_id = Some("conn_a".into());
+        clean_target.current_result.last_error =
+            Some("Save or Cancel row edits before continuing".into());
+
+        let mut unrelated_conn = crate::workspace::TabState::blank(2);
+        unrelated_conn.connection_id = Some("conn_b".into());
+        unrelated_conn.current_result.last_error =
+            Some("Save or Cancel row edits before continuing".into());
+
+        let mut tabs = [clean_target, unrelated_conn];
+        super::disconnect_tabs_for_connection(&mut tabs, "conn_a");
+
+        assert_eq!(tabs[0].current_result.last_error, None);
+        assert_eq!(tabs[0].transaction_state, "Session closed");
+        assert!(tabs[1].current_result.last_error.is_some());
     }
 }

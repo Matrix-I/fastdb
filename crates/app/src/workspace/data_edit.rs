@@ -323,8 +323,7 @@ impl Workspace {
             return;
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.current_result.grid.editing_cell = None;
-            clear_pending_edit_guard_error(tab);
+            tab.cancel_cell_edit();
         }
     }
 
@@ -527,16 +526,7 @@ impl Workspace {
             return;
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.current_result.grid.editing_cell = None;
-            if tab.record_view.as_ref().is_some_and(|view| view.compact) {
-                tab.leave_record_view();
-            }
-            let had_rows = !tab.current_result.grid.changeset.inserted_rows.is_empty();
-            tab.current_result.grid.stage(|changeset| changeset.clear());
-            if had_rows {
-                tab.current_result.grid.selection.clear();
-            }
-            clear_pending_edit_guard_error(tab);
+            tab.discard_pending_edits();
         }
     }
 
@@ -547,15 +537,9 @@ impl Workspace {
             return;
         }
         self.commit_cell_edit();
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
-        if tab.current_result.grid.step_staged_edits(redo)
-            && tab.record_view.as_ref().is_some_and(|view| view.compact)
-        {
-            tab.leave_record_view();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.step_pending_edits(redo);
         }
-        clear_pending_edit_guard_error(tab);
     }
 
     pub(super) fn table_edit_statements(&self, index: usize) -> Result<Vec<String>, String> {
@@ -977,5 +961,45 @@ mod value_tests {
             tab.current_result.last_error.as_deref(),
             Some("Connection lost")
         );
+    }
+
+    #[test]
+    fn cancel_cell_edit_clears_guard_banner_when_no_other_draft_remains() {
+        let mut tab = TabState::blank(1);
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+        tab.current_result.last_error = Some("Save or Cancel row edits before continuing".into());
+        tab.cancel_cell_edit();
+        assert!(tab.current_result.grid.editing_cell.is_none());
+        assert_eq!(tab.current_result.last_error, None);
+    }
+
+    #[test]
+    fn discard_pending_edits_clears_guard_banner() {
+        let mut tab = TabState::blank(1);
+        tab.current_result
+            .grid
+            .stage(|changes| changes.set_cell(0, 0, None, Some("draft".into())));
+        tab.current_result.last_error = Some("Save or Cancel row edits before continuing".into());
+        tab.discard_pending_edits();
+        assert!(!tab.current_result.grid.changeset.is_dirty());
+        assert_eq!(tab.current_result.last_error, None);
+    }
+
+    #[test]
+    fn step_pending_edits_undo_to_clean_clears_guard_banner() {
+        let mut tab = TabState::blank(1);
+        tab.current_result
+            .grid
+            .stage(|changes| changes.set_cell(0, 0, None, Some("draft".into())));
+        tab.current_result.last_error = Some("Save or Cancel row edits before continuing".into());
+        tab.step_pending_edits(false);
+        assert!(!tab.current_result.grid.changeset.is_dirty());
+        assert_eq!(tab.current_result.last_error, None);
     }
 }
