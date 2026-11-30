@@ -251,11 +251,9 @@ pub fn generate_schema_ddl(kind: DbDriverKind, action: &SchemaAction) -> Result<
             validate_identifier(view)?;
             validate_identifier(new_name)?;
             match kind {
-                DbDriverKind::Sqlite => Ok(format!(
-                    "ALTER TABLE {} RENAME TO {};",
-                    dialect.quote_ident(view),
-                    dialect.quote_ident(new_name)
-                )),
+                DbDriverKind::Sqlite => {
+                    Err("SQLite cannot rename a view; recreate it under the new name".into())
+                }
                 DbDriverKind::MySql | DbDriverKind::MariaDb => Ok(format!(
                     "RENAME TABLE {} TO {};",
                     dialect.qualified_table(schema, view),
@@ -515,6 +513,29 @@ mod tests {
         assert_eq!(
             generate_schema_ddl(DbDriverKind::Sqlite, &drop_view).unwrap(),
             "DROP VIEW \"v\";"
+        );
+    }
+
+    #[test]
+    fn rename_view_dialect_variations() {
+        let rename = SchemaAction::RenameView {
+            schema: "s".into(),
+            view: "old_v".into(),
+            new_name: "new_v".into(),
+        };
+        assert_eq!(
+            generate_schema_ddl(DbDriverKind::Postgres, &rename).unwrap(),
+            "ALTER VIEW \"s\".\"old_v\" RENAME TO \"new_v\";"
+        );
+        assert_eq!(
+            generate_schema_ddl(DbDriverKind::MySql, &rename).unwrap(),
+            "RENAME TABLE `s`.`old_v` TO `s`.`new_v`;"
+        );
+        // ALTER TABLE rejects views on SQLite ("view may not be altered").
+        assert!(
+            generate_schema_ddl(DbDriverKind::Sqlite, &rename)
+                .unwrap_err()
+                .contains("cannot rename a view")
         );
     }
 
