@@ -42,6 +42,73 @@ pub fn with_thread_session<T>(session: String, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Pairs of `(executed text, logged replacement)`. A statement that embeds an
+/// executed text is logged with the replacement instead, so literal values the
+/// user typed into a parameter prompt never reach the SQL log.
+pub type Redactions = Arc<Vec<(String, String)>>;
+
+tokio::task_local! {
+    static TASK_REDACTIONS: Redactions;
+}
+
+thread_local! {
+    static THREAD_REDACTIONS: std::cell::RefCell<Option<Redactions>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Scopes an async execution to a set of redactions.
+pub async fn with_redactions<F: std::future::Future>(
+    redactions: Redactions,
+    future: F,
+) -> F::Output {
+    TASK_REDACTIONS.scope(redactions, future).await
+}
+
+/// Scopes a blocking execution to a set of redactions.
+pub fn with_thread_redactions<T>(redactions: Option<Redactions>, run: impl FnOnce() -> T) -> T {
+    struct Guard(Option<Redactions>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            THREAD_REDACTIONS.with(|slot| *slot.borrow_mut() = previous);
+        }
+    }
+    let previous =
+        THREAD_REDACTIONS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), redactions));
+    let _guard = Guard(previous);
+    run()
+}
+
+/// The redactions in force on this task or thread, to carry across a spawn.
+pub fn current_redactions() -> Option<Redactions> {
+    TASK_REDACTIONS
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| THREAD_REDACTIONS.with(|slot| slot.borrow().clone()))
+}
+
+/// Replaces executed text with its logged replacement: a whole-statement match
+/// wins, otherwise every embedded occurrence is replaced (e.g. inside an
+/// `EXPLAIN` wrapper). Statements that contain no executed text are unchanged.
+pub fn apply_redactions(sql: &str, redactions: &[(String, String)]) -> String {
+    if let Some((_, replacement)) = redactions.iter().find(|(executed, _)| executed == sql) {
+        return replacement.clone();
+    }
+    let mut logged = sql.to_owned();
+    for (executed, replacement) in redactions {
+        if !executed.is_empty() {
+            logged = logged.replace(executed.as_str(), replacement);
+        }
+    }
+    logged
+}
+
+fn redact(sql: &str) -> String {
+    match current_redactions() {
+        Some(redactions) => apply_redactions(sql, &redactions),
+        None => sql.to_owned(),
+    }
+}
+
 pub fn current_session(provider: &'static str) -> String {
     TASK_SESSION
         .try_with(Clone::clone)
@@ -125,15 +192,18 @@ impl Statement {
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
             .and_then(Weak::upgrade);
-        let record = observer.as_ref().map(|_| SqlRecord {
-            started_at: Utc::now(),
-            provider,
-            session: current_session(provider),
-            kind: classify_sql(sql),
-            sql: sql.to_owned(),
-            elapsed_ms: 0,
-            rows: None,
-            result: "Cancelled or interrupted".into(),
+        let record = observer.as_ref().map(|_| {
+            let sql = redact(sql);
+            SqlRecord {
+                started_at: Utc::now(),
+                provider,
+                session: current_session(provider),
+                kind: classify_sql(&sql),
+                sql,
+                elapsed_ms: 0,
+                rows: None,
+                result: "Cancelled or interrupted".into(),
+            }
         });
         Self {
             observer,
@@ -254,5 +324,40 @@ mod tests {
         let scoped = with_thread_session("sqlite-session-7".into(), || current_session("SQLite"));
         assert_eq!(scoped, "sqlite-session-7");
         assert_eq!(current_session("SQLite"), "SQLite");
+    }
+
+    #[test]
+    fn redactions_replace_whole_and_embedded_text_but_not_other_statements() {
+        let pairs = vec![(
+            "SELECT 'secret' AS v".to_owned(),
+            "SELECT :p AS v".to_owned(),
+        )];
+        assert_eq!(
+            apply_redactions("SELECT 'secret' AS v", &pairs),
+            "SELECT :p AS v"
+        );
+        assert_eq!(
+            apply_redactions("EXPLAIN SELECT 'secret' AS v", &pairs),
+            "EXPLAIN SELECT :p AS v"
+        );
+        for untouched in ["BEGIN", "SHOW WARNINGS LIMIT 20", "SELECT 1"] {
+            assert_eq!(apply_redactions(untouched, &pairs), untouched);
+        }
+        assert_eq!(apply_redactions("x", &[(String::new(), "y".into())]), "x");
+    }
+
+    #[test]
+    fn redaction_scopes_apply_and_restore() {
+        assert_eq!(redact("SELECT 'secret'"), "SELECT 'secret'");
+        let pairs: Redactions = Arc::new(vec![("'secret'".into(), ":p".into())]);
+        let inside = with_thread_redactions(Some(pairs.clone()), || {
+            assert!(current_redactions().is_some());
+            redact("SELECT 'secret'")
+        });
+        assert_eq!(inside, "SELECT :p");
+        assert!(current_redactions().is_none(), "scope restored on exit");
+        let in_task = crate::get_runtime()
+            .block_on(with_redactions(pairs, async { redact("SELECT 'secret'") }));
+        assert_eq!(in_task, "SELECT :p");
     }
 }

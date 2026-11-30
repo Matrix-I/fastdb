@@ -334,9 +334,14 @@ impl DatabaseDriver for SqliteDriver {
     ) -> Result<()> {
         let conn = Arc::clone(&self.conn);
         let sql = sql.to_string();
+        let redactions = crate::sql_observer::current_redactions();
         // rusqlite is synchronous; keep it off the async workers so cancel_active_query can interrupt it
         crate::get_runtime()
-            .spawn_blocking(move || Self::stream_blocking(&conn, &sql, &event_tx, None))
+            .spawn_blocking(move || {
+                crate::sql_observer::with_thread_redactions(redactions, || {
+                    Self::stream_blocking(&conn, &sql, &event_tx, None)
+                })
+            })
             .await
             .map_err(|e| anyhow::anyhow!("SQLite worker failed: {e}"))?
     }
@@ -350,8 +355,13 @@ impl DatabaseDriver for SqliteDriver {
         control.check()?;
         let conn = self.conn.clone();
         let sql = sql.to_owned();
+        let redactions = crate::sql_observer::current_redactions();
         crate::get_runtime()
-            .spawn_blocking(move || Self::stream_blocking(&conn, &sql, &tx, Some(&control)))
+            .spawn_blocking(move || {
+                crate::sql_observer::with_thread_redactions(redactions, || {
+                    Self::stream_blocking(&conn, &sql, &tx, Some(&control))
+                })
+            })
             .await
             .map_err(|error| anyhow::anyhow!("SQLite worker failed: {error}"))?
     }

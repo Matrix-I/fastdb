@@ -202,20 +202,23 @@ impl OdbcDriver {
     {
         let this = self.clone();
         let session = crate::sql_observer::current_session(self.config.driver.name());
+        let redactions = crate::sql_observer::current_redactions();
         crate::run_on_shared_runtime(async move {
             tokio::task::spawn_blocking(move || {
                 crate::sql_observer::with_thread_session(session, || {
-                    let mut connection = this.connection.lock();
-                    if this.closed.load(Ordering::Acquire) {
-                        bail!("ODBC session is closed");
-                    }
-                    if connection.is_none() {
-                        if this.dedicated {
-                            bail!("ODBC session has no connection");
+                    crate::sql_observer::with_thread_redactions(redactions, || {
+                        let mut connection = this.connection.lock();
+                        if this.closed.load(Ordering::Acquire) {
+                            bail!("ODBC session is closed");
                         }
-                        *connection = Some(this.connect()?);
-                    }
-                    operation(connection.as_ref().unwrap(), &this)
+                        if connection.is_none() {
+                            if this.dedicated {
+                                bail!("ODBC session has no connection");
+                            }
+                            *connection = Some(this.connect()?);
+                        }
+                        operation(connection.as_ref().unwrap(), &this)
+                    })
                 })
             })
             .await

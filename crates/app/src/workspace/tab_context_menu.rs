@@ -93,6 +93,7 @@ impl Workspace {
                 !ids.contains(&self.tabs[i].id)
             });
         self.tabs.retain(|tab| !ids.contains(&tab.id));
+        self.tab_redactions.retain(|id, _| !ids.contains(id));
         self.active_tab = active_id
             .and_then(|id| self.tabs.iter().position(|t| t.id == id))
             .unwrap_or(new_index);

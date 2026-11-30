@@ -78,6 +78,7 @@ pub struct ScriptControl {
     timeout: Option<Duration>,
     native_manual_statement: Option<fn(&str) -> bool>,
     plan: Option<(DbDriverKind, bool)>,
+    redactions: Option<crate::sql_observer::Redactions>,
     cancel: tokio::sync::watch::Sender<bool>,
     finished: tokio::sync::watch::Sender<bool>,
 }
@@ -87,6 +88,7 @@ impl Default for ScriptControl {
             timeout: None,
             native_manual_statement: None,
             plan: None,
+            redactions: None,
             cancel: tokio::sync::watch::channel(false).0,
             finished: tokio::sync::watch::channel(false).0,
         }
@@ -97,6 +99,12 @@ impl ScriptControl {
     /// and an injected implicit BEGIN remain ordinary statements.
     pub fn with_plan(mut self, provider: DbDriverKind, analyze: bool) -> Self {
         self.plan = Some((provider, analyze));
+        self
+    }
+    /// Logs `(executed text, replacement)` pairs instead of the executed text,
+    /// so values typed into a parameter prompt stay out of the SQL log.
+    pub fn with_redactions(mut self, redactions: Vec<(String, String)>) -> Self {
+        self.redactions = (!redactions.is_empty()).then(|| std::sync::Arc::new(redactions));
         self
     }
     pub fn with_timeout(timeout: Option<Duration>) -> Self {
@@ -294,6 +302,10 @@ async fn run_script_inner(
                 })
             })
             .unwrap_or_else(|| sql.clone());
+        let display_sql = match &control.redactions {
+            Some(redactions) => crate::sql_observer::apply_redactions(&display_sql, redactions),
+            None => display_sql,
+        };
         send(
             &tx,
             &control,
@@ -318,6 +330,14 @@ async fn run_script_inner(
                         session.execute_plan(provider, &sql, analyze, row_tx).await
                     }
                     None => session.execute_streaming(&sql, row_tx).await,
+                }
+            };
+            let operation = async {
+                match control.redactions.clone() {
+                    Some(redactions) => {
+                        crate::sql_observer::with_redactions(redactions, operation).await
+                    }
+                    None => operation.await,
                 }
             };
             let execution = crate::sql_observer::with_session(session_id, operation);

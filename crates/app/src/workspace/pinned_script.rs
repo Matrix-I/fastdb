@@ -120,6 +120,14 @@ impl Workspace {
         timeout: Option<std::time::Duration>,
         cx: &mut Context<Self>,
     ) {
+        let tab_id = self.tabs[index].id;
+        let redactions = self
+            .pending_redactions
+            .take()
+            .filter(|(id, _)| *id == tab_id)
+            .map(|(_, pairs)| pairs)
+            .unwrap_or_default();
+        self.tab_redactions.remove(&tab_id);
         if self.tabs[index].current_result.grid.changeset.is_dirty()
             || self.tabs[index].current_result.grid.editing_cell.is_some()
         {
@@ -136,6 +144,9 @@ impl Workspace {
         );
         if let ExecutionKind::Plan { analyze } = kind {
             control = control.with_plan(self.tab_provider(index), analyze);
+        }
+        if !redactions.is_empty() {
+            control = control.with_redactions(redactions);
         }
         let control = Arc::new(control);
         let tab = &mut self.tabs[index];
