@@ -137,19 +137,22 @@ impl ScriptSession for SqliteScriptSession {
         let closed = self.closed.clone();
         let sql = sql.to_owned();
         let session = format!("SQLite#{:x}", Arc::as_ptr(&self.connection) as usize);
+        let redactions = crate::sql_observer::current_redactions();
         crate::get_runtime()
             .spawn_blocking(move || {
                 crate::sql_observer::with_thread_session(session, || {
-                    // Hold the slot through execution so closure cannot race a queued
-                    // worker. Cancellation interrupts independently of this lock.
-                    let mut slot = slot.lock();
-                    anyhow::ensure!(!closed.load(Ordering::SeqCst), "Script session is closed");
-                    let connection = slot.as_ref().context("Script session is closed")?;
-                    let result = SqliteDriver::stream_blocking(connection, &sql, &tx, None);
-                    if closed.load(Ordering::SeqCst) {
-                        slot.take();
-                    }
-                    result
+                    crate::sql_observer::with_thread_redactions(redactions, || {
+                        // Hold the slot through execution so closure cannot race a queued
+                        // worker. Cancellation interrupts independently of this lock.
+                        let mut slot = slot.lock();
+                        anyhow::ensure!(!closed.load(Ordering::SeqCst), "Script session is closed");
+                        let connection = slot.as_ref().context("Script session is closed")?;
+                        let result = SqliteDriver::stream_blocking(connection, &sql, &tx, None);
+                        if closed.load(Ordering::SeqCst) {
+                            slot.take();
+                        }
+                        result
+                    })
                 })
             })
             .await

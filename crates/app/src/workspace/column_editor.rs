@@ -220,6 +220,7 @@ impl Workspace {
                         .map(|t| t.id)
                 {
                     this.tabs.retain(|t| t.id != id);
+                    this.tab_redactions.remove(&id);
                     this.active_tab = this.tabs.iter().position(|t| t.id == other).unwrap_or(0);
                     cx.notify();
                     return;

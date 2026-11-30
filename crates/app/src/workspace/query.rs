@@ -258,6 +258,15 @@ impl Workspace {
         append: bool,
         cx: &mut Context<Self>,
     ) {
+        let tab_id = self.tabs.get(index).map(|t| t.id);
+        let pending = if append {
+            None
+        } else {
+            self.pending_redactions
+                .take()
+                .filter(|(id, _)| Some(*id) == tab_id)
+                .map(|(_, pairs)| pairs)
+        };
         let Some(driver) = self.tab_session(index).driver.clone() else {
             if !self.form.is_connecting {
                 let owner = self.tabs.get(index).and_then(|t| t.connection_id.clone());
@@ -283,14 +292,30 @@ impl Workspace {
             self.start_table_query(index, driver, sql, paged, append, cx);
             return;
         }
+        let tab_id = self.tabs[index].id;
+        let redactions = if append {
+            self.tab_redactions
+                .get(&tab_id)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            let pairs = pending.unwrap_or_default();
+            if paged && !pairs.is_empty() {
+                self.tab_redactions.insert(tab_id, pairs.clone());
+            } else {
+                self.tab_redactions.remove(&tab_id);
+            }
+            pairs
+        };
         let tab = &mut self.tabs[index];
         if tab.is_script()
             && !append
             && let Some(connection) = tab.connection_id.as_ref()
         {
+            let recorded = tab.current_result.script_sql.clone().unwrap_or(sql.clone());
             self.query_history.record(
                 connection.clone(),
-                tab.current_result.script_sql.clone().unwrap_or(sql.clone()),
+                db_wire::sql_observer::apply_redactions(&recorded, &redactions.statements),
             );
         }
         if !tab.is_script() && tab.column_editor.is_none() && !append {
@@ -302,7 +327,11 @@ impl Workspace {
                     criteria: tab.filter_spec.clone(),
                 });
         }
-        tab.execution_log.start(&sql);
+        tab.execution_log
+            .start(&db_wire::sql_observer::apply_redactions(
+                &sql,
+                &redactions.statements,
+            ));
         let timeout = tab.statement_timeout();
         tab.begin_fetch(paged, append);
         let tab_id = tab.id;
@@ -319,15 +348,27 @@ impl Workspace {
         cx.notify();
 
         let (event_tx, event_rx) = flume::unbounded();
-        db_wire::get_runtime().spawn(db_wire::execution::execute_with_timeout(
-            driver.clone(),
-            sql,
-            event_tx,
-            timeout,
-        ));
+        let redactions = std::sync::Arc::new(redactions);
+        let execution =
+            db_wire::execution::execute_with_timeout(driver.clone(), sql, event_tx, timeout);
+        if redactions.is_empty() {
+            db_wire::get_runtime().spawn(execution);
+        } else {
+            db_wire::get_runtime().spawn(db_wire::sql_observer::with_redactions(
+                redactions.clone(),
+                execution,
+            ));
+        }
 
         cx.spawn(async move |this, cx| {
             while let Ok(event) = event_rx.recv_async().await {
+                let event = if redactions.is_empty() {
+                    event
+                } else {
+                    super::pinned_script::redact_stream_event(event, |text| {
+                        db_wire::sql_observer::redact_error(text, &redactions)
+                    })
+                };
                 let keep_listening = this
                     .update(cx, |this, cx| {
                         let keep = this.apply_query_event(generation, tab_id, event);

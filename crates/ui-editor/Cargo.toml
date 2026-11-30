@@ -9,4 +9,3 @@ gpui.workspace = true
 ropey.workspace = true
 ui-core.workspace = true
 sql-intel.workspace = true
-platform-hal.workspace = true

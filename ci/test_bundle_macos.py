@@ -86,7 +86,19 @@ class BundleTests(unittest.TestCase):
                        check=True, capture_output=True, timeout=10)
 
     def test_missing_minisign_leaves_unsigned_checksums(self):
-        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin:{Path.home() / '.cargo/bin'}"
+        # A distro minisign in /usr/bin would stay visible on PATH, so link every
+        # other tool into a private directory instead.
+        clean = self.root / "no-minisign-bin"
+        clean.mkdir()
+        for directory in (Path("/usr/bin"), Path("/bin")):
+            if not directory.is_dir():
+                continue
+            for tool in directory.iterdir():
+                link = clean / tool.name
+                if tool.name != "minisign" and not link.exists():
+                    link.symlink_to(tool)
+        self.env["HOME"] = str(self.root)
+        self.env["PATH"] = f"{self.bin}:{clean}"
         self.assertIn("minisign not installed", self.run_bundle().stderr)
         self.assert_checksums()
 

@@ -580,27 +580,31 @@ impl Workspace {
                         },
                         cx,
                     ))
-                    .child(separator())
-                    .child(item(
-                        "nav-menu-view-rename",
-                        "icons/edit.svg",
-                        "Rename View…",
-                        is_connected,
-                        NavMenuAction::RenameView {
-                            schema: schema.clone(),
-                            view: view.clone(),
-                        },
-                        cx,
-                    ))
-                    .child(separator())
-                    .child(item(
-                        "nav-menu-view-drop",
-                        "icons/delete.svg",
-                        "Drop View…",
-                        is_connected,
-                        NavMenuAction::DropView { schema, view },
-                        cx,
-                    ));
+                    .child(separator());
+                // SQLite cannot rename a view in place (ALTER TABLE rejects views).
+                if self.connections.session(&conn_id).kind != DbDriverKind::Sqlite {
+                    panel = panel
+                        .child(item(
+                            "nav-menu-view-rename",
+                            "icons/edit.svg",
+                            "Rename View…",
+                            is_connected,
+                            NavMenuAction::RenameView {
+                                schema: schema.clone(),
+                                view: view.clone(),
+                            },
+                            cx,
+                        ))
+                        .child(separator());
+                }
+                panel = panel.child(item(
+                    "nav-menu-view-drop",
+                    "icons/delete.svg",
+                    "Drop View…",
+                    is_connected,
+                    NavMenuAction::DropView { schema, view },
+                    cx,
+                ));
             }
             NavContextTarget::Folder {
                 schema, is_views, ..

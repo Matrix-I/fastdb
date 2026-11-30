@@ -9,5 +9,3 @@ tree-sitter.workspace = true
 tree-sitter-sequel.workspace = true
 rusqlite.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
-tracing.workspace = true

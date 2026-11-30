@@ -20,6 +20,8 @@ package="$work/output/fastdb_9.8.7_amd64.deb"
 [[ $(dpkg-deb -f "$package" Architecture) == amd64 ]]
 # Depends comes from dpkg-shlibdeps, so it always names the C library.
 dpkg-deb -f "$package" Depends | grep -Eq '(^|, )libc6 \(>= [0-9.]+\)'
+# GPUI loads Fontconfig at runtime, so the package must declare it explicitly.
+dpkg-deb -f "$package" Depends | grep -Eq '(^|, )libfontconfig1($|,| \()'
 
 dpkg-deb -x "$package" "$work/extracted"
 cmp "$binary" "$work/extracted/usr/bin/fastdb"

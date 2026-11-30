@@ -311,7 +311,7 @@ impl TabState {
         self.column_editor.is_none() && self.table_name.is_none()
     }
 
-    fn blank(id: u64) -> Self {
+    pub(super) fn blank(id: u64) -> Self {
         Self {
             id,
             title: String::new(),
@@ -504,8 +504,14 @@ impl TabState {
     }
 
     /// Run intent belongs to the newly initialized result, not the previous one.
-    pub(super) fn begin_session_statement(&mut self, sql: String, plan_requested: bool) {
-        self.execution_log.start(&sql);
+    /// `sql` stays executable for exports/reload while `logged_sql` hides bound values.
+    pub(super) fn begin_session_statement(
+        &mut self,
+        sql: String,
+        logged_sql: &str,
+        plan_requested: bool,
+    ) {
+        self.execution_log.start(logged_sql);
         self.new_script_result(sql);
         self.begin_fetch(false, false);
         self.plan_requested = plan_requested;
@@ -681,6 +687,40 @@ impl TabState {
         self.current_result.grid.clear_saved_edits();
         self.close_record_view();
         true
+    }
+
+    /// Closes the in-place cell editor without saving typed text and drops any
+    /// departure-guard error once no staged changes remain.
+    pub(super) fn cancel_cell_edit(&mut self) {
+        self.current_result.grid.editing_cell = None;
+        super::data_edit::clear_pending_edit_guard_error(self);
+    }
+
+    /// Drops every staged edit on this tab and clears any departure-guard error.
+    pub(super) fn discard_pending_edits(&mut self) {
+        self.current_result.grid.editing_cell = None;
+        if self.record_view.as_ref().is_some_and(|view| view.compact) {
+            self.leave_record_view();
+        }
+        let had_rows = !self.current_result.grid.changeset.inserted_rows.is_empty();
+        self.current_result
+            .grid
+            .stage(|changeset| changeset.clear());
+        if had_rows {
+            self.current_result.grid.selection.clear();
+        }
+        super::data_edit::clear_pending_edit_guard_error(self);
+    }
+
+    /// Undoes (`redo == false`) or redoes the last staged change and clears any
+    /// departure-guard error if the changeset returns to clean.
+    pub(super) fn step_pending_edits(&mut self, redo: bool) {
+        if self.current_result.grid.step_staged_edits(redo)
+            && self.record_view.as_ref().is_some_and(|view| view.compact)
+        {
+            self.leave_record_view();
+        }
+        super::data_edit::clear_pending_edit_guard_error(self);
     }
 }
 #[cfg(test)]
@@ -1382,7 +1422,8 @@ mod script_result_tests {
             Some(std::time::Duration::from_secs(30))
         );
         for n in 0..25 {
-            tab.begin_session_statement(format!("UPDATE t SET v = {n}"), false);
+            let sql = format!("UPDATE t SET v = {n}");
+            tab.begin_session_statement(sql.clone(), &sql, false);
             tab.apply_stream_event(db_wire::StreamEvent::CommandComplete {
                 affected_rows: Some(n),
             });
@@ -1509,24 +1550,49 @@ mod query_plan_tests {
     #[test]
     fn session_plan_intent_survives_initialization_and_result_switching() {
         let mut tab = tab();
-        tab.begin_session_statement("EXPLAIN (FORMAT JSON) SELECT 1".into(), true);
+        tab.begin_session_statement(
+            "EXPLAIN (FORMAT JSON) SELECT 1".into(),
+            "EXPLAIN (FORMAT JSON) SELECT 1",
+            true,
+        );
         assert!(tab.plan_requested);
         assert!(matches!(
             complete_plan(&mut tab, br#"[{"Plan":{"Node Type":"Result"}}]"#),
             QueryStatus::Done { .. }
         ));
         assert!(tab.current_result.show_plan);
-        tab.begin_session_statement("SELECT 2".into(), false);
+        tab.begin_session_statement("SELECT 2".into(), "SELECT 2", false);
         assert!(!tab.plan_requested);
         assert!(tab.current_result.query_plan.is_none());
         tab.select_result(0);
         assert!(tab.current_result.query_plan.is_some());
         tab.select_result(1);
         assert!(!tab.plan_requested);
-        tab.begin_session_statement("EXPLAIN SELECT missing".into(), true);
+        tab.begin_session_statement(
+            "EXPLAIN SELECT missing".into(),
+            "EXPLAIN SELECT missing",
+            true,
+        );
         tab.apply_stream_event(StreamEvent::Error("relation missing".into()));
         assert!(!tab.plan_requested);
         assert!(!tab.current_result.show_plan);
+    }
+
+    #[test]
+    fn begin_session_statement_keeps_executable_sql_and_logs_template() {
+        let mut tab = tab();
+        tab.begin_session_statement(
+            "SELECT * FROM items WHERE tag = 'secret_val'".into(),
+            "SELECT * FROM items WHERE tag = :tag",
+            false,
+        );
+        assert_eq!(
+            tab.current_result.script_sql.as_deref(),
+            Some("SELECT * FROM items WHERE tag = 'secret_val'")
+        );
+        let entry = tab.execution_log.messages().next().expect("logged entry");
+        assert!(entry.contains(":tag"), "{entry}");
+        assert!(!entry.contains("secret_val"));
     }
 
     #[test]

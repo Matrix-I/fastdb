@@ -22,6 +22,8 @@ enum Action {
     Sql {
         sql: String,
         events: flume::Sender<StreamEvent>,
+        // The worker task does not inherit the caller's task-locals.
+        redactions: Option<crate::sql_observer::Redactions>,
     },
     Insert(crate::transfer::batch::Batch),
     BeginTransfer {
@@ -134,6 +136,7 @@ impl ScriptSession for MySqlScriptSession {
         self.dispatch(Action::Sql {
             sql: sql.into(),
             events,
+            redactions: crate::sql_observer::current_redactions(),
         })
         .await
         .map(|_| ())
@@ -202,7 +205,14 @@ async fn worker(
             _ = closing.changed() => None,
             result = async {
                 match command.action {
-                    Action::Sql { sql, events } => MySqlDriver::stream_connection(&mut connection, sql, events, None, Instant::now(), read_only).await.map(|_| 0),
+                    Action::Sql { sql, events, redactions } => {
+                        let stream = MySqlDriver::stream_connection(&mut connection, sql, events, None, Instant::now(), read_only);
+                        match redactions {
+                            Some(redactions) => crate::sql_observer::with_redactions(redactions, stream).await,
+                            None => stream.await,
+                        }
+                        .map(|_| 0)
+                    }
                     Action::Insert(batch) => {
                         let sql = batch.sql(crate::DbDriverKind::MySql)?;
                         let values = batch.into_values().map(|value| match value {
