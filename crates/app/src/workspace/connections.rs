@@ -452,6 +452,7 @@ impl Workspace {
                     c.source_driver = None;
                 }
                 tab.current_result.query_edit_driver = None;
+                super::data_edit::clear_pending_edit_guard_error(tab);
                 tab.transaction_state = "Session closed".into();
                 tab.script_status = Some("Session closed by disconnect".into());
             }

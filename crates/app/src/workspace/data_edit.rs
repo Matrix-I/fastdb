@@ -23,6 +23,23 @@ fn validate_duplicate_range(first: u64, last: u64, columns: usize) -> Result<(),
     Ok(())
 }
 
+/// Drops the "Save or Cancel ..." departure-guard banner once nothing is staged,
+/// so it does not outlive the draft it was warning about.
+pub(super) fn clear_pending_edit_guard_error(tab: &mut TabState) {
+    let grid = &tab.current_result.grid;
+    if grid.changeset.is_dirty() || grid.editing_cell.is_some() {
+        return;
+    }
+    if tab
+        .current_result
+        .last_error
+        .as_deref()
+        .is_some_and(|message| message.starts_with("Save or Cancel "))
+    {
+        tab.current_result.last_error = None;
+    }
+}
+
 fn duplicate_cell(
     grid: &VirtualDataGrid,
     row: u64,
@@ -307,6 +324,7 @@ impl Workspace {
         }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.current_result.grid.editing_cell = None;
+            clear_pending_edit_guard_error(tab);
         }
     }
 
@@ -518,6 +536,7 @@ impl Workspace {
             if had_rows {
                 tab.current_result.grid.selection.clear();
             }
+            clear_pending_edit_guard_error(tab);
         }
     }
 
@@ -536,6 +555,7 @@ impl Workspace {
         {
             tab.leave_record_view();
         }
+        clear_pending_edit_guard_error(tab);
     }
 
     pub(super) fn table_edit_statements(&self, index: usize) -> Result<Vec<String>, String> {
@@ -867,7 +887,8 @@ impl Workspace {
 
 #[cfg(test)]
 mod value_tests {
-    use super::{duplicate_cell, validate_duplicate_range};
+    use super::{clear_pending_edit_guard_error, duplicate_cell, validate_duplicate_range};
+    use crate::workspace::TabState;
     use db_wire::{DatabaseDriver, DbDriverKind, SqliteDriver};
     use ui_core::theme::Theme;
     use ui_grid::VirtualDataGrid;
@@ -927,5 +948,34 @@ mod value_tests {
                 assert_eq!(stored.get_cell(row, 0), stored.get_cell(row + 4, 0));
             }
         });
+    }
+
+    #[test]
+    fn guard_banner_clears_only_after_the_draft_is_gone() {
+        let mut tab = TabState::blank(1);
+        tab.current_result
+            .grid
+            .stage(|changes| changes.set_cell(0, 0, None, Some("draft".into())));
+        tab.current_result.last_error = Some("Save or Cancel row edits before continuing".into());
+        clear_pending_edit_guard_error(&mut tab);
+        assert!(
+            tab.current_result.last_error.is_some(),
+            "draft still staged"
+        );
+
+        tab.current_result.grid.stage(|changes| changes.clear());
+        clear_pending_edit_guard_error(&mut tab);
+        assert_eq!(tab.current_result.last_error, None);
+    }
+
+    #[test]
+    fn guard_cleanup_keeps_unrelated_errors() {
+        let mut tab = TabState::blank(1);
+        tab.current_result.last_error = Some("Connection lost".into());
+        clear_pending_edit_guard_error(&mut tab);
+        assert_eq!(
+            tab.current_result.last_error.as_deref(),
+            Some("Connection lost")
+        );
     }
 }

@@ -311,7 +311,7 @@ impl TabState {
         self.column_editor.is_none() && self.table_name.is_none()
     }
 
-    fn blank(id: u64) -> Self {
+    pub(super) fn blank(id: u64) -> Self {
         Self {
             id,
             title: String::new(),
