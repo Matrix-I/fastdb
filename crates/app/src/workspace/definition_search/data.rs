@@ -48,9 +48,11 @@ impl DefinitionSearch {
             self.message = "Connection or catalog changed. Reopen search.".into();
             return;
         }
-        let status = if cancelled {
-            "Cancelled"
-        } else if scan.capped {
+        if cancelled {
+            self.message = "Data search cancelled.".into();
+            return;
+        }
+        let status = if scan.capped {
             "Stopped at the result limit"
         } else {
             "Finished"
@@ -180,7 +182,6 @@ impl Workspace {
                     .background_executor()
                     .spawn({
                         let table = table.clone();
-                        let signal = signal.clone();
                         async move {
                             db_wire::get_runtime().block_on(
                                 driver.search_table_data(&schema, &table, &needle, signal),
@@ -189,13 +190,7 @@ impl Workspace {
                     })
                     .await;
                 let mut scan = ScopeScan::new(1);
-                if !(signal.is_disconnected()
-                    && result
-                        .as_ref()
-                        .is_err_and(|error| error.to_string() == "Data search cancelled"))
-                {
-                    scan.record(table, result);
-                }
+                scan.record(table, result);
                 let _ = this.update(cx, |this, cx| {
                     if let Some(search) = &mut this.definition_search {
                         search.complete_scope_scan(&this.connections, scan);
@@ -267,7 +262,53 @@ fn format_row(row: DataRowPreview) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::append_limited;
+    use super::{DefinitionSearch, ScopeScan, TableSearch, append_limited};
+    use crate::workspace::{connection_state::ConnectionManager, definition_search::Input};
+    use db_wire::{DatabaseDriver, SqliteDriver};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_cancelled_table_search_discards_late_errors_and_allows_retry() {
+        let driver: Arc<dyn DatabaseDriver> = Arc::new(SqliteDriver::new_memory());
+        let mut connections = ConnectionManager::new(vec![], Some("owner".into()));
+        connections.session_mut("owner").driver = Some(driver.clone());
+        let (cancel, signal) = flume::bounded(1);
+        let mut search = DefinitionSearch {
+            owner: "owner".into(),
+            driver,
+            generation: 0,
+            schema: "main".into(),
+            needle: Input::new("example"),
+            message: "Searching…".into(),
+            data: TableSearch {
+                table: "records".into(),
+                hits: Vec::new(),
+                errors: Vec::new(),
+            },
+            source: None,
+            cancel: Some(cancel),
+            task: Some(gpui::Task::ready(())),
+        };
+
+        drop(search.cancel.take());
+        assert!(signal.is_disconnected());
+        let mut scan = ScopeScan::new(1);
+        scan.record("records".into(), Err(anyhow::anyhow!("database is locked")));
+        search.complete_scope_scan(&connections, scan);
+        assert!(
+            search.data.errors.is_empty(),
+            "late lock error leaked after cancellation"
+        );
+        assert_eq!(search.message, "Data search cancelled.");
+        assert!(search.task.is_none());
+
+        let (cancel, _signal) = flume::bounded(1);
+        search.cancel = Some(cancel);
+        let mut scan = ScopeScan::new(1);
+        scan.record("records".into(), Err(anyhow::anyhow!("database is locked")));
+        search.complete_scope_scan(&connections, scan);
+        assert_eq!(search.data.errors, [r#""records": database is locked"#]);
+    }
 
     #[test]
     fn a_failed_table_does_not_erase_progress_or_hide_its_error() {
