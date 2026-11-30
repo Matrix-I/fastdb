@@ -18,7 +18,7 @@
 
 - **Navigator search acceptance.** The single search field, mode menu, tooltips and mode-specific results are implemented; manual acceptance of connection, schema/object, saved-file filtering and selection remains pending. Retest the **Browse catalog objects…** row and the Enter shortcut with a connected PostgreSQL profile. Retest **Reveal active object** with a search that hides the target and from a tab owned by another connection.
 
-- **Scoped database search.** The Connections panel omits definition search and multi-table data search. Search table data is available from the open table’s footer. Retest cancellation while a separate SQLite connection holds an exclusive lock.
+- **Scoped database search.** The Connections panel omits definition search and multi-table data search. Search table data is available above the open table’s Data grid. Retest the control at the default window width with Navigator open. Retest cancellation while a separate SQLite connection holds an exclusive lock.
 
 - **Query plan coverage.** PostgreSQL, MySQL and SQLite estimated plans, PostgreSQL/MySQL/MariaDB actual-plan adapters, expensive-node navigation and versioned Save/Open JSON comparison are wired with automated coverage. MariaDB desktop connections remain disabled. SQL Server estimated plans await live ODBC acceptance. Oracle and Db2 plan adapters remain outside the completed PostgreSQL/MySQL/SQLite P2-05 scope; the user accepted its GUI checklist on 2026-11-13.
 
