@@ -67,12 +67,17 @@ pub fn downloads_dir() -> PathBuf {
 ///
 /// CRITICAL:
 /// - On Linux: Never write spill files to `/tmp` because `/tmp` is typically mounted
-///   as `tmpfs` in RAM! Use `/var/tmp/fastdb` instead.
+///   as `tmpfs` in RAM! Use `/var/tmp/fastdb-<uid>` instead. The directory is private
+///   to one user, so a second account never trips over another user's directory.
+///   Without `/proc` the cache directory is used.
 /// - On macOS: Use `$TMPDIR/fastdb` or `std::env::temp_dir().join("fastdb")`.
 pub fn spill_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
-        PathBuf::from("/var/tmp/fastdb")
+        match linux_uid() {
+            Some(uid) => PathBuf::from(format!("/var/tmp/fastdb-{uid}")),
+            None => cache_dir().join("spill"),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -80,14 +85,57 @@ pub fn spill_dir() -> PathBuf {
     }
 }
 
+/// Effective user of this process, read from the owner of `/proc/self`.
+#[cfg(target_os = "linux")]
+fn linux_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
 /// Ensure the spill directory exists
 pub fn ensure_spill_dir() -> Result<PathBuf> {
     let dir = spill_dir();
-    if !dir.exists() {
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("Failed to create spill directory: {}", dir.display()))?;
-    }
+    ensure_private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Creates `dir` with mode 0700 and rejects a symlink or a directory owned by
+/// another user, so spill files and logs never land somewhere others control.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("Failed to create spill directory: {}", dir.display()))?;
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("Failed to inspect spill directory: {}", dir.display()))?;
+    anyhow::ensure!(
+        meta.is_dir(),
+        "Spill path is not a directory: {}",
+        dir.display()
+    );
+    // A directory made by someone else is not ours to use.
+    let own_uid = fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    if let Some(own_uid) = own_uid {
+        anyhow::ensure!(
+            meta.uid() == own_uid,
+            "Spill directory is owned by another user: {}",
+            dir.display()
+        );
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to restrict spill directory: {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &std::path::Path) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Failed to create spill directory: {}", dir.display()))
 }
 
 /// Automatically clean up abandoned `.spill` files on app startup
@@ -140,7 +188,8 @@ mod tests {
         let dir = spill_dir();
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(dir, PathBuf::from("/var/tmp/fastdb"));
+            let uid = linux_uid().expect("/proc/self is readable");
+            assert_eq!(dir, PathBuf::from(format!("/var/tmp/fastdb-{uid}")));
         }
         #[cfg(target_os = "macos")]
         {
@@ -163,5 +212,30 @@ mod tests {
 
         let d_dir = downloads_dir();
         assert!(!d_dir.as_os_str().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_created_0700_and_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a/spill");
+        ensure_private_dir(&dir).unwrap();
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_rejects_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
     }
 }
