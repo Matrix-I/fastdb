@@ -3943,15 +3943,12 @@ name = "mem-engine"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "bytes",
  "lru 0.13.0",
  "lz4_flex",
- "memmap2",
  "parking_lot",
  "platform-hal",
  "smallvec",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
  "uuid",
 ]
@@ -4968,7 +4965,6 @@ dependencies = [
  "directories",
  "keyring",
  "tempfile",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -6619,8 +6615,6 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "rusqlite",
- "thiserror 2.0.21",
- "tracing",
  "tree-sitter",
  "tree-sitter-sequel",
 ]
@@ -7629,7 +7623,6 @@ name = "ui-editor"
 version = "0.3.0"
 dependencies = [
  "gpui",
- "platform-hal",
  "ropey",
  "sql-intel",
  "ui-core",
