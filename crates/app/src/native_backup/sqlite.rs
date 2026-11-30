@@ -181,7 +181,7 @@ pub(crate) async fn restore(
     command.current_dir(staging.path());
     // `-ifexists` arrived in SQLite 3.46; older shells reject it. The symlink and
     // regular-file checks above already guarantee the destination exists.
-    if supports_ifexists(tool) {
+    if supports_ifexists(tool).await {
         command.arg("-ifexists");
     }
     // Exclusive locking retains the write lock after COMMIT on this connection.
@@ -305,6 +305,7 @@ fn copy_command(tool: &Path, source: &Path, artifact: &BackupArtifact) -> Result
 }
 
 const IFEXISTS_MIN_VERSION: (u32, u32, u32) = (3, 46, 0);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Parses the leading `major.minor.patch` of `sqlite3 -version` output.
 fn parse_sqlite_version(output: &str) -> Option<(u32, u32, u32)> {
@@ -313,11 +314,22 @@ fn parse_sqlite_version(output: &str) -> Option<(u32, u32, u32)> {
     Some((next()?, next()?, next()?))
 }
 
-fn supports_ifexists(tool: &Path) -> bool {
-    Command::new(tool)
-        .arg("-version")
-        .output()
+async fn supports_ifexists(tool: &Path) -> bool {
+    let mut command = tokio::process::Command::new(tool);
+    command.arg("-version");
+    supports_ifexists_command(&mut command).await
+}
+
+async fn supports_ifexists_command(command: &mut tokio::process::Command) -> bool {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(VERSION_PROBE_TIMEOUT, command.output())
+        .await
         .ok()
+        .and_then(Result::ok)
         .filter(|output| output.status.success())
         .and_then(|output| parse_sqlite_version(&String::from_utf8_lossy(&output.stdout)))
         .is_some_and(|version| version >= IFEXISTS_MIN_VERSION)
@@ -480,29 +492,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn probes_the_installed_shell_version_for_ifexists() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir()?;
-        let fake = |name: &str, version: &str| -> Result<PathBuf> {
-            let path = directory.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\necho '{version}'\n"))?;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-            Ok(path)
-        };
-        assert!(!supports_ifexists(&fake(
-            "old",
-            "3.45.1 2024-01-30 abc (64-bit)"
-        )?));
-        assert!(supports_ifexists(&fake(
-            "new",
-            "3.46.0 2024-05-23 abc (64-bit)"
-        )?));
-        Ok(())
+    fn probes_the_installed_shell_version_for_ifexists() {
+        db_wire::get_runtime().block_on(async {
+            let mut old = tokio::process::Command::new("/bin/sh");
+            old.args(["-c", "echo '3.45.1 2024-01-30 abc (64-bit)'"]);
+            assert!(!supports_ifexists_command(&mut old).await);
+
+            let mut new = tokio::process::Command::new("/bin/sh");
+            new.args(["-c", "echo '3.46.0 2024-05-23 abc (64-bit)'"]);
+            assert!(supports_ifexists_command(&mut new).await);
+        });
     }
 
     #[test]
     fn missing_tool_does_not_claim_ifexists_support() {
-        assert!(!supports_ifexists(Path::new("/nonexistent/fastdb-sqlite3")));
+        db_wire::get_runtime().block_on(async {
+            assert!(!supports_ifexists(Path::new("/nonexistent/fastdb-sqlite3")).await);
+        });
     }
 
     #[test]
