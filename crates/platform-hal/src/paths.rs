@@ -248,6 +248,28 @@ mod tests {
         assert!(keep_file.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_spill_dir_respects_required_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let spill_file = temp_dir.path().join("owned.spill");
+        fs::write(&spill_file, b"test").unwrap();
+        let owner = fs::metadata(&spill_file).unwrap().uid();
+
+        assert_eq!(
+            cleanup_spill_dir(temp_dir.path(), Some(owner.wrapping_add(1))),
+            0
+        );
+        assert!(
+            spill_file.exists(),
+            "another user's spill file stays untouched"
+        );
+
+        assert_eq!(cleanup_spill_dir(temp_dir.path(), Some(owner)), 1);
+        assert!(!spill_file.exists());
+    }
+
     #[test]
     fn parses_effective_uid_from_proc_status() {
         let sample = "Name:\tfastdb\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
