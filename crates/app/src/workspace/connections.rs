@@ -903,6 +903,10 @@ mod metadata_tests {
     #[test]
     fn native_materialized_view_reaches_the_read_only_properties_metadata_pipeline() {
         let Ok(port) = std::env::var("FASTDB_TEST_PG_PORT") else {
+            assert!(
+                std::env::var_os("FASTDB_REQUIRE_DB_TESTS").is_none(),
+                "FASTDB_REQUIRE_DB_TESTS is set but FASTDB_TEST_PG_PORT is not"
+            );
             return;
         };
         db_wire::get_runtime().block_on(async {
