@@ -12,7 +12,7 @@
 
 - **Workspace header acceptance.** Separate title/toolbar/tab rows, always-visible transaction controls (Commit/Rollback disabled in Auto-Commit) and button-anchored menus are implemented; native dragging/zoom, narrow-window scrolling and popup placement await manual GUI acceptance. Smart commit remains unavailable.
 
-- **Navigator context menu acceptance.** Manual verification of menu placement, node-specific actions and metadata refresh is pending. PostgreSQL schema and database deletion dialogs also await desktop acceptance.
+- **Navigator context menu acceptance.** Manual verification of menu placement, node-specific actions and metadata refresh is pending. Retest **Refresh** from the **Views** folder and from a view on PostgreSQL, MySQL, and SQLite. PostgreSQL schema and database deletion dialogs also await desktop acceptance.
 
 - **Navigator session restore acceptance.** Manual verification of the hidden state and visible width after relaunch is pending.
 
