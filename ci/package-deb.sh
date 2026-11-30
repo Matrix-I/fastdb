@@ -51,6 +51,11 @@ if [[ -z "$depends" ]]; then
     echo 'dpkg-shlibdeps returned no dependencies.' >&2
     exit 1
 fi
+# GPUI loads Fontconfig at runtime, so dpkg-shlibdeps does not report it, and
+# a minimal install aborts at startup without it.
+if [[ ! ", $depends," =~ ,\ libfontconfig1[,\ \(] ]]; then
+    depends="$depends, libfontconfig1"
+fi
 
 installed_size=$(du -sk "$pkg/usr" | awk '{print $1}')
 cat > "$pkg/DEBIAN/control" <<CONTROL
