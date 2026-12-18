@@ -348,7 +348,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{explain_statement, parse_plan_for};
+    use super::{explain_statement, parse_plan_for, plan_statement};
     use db_wire::{DatabaseDriver, DbDriverKind, SqliteDriver, StreamEvent};
 
     #[test]
@@ -371,6 +371,14 @@ mod tests {
                 .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn postgres_explain_accepts_an_e_string_statement() {
+        assert_eq!(
+            plan_statement(DbDriverKind::Postgres, r"SELECT E'a\'b'", false).unwrap(),
+            r"SELECT E'a\'b'"
+        );
     }
 
     #[test]
