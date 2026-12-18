@@ -75,7 +75,7 @@ none: no persisted change. Spill files use `serialize_to_bytes`, which this plan
 
 `RED: n/a — measurement only, checked by running the example.`
 
-- [ ] Create `crates/mem-engine/examples/ingest_allocations.rs`:
+- [x] Create `crates/mem-engine/examples/ingest_allocations.rs`:
 
 ```rust
 //! Heap allocations and throughput of row ingest into the pager (P2-01 before/after
@@ -168,10 +168,10 @@ fn main() -> Result<()> {
 }
 ```
 
-- [ ] Run `cargo run --release -p mem-engine --example ingest_allocations` three times. Expected: one `append_row:` line per run; no error. Record all three lines under **Measurements** at the end of this plan (heading `#### Ingest, before`).
-- [ ] Run `cargo run --release -p db-wire --example export_throughput` three times. Record the three JSON lines under **Measurements** (`#### Export, before`). These are the baseline for Task 6.
-- [ ] `cargo clippy -p mem-engine --all-targets -- -D warnings` passes.
-- [ ] Ready to commit: `crates/mem-engine/examples/ingest_allocations.rs`, — "test(mem-engine): measure row ingest allocations and throughput"
+- [x] Run `cargo run --release -p mem-engine --example ingest_allocations` three times. Expected: one `append_row:` line per run; no error. Record all three lines under **Measurements** at the end of this plan (heading `#### Ingest, before`).
+- [x] Run `cargo run --release -p db-wire --example export_throughput` three times. Record the three JSON lines under **Measurements** (`#### Export, before`). These are the baseline for Task 6.
+- [x] `cargo clippy -p mem-engine --all-targets -- -D warnings` passes.
+- [x] Ready to commit: `crates/mem-engine/examples/ingest_allocations.rs`, — "test(mem-engine): measure row ingest allocations and throughput"
 
 ### Task 2: Characterize row encoding and NULL/empty cells across pages
 **Type:** refactor (characterization tests) · **Test level:** unit
@@ -180,7 +180,7 @@ fn main() -> Result<()> {
 
 `RED: n/a — behavior-preserving; these tests pin today's behavior and must pass on the current code.`
 
-- [ ] Add to the `slotted_page.rs` tests module:
+- [x] Add to the `slotted_page.rs` tests module:
 
 ```rust
     #[test]
@@ -223,7 +223,7 @@ fn main() -> Result<()> {
     }
 ```
 
-- [ ] Add to the `pager.rs` tests module (it already imports `PAGE_SIZE`, `DataType` and `super::*`):
+- [x] Add to the `pager.rs` tests module (it already imports `PAGE_SIZE`, `DataType` and `super::*`):
 
 ```rust
     /// Rows of 1 KiB text, a NULL and an empty cell: 400 rows fill about six pages
@@ -271,8 +271,8 @@ fn main() -> Result<()> {
     }
 ```
 
-- [ ] Run `cargo test -p mem-engine`. Expected: all pass, including the four new tests, on the unchanged code. A failure here is a found bug: stop and report it.
-- [ ] Ready to commit: `crates/mem-engine/src/slotted_page.rs`, `crates/mem-engine/src/pager.rs` — "test(mem-engine): pin row encoding and null/empty cells across spilled pages"
+- [x] Run `cargo test -p mem-engine`. Expected: all pass, including the four new tests, on the unchanged code. A failure here is a found bug: stop and report it.
+- [x] Ready to commit: `crates/mem-engine/src/slotted_page.rs`, `crates/mem-engine/src/pager.rs` — "test(mem-engine): pin row encoding and null/empty cells across spilled pages"
 
 ### Task 3: Append borrowed rows without temporary buffers
 **Type:** refactor (performance) · **Test level:** unit
@@ -281,7 +281,7 @@ fn main() -> Result<()> {
 
 RED: the two new tests below call the new entry points and fail to compile until they exist. The `append_row`/`try_append_row` delegation itself is behavior-preserving, covered by Task 2's tests and the existing mem-engine tests.
 
-- [ ] Add to the `slotted_page.rs` tests module (same golden bytes as Task 2, through the new entry point):
+- [x] Add to the `slotted_page.rs` tests module (same golden bytes as Task 2, through the new entry point):
 
 ```rust
     #[test]
@@ -299,7 +299,7 @@ RED: the two new tests below call the new entry points and fail to compile until
     }
 ```
 
-- [ ] Add to the `pager.rs` tests module:
+- [x] Add to the `pager.rs` tests module:
 
 ```rust
     #[test]
@@ -314,8 +314,8 @@ RED: the two new tests below call the new entry points and fail to compile until
     }
 ```
 
-- [ ] Run `cargo test -p mem-engine`. Expected: compile FAILURE, E0599 no method named `try_append_cells` on `SlottedPage` and no method named `append_cells` on `QueryResultPager`.
-- [ ] In `slotted_page.rs`, replace `try_append_row` (lines 93-150) with:
+- [x] Run `cargo test -p mem-engine`. Expected: compile FAILURE, E0599 no method named `try_append_cells` on `SlottedPage` and no method named `append_cells` on `QueryResultPager`.
+- [x] In `slotted_page.rs`, replace `try_append_row` (lines 93-150) with:
 
 ```rust
     /// Appends a row to the page. Returns true if successfully inserted.
@@ -379,7 +379,7 @@ RED: the two new tests below call the new entry points and fail to compile until
     }
 ```
 
-- [ ] In `pager.rs`, replace `append_row` (lines 117-173) with the two functions below. The body of `append_cells` is the old body with `row_slices` replaced by `cells`:
+- [x] In `pager.rs`, replace `append_row` (lines 117-173) with the two functions below. The body of `append_cells` is the old body with `row_slices` replaced by `cells`:
 
 ```rust
     /// Append a single row of cells into the pager.
@@ -442,7 +442,7 @@ RED: the two new tests below call the new entry points and fail to compile until
     }
 ```
 
-- [ ] In `ingest_allocations.rs` `main`, after the `append_row` line, add:
+- [x] In `ingest_allocations.rs` `main`, after the `append_row` line, add:
 
 ```rust
     // The call `RowSink::commit_row` makes after P2-01: the borrowed row as is
@@ -453,10 +453,10 @@ RED: the two new tests below call the new entry points and fail to compile until
     println!("append_cells: {allocs:.2} allocations/row, {rate:.0} rows/s");
 ```
 
-- [ ] Run `cargo test -p mem-engine`; expect PASS, every Task 2 test unchanged.
-- [ ] Run `cargo run --release -p mem-engine --example ingest_allocations` three times; record the lines under `#### Ingest, after`. Expected: `append_cells` reports fewer allocations per row than Task 1's `append_row` baseline (the per-row collects and three page buffers are gone). If it does not, stop and report.
-- [ ] `cargo clippy -p mem-engine --all-targets -- -D warnings` passes.
-- [ ] Ready to commit: `crates/mem-engine/src/slotted_page.rs`, `crates/mem-engine/src/pager.rs`, `crates/mem-engine/examples/ingest_allocations.rs` — "perf(mem-engine): append borrowed rows without temporary buffers"
+- [x] Run `cargo test -p mem-engine`; expect PASS, every Task 2 test unchanged.
+- [x] Run `cargo run --release -p mem-engine --example ingest_allocations` three times; record the lines under `#### Ingest, after`. Expected: `append_cells` reports fewer allocations per row than Task 1's `append_row` baseline (the per-row collects and three page buffers are gone). If it does not, stop and report.
+- [x] `cargo clippy -p mem-engine --all-targets -- -D warnings` passes.
+- [x] Ready to commit: `crates/mem-engine/src/slotted_page.rs`, `crates/mem-engine/src/pager.rs`, `crates/mem-engine/examples/ingest_allocations.rs` — "perf(mem-engine): append borrowed rows without temporary buffers"
 
 ### Task 4: Stream driver rows through `append_cells`
 **Type:** refactor (performance) · **Test level:** unit
@@ -465,7 +465,7 @@ RED: the two new tests below call the new entry points and fail to compile until
 
 `RED: n/a — behavior-preserving, covered by the stream.rs tests and the new test below, which must pass before and after.`
 
-- [ ] Add to the `stream.rs` tests module (import `mem_engine::DataType` if the module does not already):
+- [x] Add to the `stream.rs` tests module (import `mem_engine::DataType` if the module does not already):
 
 ```rust
     #[test]
@@ -498,8 +498,8 @@ RED: the two new tests below call the new entry points and fail to compile until
     }
 ```
 
-- [ ] Run `cargo test -p db-wire --lib stream`; expect PASS on the unchanged `commit_row`.
-- [ ] Replace lines 81-87 of `commit_row` with:
+- [x] Run `cargo test -p db-wire --lib stream`; expect PASS on the unchanged `commit_row`.
+- [x] Replace lines 81-87 of `commit_row` with:
 
 ```rust
     /// Appends the buffered cells as a row, notifying on page rollover or every frame
@@ -510,8 +510,8 @@ RED: the two new tests below call the new entry points and fail to compile until
         };
 ```
 
-- [ ] Run `cargo test -p db-wire --lib`; expect PASS. Run `cargo test -p db-wire --test import_test`; expect PASS (SQLite streams through `RowSink`).
-- [ ] Ready to commit: `crates/db-wire/src/stream.rs` — "perf(db-wire): stream driver rows into the pager without a per-row copy"
+- [x] Run `cargo test -p db-wire --lib`; expect PASS. Run `cargo test -p db-wire --test import_test`; expect PASS (SQLite streams through `RowSink`).
+- [x] Ready to commit: `crates/db-wire/src/stream.rs` — "perf(db-wire): stream driver rows into the pager without a per-row copy"
 
 ### Task 5: Read a row's cells after one page lookup
 **Type:** refactor (additive API) · **Test level:** unit
@@ -529,7 +529,7 @@ impl QueryResultPager {
 
 RED: the new tests call `with_row` and fail to compile until it exists; they pin the per-cell semantics of `with_cell` it must match.
 
-- [ ] Add to the `pager.rs` tests module:
+- [x] Add to the `pager.rs` tests module:
 
 ```rust
     #[test]
@@ -571,8 +571,8 @@ RED: the new tests call `with_row` and fail to compile until it exists; they pin
     }
 ```
 
-- [ ] Run `cargo test -p mem-engine`. Expected: compile FAILURE, E0599 no method named `with_row` on `QueryResultPager`.
-- [ ] Add after `with_cell` in `impl QueryResultPager`:
+- [x] Run `cargo test -p mem-engine`. Expected: compile FAILURE, E0599 no method named `with_row` on `QueryResultPager`.
+- [x] Add after `with_cell` in `impl QueryResultPager`:
 
 ```rust
     /// Calls `f` with one row's cells after a single page lookup, for loops that read
@@ -595,7 +595,7 @@ RED: the new tests call `with_row` and fail to compile until it exists; they pin
     }
 ```
 
-- [ ] Add after the `impl QueryResultPager` block:
+- [x] Add after the `impl QueryResultPager` block:
 
 ```rust
 /// One row's cells, borrowed from its page for a `with_row` callback
@@ -612,9 +612,9 @@ impl<'a> RowCells<'a> {
 }
 ```
 
-- [ ] Run `cargo test -p mem-engine`; expect PASS.
-- [ ] `cargo clippy -p mem-engine --all-targets -- -D warnings` passes.
-- [ ] Ready to commit: `crates/mem-engine/src/pager.rs` — "feat(mem-engine): read a result row's cells after one page lookup"
+- [x] Run `cargo test -p mem-engine`; expect PASS.
+- [x] `cargo clippy -p mem-engine --all-targets -- -D warnings` passes.
+- [x] Ready to commit: `crates/mem-engine/src/pager.rs` — "feat(mem-engine): read a result row's cells after one page lookup"
 
 ### Task 6: Export CSV and SQL row by row
 **Type:** refactor (performance) · **Test level:** unit
@@ -623,8 +623,8 @@ impl<'a> RowCells<'a> {
 
 `RED: n/a — behavior-preserving, covered by export.rs tests, including export_keeps_invalid_utf8_null_empty_and_spilled_cells (export.rs:282).`
 
-- [ ] Run `cargo test -p db-wire --lib export`; expect PASS.
-- [ ] Replace the CSV row loop (lines 28-41, from `// 2. Stream Rows` through the loop's closing brace) with:
+- [x] Run `cargo test -p db-wire --lib export`; expect PASS.
+- [x] Replace the CSV row loop (lines 28-41, from `// 2. Stream Rows` through the loop's closing brace) with:
 
 ```rust
     // 2. Stream Rows: one page lookup per row; cells are borrowed from the page
@@ -645,7 +645,7 @@ impl<'a> RowCells<'a> {
     }
 ```
 
-- [ ] Replace the SQL cell loop (lines 114-129, `for c in 0..num_cols { ... }` inside `for r`) with:
+- [x] Replace the SQL cell loop (lines 114-129, `for c in 0..num_cols { ... }` inside `for r`) with:
 
 ```rust
         pager.with_row(r, |row| -> Result<()> {
@@ -666,9 +666,9 @@ impl<'a> RowCells<'a> {
         })?;
 ```
 
-- [ ] Run `cargo test -p db-wire --lib`; expect PASS with no expected value changed.
-- [ ] Run `cargo run --release -p db-wire --example export_throughput` three times; record under `#### Export, after`. Expected: `csv_bytes` and `sql_bytes` equal the Task 1 baseline exactly (same output); report `csv_ms`/`sql_ms` as measured, faster or not.
-- [ ] Ready to commit: `crates/db-wire/src/export.rs` — "perf(db-wire): export csv and sql rows after one page lookup each"
+- [x] Run `cargo test -p db-wire --lib`; expect PASS with no expected value changed.
+- [x] Run `cargo run --release -p db-wire --example export_throughput` three times; record under `#### Export, after`. Expected: `csv_bytes` and `sql_bytes` equal the Task 1 baseline exactly (same output); report `csv_ms`/`sql_ms` as measured, faster or not.
+- [x] Ready to commit: `crates/db-wire/src/export.rs` — "perf(db-wire): export csv and sql rows after one page lookup each"
 
 ### Task 7: Full-source export row by row
 **Type:** refactor (performance) · **Test level:** integration (SQLite in memory, real driver)
@@ -677,7 +677,7 @@ impl<'a> RowCells<'a> {
 
 `RED: n/a — behavior-preserving; the new characterization test must pass on the current code first.`
 
-- [ ] Add to `crates/db-wire/tests/import_test.rs`:
+- [x] Add to `crates/db-wire/tests/import_test.rs`:
 
 ```rust
 #[test]
@@ -755,8 +755,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 }
 ```
 
-- [ ] Run `cargo test -p db-wire --test import_test full_export`; expect PASS on the current code. If an assertion fails, the expected value above is wrong about today's behavior: stop and report the actual output, do not change the production code.
-- [ ] Replace the `match settings.format { ... }` block in `drain_rows` (lines 41-83) with:
+- [x] Run `cargo test -p db-wire --test import_test full_export`; expect PASS on the current code. If an assertion fails, the expected value above is wrong about today's behavior: stop and report the actual output, do not change the production code.
+- [x] Replace the `match settings.format { ... }` block in `drain_rows` (lines 41-83) with:
 
 ```rust
             match settings.format {
@@ -813,8 +813,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
             }
 ```
 
-- [ ] Run `cargo test -p db-wire --test import_test`; expect PASS, the new test unchanged.
-- [ ] Ready to commit: `crates/db-wire/src/transfer/export.rs`, `crates/db-wire/tests/import_test.rs` — "perf(db-wire): borrow full-export cells from the pager row by row"
+- [x] Run `cargo test -p db-wire --test import_test`; expect PASS, the new test unchanged.
+- [x] Ready to commit: `crates/db-wire/src/transfer/export.rs`, `crates/db-wire/tests/import_test.rs` — "perf(db-wire): borrow full-export cells from the pager row by row"
 
 ### Task 8: JSON export row by row
 **Type:** refactor (performance) · **Test level:** unit
@@ -823,7 +823,7 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 
 `RED: n/a — behavior-preserving; the new characterization test must pass on the current code first.`
 
-- [ ] Add to the `export.rs` tests module:
+- [x] Add to the `export.rs` tests module:
 
 ```rust
     /// Text without ASCII punctuation, so Markdown leaves it as is: 400 rows of
@@ -875,8 +875,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
     }
 ```
 
-- [ ] Run `cargo test -p fastdb-app json_export`; expect PASS on the current code. If it fails, the expected value is wrong about today's behavior: stop and report the actual output.
-- [ ] In `json.rs`, replace the row loop (lines 23-35, `for row in 0..rows { ... }`) with:
+- [x] Run `cargo test -p fastdb-app json_export`; expect PASS on the current code. If it fails, the expected value is wrong about today's behavior: stop and report the actual output.
+- [x] In `json.rs`, replace the row loop (lines 23-35, `for row in 0..rows { ... }`) with:
 
 ```rust
     for row in 0..rows {
@@ -897,8 +897,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
     }
 ```
 
-- [ ] Run `cargo test -p fastdb-app export`; expect PASS, the new test and `json_export_preserves_native_values_and_rejects_duplicate_keys` unchanged.
-- [ ] Ready to commit: `crates/app/src/workspace/export/json.rs`, `crates/app/src/workspace/export.rs` — "perf(app): borrow json export cells from the pager row by row"
+- [x] Run `cargo test -p fastdb-app export`; expect PASS, the new test and `json_export_preserves_native_values_and_rejects_duplicate_keys` unchanged.
+- [x] Ready to commit: `crates/app/src/workspace/export/json.rs`, `crates/app/src/workspace/export.rs` — "perf(app): borrow json export cells from the pager row by row"
 
 ### Task 9: Markdown and HTML export row by row
 **Type:** refactor (performance) · **Test level:** unit
@@ -907,7 +907,7 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 
 `RED: n/a — behavior-preserving; the new characterization test must pass on the current code first.`
 
-- [ ] Add to the `export.rs` tests module:
+- [x] Add to the `export.rs` tests module:
 
 ```rust
     #[test]
@@ -933,8 +933,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
     }
 ```
 
-- [ ] Run `cargo test -p fastdb-app markdown_export`; expect PASS on the current code. If it fails, stop and report the actual output.
-- [ ] In `markup.rs`, replace the cell loop inside `for row in 0..rows` (lines 47-61, `for (index, column) in pager.columns.iter().enumerate() { ... }`) with:
+- [x] Run `cargo test -p fastdb-app markdown_export`; expect PASS on the current code. If it fails, stop and report the actual output.
+- [x] In `markup.rs`, replace the cell loop inside `for row in 0..rows` (lines 47-61, `for (index, column) in pager.columns.iter().enumerate() { ... }`) with:
 
 ```rust
             // One page lookup per row; valid UTF-8 is borrowed from the page
@@ -962,8 +962,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
             })?;
 ```
 
-- [ ] Run `cargo test -p fastdb-app export`; expect PASS, including `markup_exports_escape_data_and_distinguish_null_empty_and_binary` unchanged.
-- [ ] Ready to commit: `crates/app/src/workspace/export/markup.rs`, `crates/app/src/workspace/export.rs` — "perf(app): borrow markdown and html export cells from the pager row by row"
+- [x] Run `cargo test -p fastdb-app export`; expect PASS, including `markup_exports_escape_data_and_distinguish_null_empty_and_binary` unchanged.
+- [x] Ready to commit: `crates/app/src/workspace/export/markup.rs`, `crates/app/src/workspace/export.rs` — "perf(app): borrow markdown and html export cells from the pager row by row"
 
 ### Task 10: Grid selection text row by row
 **Type:** refactor (performance) · **Test level:** unit
@@ -972,7 +972,7 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 
 `RED: n/a — behavior-preserving; the new characterization test must pass on the current code first.`
 
-- [ ] Add to the `selection.rs` tests module (it already imports `ColumnMeta`, `DataType`):
+- [x] Add to the `selection.rs` tests module (it already imports `ColumnMeta`, `DataType`):
 
 ```rust
     #[test]
@@ -1017,8 +1017,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
     }
 ```
 
-- [ ] Run `cargo test -p ui-grid selection`; expect PASS on the current code. If it fails, stop and report the actual output.
-- [ ] In `to_tsv`, replace the `for r in min_r..=max_r { ... }` loop with:
+- [x] Run `cargo test -p ui-grid selection`; expect PASS on the current code. If it fails, stop and report the actual output.
+- [x] In `to_tsv`, replace the `for r in min_r..=max_r { ... }` loop with:
 
 ```rust
         for r in min_r..=max_r {
@@ -1037,7 +1037,7 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
         }
 ```
 
-- [ ] In `to_csv`, replace the `for r in min_r..=max_r { ... }` loop with:
+- [x] In `to_csv`, replace the `for r in min_r..=max_r { ... }` loop with:
 
 ```rust
         for r in min_r..=max_r {
@@ -1062,7 +1062,7 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
         }
 ```
 
-- [ ] In `to_sql_insert`, replace the inner `for c in min_c..=max_c { ... }` loop (inside `for r`) with:
+- [x] In `to_sql_insert`, replace the inner `for c in min_c..=max_c { ... }` loop (inside `for r`) with:
 
 ```rust
             pager.with_row(r, |row| {
@@ -1082,8 +1082,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
             });
 ```
 
-- [ ] Run `cargo test -p ui-grid`; expect PASS, both selection tests unchanged.
-- [ ] Ready to commit: `crates/ui-grid/src/selection.rs` — "perf(ui-grid): build selection text from one page lookup per row"
+- [x] Run `cargo test -p ui-grid`; expect PASS, both selection tests unchanged.
+- [x] Ready to commit: `crates/ui-grid/src/selection.rs` — "perf(ui-grid): build selection text from one page lookup per row"
 
 ### Task 11: Verification and docs
 **Type:** docs · **Test level:** full suite
@@ -1091,15 +1091,34 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 
 `RED: n/a — no executable behavior, checked by the full suite and a diff review.`
 
-- [ ] In the architecture plan, tick P2-01 and append: "Done in [pager row buffers](2026-12-18-pager-row-buffers.md): `append_cells`/`try_append_cells` write borrowed rows without temporary buffers; measurements in that plan. Driver cell decoding still allocates per cell (follow-up)."
-- [ ] Replace the follow-ups bullet text after its bold label with: "Done for the grid selection text, the full-export path, JSON and Markdown/HTML exports, and row-wise page access in every export loop (`with_row`) in [pager row buffers](2026-12-18-pager-row-buffers.md). Deferred by the user (2026-12-18): bound the spill file's growth on disk." Tick it.
-- [ ] No `docs/guide/` change: no user-visible behavior changes (state this in the final report).
-- [ ] Run `cargo fmt --all --check`; expect no diff.
-- [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`; expect no warnings.
-- [ ] Run `cargo test --workspace`; expect PASS. Live-provider tests skip without `FASTDB_TEST_*` (report them as skipped, not passed).
-- [ ] End-to-end check, without a display: the export path is exercised end to end through the real SQLite driver by Task 7's test, and Task 6's example run shows byte-identical export sizes. The app's export dialog and copy flows were not run in the GUI (computer use not available in this session): report as not verified.
-- [ ] CI: `.github/workflows` runs `cargo test --workspace`, so the new unit and SQLite tests run in CI; the measurement examples do not (numbers are in this plan).
-- [ ] Ready to commit: `docs/plans/2026-11-03-codebase-architecture-improvements.md`, this plan — "docs: record p2-01 and export follow-ups as done"
+- [x] In the architecture plan, tick P2-01 and append: "Done in [pager row buffers](2026-12-18-pager-row-buffers.md): `append_cells`/`try_append_cells` write borrowed rows without temporary buffers; measurements in that plan. Driver cell decoding still allocates per cell (follow-up)."
+- [x] Replace the follow-ups bullet text after its bold label with: "Done for the grid selection text, the full-export path, JSON and Markdown/HTML exports, and row-wise page access in every export loop (`with_row`) in [pager row buffers](2026-12-18-pager-row-buffers.md). Deferred by the user (2026-12-18): bound the spill file's growth on disk." Tick it.
+- [x] No `docs/guide/` change: no user-visible behavior changes (state this in the final report).
+- [x] Run `cargo fmt --all --check`; expect no diff.
+- [x] Run `cargo clippy --workspace --all-targets -- -D warnings`; expect no warnings.
+- [x] Run `cargo test --workspace`; expect PASS. Live-provider tests skip without `FASTDB_TEST_*` (report them as skipped, not passed).
+- [x] End-to-end check, without a display: the export path is exercised end to end through the real SQLite driver by Task 7's test, and Task 6's example run shows byte-identical export sizes. The app's export dialog and copy flows were not run in the GUI (computer use not available in this session): report as not verified.
+- [x] CI: `.github/workflows` runs `cargo test --workspace`, so the new unit and SQLite tests run in CI; the measurement examples do not (numbers are in this plan).
+- [x] Ready to commit: `docs/plans/2026-11-03-codebase-architecture-improvements.md`, this plan — "docs: record p2-01 and export follow-ups as done"
 
 ## Measurements
-(Filled in during execution: Task 1 baselines, Task 3 and Task 6 results, three runs each, release build, same machine.)
+Release builds, same Mac, 2026-12-18. Ingest: `cargo run --release -p mem-engine --example ingest_allocations` (400,000 rows × 8 columns). Export: `cargo run --release -p db-wire --example export_throughput` (200,000 rows × 20 columns, median of 5 exports per run).
+
+#### Ingest, before (Task 1)
+- append_row: 6.02 allocations/row, 11,679,685 / 11,225,156 / 11,790,498 rows/s
+
+#### Ingest, after (Task 3)
+- append_row (generic path, now one collect): 1.02 allocations/row, 10,561,393 / 10,625,099 / 10,993,541 rows/s
+- append_cells (RowSink path): 0.02 allocations/row, 24,382,749 / 25,614,482 / 24,215,274 rows/s
+
+#### Export, before (Task 1)
+- `{"columns":20,"csv_bytes":139529522,"csv_ms":127.59004199999998,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":402.958084}`
+- `{"columns":20,"csv_bytes":139529522,"csv_ms":140.556875,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":424.345042}`
+- `{"columns":20,"csv_bytes":139529522,"csv_ms":129.897709,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":415.930625}`
+
+#### Export, after (Task 6)
+- `{"columns":20,"csv_bytes":139529522,"csv_ms":59.983083,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":353.00937500000003}`
+- `{"columns":20,"csv_bytes":139529522,"csv_ms":61.508583,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":355.47412499999996}`
+- `{"columns":20,"csv_bytes":139529522,"csv_ms":61.937292,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":354.474042}`
+
+Export bytes are identical before and after; CSV export time roughly halves, SQL export drops about 15%.
