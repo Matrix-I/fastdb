@@ -353,7 +353,7 @@ pub fn split_script_with_transactions(sql: &str) -> Result<Vec<String>, String> 
     let statements = split_script_policy(sql, true)?;
     let mut in_transaction = false;
     for statement in &statements {
-        let scanned = tokens(statement)?;
+        let scanned = tokens_policy(statement, true)?;
         let significant: Vec<_> = scanned
             .iter()
             .filter(|t| t.kind != Kind::Comment && t.text != ";")
@@ -422,7 +422,7 @@ pub fn split_script_with_transactions(sql: &str) -> Result<Vec<String>, String> 
 pub fn split_session_script(sql: &str) -> Result<Vec<String>, String> {
     let statements = split_script_policy(sql, true)?;
     for statement in &statements {
-        let scanned = tokens(statement)?;
+        let scanned = tokens_policy(statement, true)?;
         let significant: Vec<_> = scanned
             .iter()
             .filter(|t| t.kind != Kind::Comment && t.text != ";")
@@ -535,8 +535,10 @@ pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
     Some(clauses)
 }
 
-fn split_script_policy(sql: &str, transactions: bool) -> Result<Vec<String>, String> {
-    let tokens = tokens(sql)?;
+/// `postgres` marks the PostgreSQL session paths: they allow transaction control and
+/// read `E''` strings, whose backslash escapes do not depend on session settings
+fn split_script_policy(sql: &str, postgres: bool) -> Result<Vec<String>, String> {
+    let tokens = tokens_policy(sql, postgres)?;
     let mut start = 0;
     let mut has_code = false;
     let mut out = Vec::new();
@@ -546,7 +548,7 @@ fn split_script_policy(sql: &str, transactions: bool) -> Result<Vec<String>, Str
             if matches!(
                 upper.as_str(),
                 "DELIMITER" | "GO" | "PROCEDURE" | "TRIGGER" | "DECLARE"
-            ) || (!transactions
+            ) || (!postgres
                 && matches!(
                     upper.as_str(),
                     "BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "TRANSACTION"
@@ -636,6 +638,56 @@ pub fn format_sql(sql: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn postgres_scripts_accept_backslash_escapes_in_e_strings() {
+        let sql = r"SELECT E'it\'s; fine'; SELECT e'a\\'; SELECT 2;";
+        let expected = vec![
+            r"SELECT E'it\'s; fine';".to_string(),
+            r"SELECT e'a\\';".to_string(),
+            "SELECT 2;".to_string(),
+        ];
+        assert_eq!(split_session_script(sql).unwrap(), expected);
+        assert_eq!(split_script_with_transactions(sql).unwrap(), expected);
+        assert_eq!(
+            crate::vendor_script::split(sql, crate::vendor_script::ScriptDialect::Postgres)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            crate::vendor_script::split_selection(
+                sql,
+                crate::vendor_script::ScriptDialect::Postgres
+            )
+            .unwrap(),
+            expected
+        );
+        // Transaction boundaries around an E string are still validated together
+        assert_eq!(
+            split_session_script(r"BEGIN; INSERT INTO t VALUES (E'\n'); COMMIT;")
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn backslashes_outside_postgres_e_strings_stay_rejected() {
+        // Plain strings: the meaning depends on standard_conforming_strings
+        assert!(split_session_script(r"SELECT 'a\'; SELECT 2;").is_err());
+        // An identifier ending in E is not an escape-string prefix
+        assert!(split_session_script(r"SELECT xE'a\'b';").is_err());
+        assert!(split_session_script(r"SELECT E'unterminated\").is_err());
+        // Provider-agnostic and MySQL paths keep the conservative policy
+        assert!(split_script(r"SELECT E'it\'s';").is_err());
+        assert!(
+            crate::vendor_script::split(
+                r"SELECT E'it\'s';",
+                crate::vendor_script::ScriptDialect::MySql
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn boundaries_preserve_literals_comments_and_function_bodies() {
         let sql = "-- start\nselect 'a;''b', \"semi;colon\"; /* ; /* nested */ */ select $$a;b$$; select $body$hello; world$body$; -- last";
