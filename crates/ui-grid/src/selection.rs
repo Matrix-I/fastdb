@@ -53,6 +53,7 @@ impl GridSelection {
     }
 
     /// Formats selected cells as TSV (Tab-Separated Values) for clipboard copy
+    /// Reads through the infallible `with_row`, so rows on an unreadable page show as NULL; code that copies rows elsewhere must use `try_with_row`.
     pub fn to_tsv(&self, pager: &QueryResultPager) -> String {
         let Some((min_r, max_r, min_c, max_c)) = self.bounding_box() else {
             return String::new();
@@ -77,6 +78,7 @@ impl GridSelection {
     }
 
     /// Formats selected cells as CSV
+    /// Reads through the infallible `with_row`, so rows on an unreadable page show as NULL; code that copies rows elsewhere must use `try_with_row`.
     pub fn to_csv(&self, pager: &QueryResultPager) -> String {
         let Some((min_r, max_r, min_c, max_c)) = self.bounding_box() else {
             return String::new();
@@ -107,6 +109,7 @@ impl GridSelection {
     }
 
     /// Formats selected cells as SQL INSERT statement
+    /// Reads through the infallible `with_row`, so rows on an unreadable page show as NULL; code that copies rows elsewhere must use `try_with_row`.
     pub fn to_sql_insert(&self, table_name: &str, pager: &QueryResultPager) -> String {
         let Some((min_r, max_r, min_c, max_c)) = self.bounding_box() else {
             return String::new();
