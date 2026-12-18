@@ -123,7 +123,10 @@ impl Workspace {
                 if !was_active && kind == PickKind::Drag {
                     return;
                 }
-                this.commit_cell_edit();
+                if !this.commit_cell_edit() {
+                    cx.notify();
+                    return;
+                }
                 this.blur_fetch_size();
                 this.input.is_filter_focused = true;
                 this.input.filter_suggest = None;
@@ -169,7 +172,9 @@ impl Workspace {
 
     /// Moves keyboard input to the fetch size box, leaving the filter bar
     pub(super) fn focus_fetch_size(&mut self, select_all: bool, caret: usize) {
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            return;
+        }
         self.input.is_filter_focused = false;
         self.input.is_fetch_size_focused = true;
         self.input.fetch_size_anchor = select_all.then_some(0);

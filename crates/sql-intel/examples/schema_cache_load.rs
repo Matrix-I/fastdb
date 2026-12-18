@@ -1,5 +1,6 @@
 //! Autocomplete schema-cache reload time at the PostgreSQL benchmark fixture's size
-//! and a larger schema (P3-02 before/after measurement). Run with:
+//! and a larger schema (P3-02 before/after measurement), plus the background build and
+//! the lock-holding install of the follow-up. Run with:
 //! `cargo run --release -p sql-intel --example schema_cache_load`
 use std::time::Instant;
 
@@ -40,25 +41,35 @@ fn per_row(cache: &SchemaCache, schema: &Schema) -> Result<()> {
     Ok(())
 }
 
-/// The reload after P3-02: one transaction
-fn bulk(cache: &SchemaCache, schema: &Schema) -> Result<()> {
-    cache.replace_all(
-        schema.tables.iter().map(|(s, t)| sql_intel::CachedTable {
+fn cached_tables(schema: &Schema) -> impl Iterator<Item = sql_intel::CachedTable<'_>> {
+    schema.tables.iter().map(|(s, t)| sql_intel::CachedTable {
+        schema: s,
+        table: t,
+        table_type: "BASE TABLE",
+    })
+}
+
+fn cached_columns(schema: &Schema) -> impl Iterator<Item = sql_intel::CachedColumn<'_>> {
+    schema
+        .columns
+        .iter()
+        .map(|(s, t, c, pk)| sql_intel::CachedColumn {
             schema: s,
             table: t,
-            table_type: "BASE TABLE",
-        }),
-        schema
-            .columns
-            .iter()
-            .map(|(s, t, c, pk)| sql_intel::CachedColumn {
-                schema: s,
-                table: t,
-                column: c,
-                data_type: "varchar",
-                is_pk: *pk,
-            }),
-    )
+            column: c,
+            data_type: "varchar",
+            is_pk: *pk,
+        })
+}
+
+/// The reload after P3-02: one transaction, holding the cache lock throughout
+fn bulk(cache: &SchemaCache, schema: &Schema) -> Result<()> {
+    cache.replace_all(cached_tables(schema), cached_columns(schema))
+}
+
+/// Milliseconds as printed by `runs`
+fn elapsed_ms(start: Instant) -> String {
+    format!("{:.1}", start.elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Milliseconds for each of `RUNS` reloads
@@ -67,7 +78,7 @@ fn runs(mut reload: impl FnMut() -> Result<()>) -> Result<Vec<String>> {
         .map(|_| {
             let start = Instant::now();
             reload()?;
-            Ok(format!("{:.1}", start.elapsed().as_secs_f64() * 1000.0))
+            Ok(elapsed_ms(start))
         })
         .collect()
 }
@@ -80,6 +91,25 @@ fn main() -> Result<()> {
         println!("{tables} x {cols} per-row ms: {}", ms.join(", "));
         let ms = runs(|| bulk(&cache, &schema))?;
         println!("{tables} x {cols} bulk ms: {}", ms.join(", "));
+
+        // The follow-up: build off the lock (background thread in the app), then swap.
+        // `install` time includes freeing the previous database after the unlock, so it
+        // bounds the lock hold from above
+        let (mut build_ms, mut install_ms) = (Vec::new(), Vec::new());
+        for _ in 0..RUNS {
+            let start = Instant::now();
+            let built =
+                SchemaCache::build_detached(cached_tables(&schema), cached_columns(&schema))?;
+            build_ms.push(elapsed_ms(start));
+            let start = Instant::now();
+            cache.install(built);
+            install_ms.push(elapsed_ms(start));
+        }
+        println!(
+            "{tables} x {cols} build_detached ms: {}",
+            build_ms.join(", ")
+        );
+        println!("{tables} x {cols} install ms: {}", install_ms.join(", "));
     }
     Ok(())
 }

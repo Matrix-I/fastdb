@@ -8,7 +8,10 @@ impl Workspace {
         if self.execution_busy(cx) {
             return;
         }
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            cx.notify();
+            return;
+        }
         let index = self.active_tab;
         let Some(tab) = self.tabs.get(index).filter(|tab| tab.table_name.is_some()) else {
             return;

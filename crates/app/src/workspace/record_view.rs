@@ -536,8 +536,8 @@ impl Workspace {
         let text_lines = super::data_panel::format_text_table(&["Name", &title], &rows);
         let text_copy = text_lines.join("\n");
         panel = panel.child(div().flex().flex_none().px_2().py_1().child(
-            tool("Copy record").on_click(cx.listener(move |_, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
+            tool("Copy record").on_click(cx.listener(move |this, _, _, cx| {
+                this.copy_text_to_clipboard(text_copy.clone(), cx);
             })),
         ));
         let body = match tab.view_mode {

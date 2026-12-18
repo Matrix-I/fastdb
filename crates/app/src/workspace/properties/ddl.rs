@@ -65,9 +65,7 @@ impl TableProperties {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.bg_surface_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.clipboard_request_id += 1;
-                        cx.write_to_clipboard(ClipboardItem::new_string(ddl_copy.clone()));
-                        cx.notify();
+                        this.copy_text_to_clipboard(ddl_copy.clone(), cx);
                     }))
                     .child("📋 Copy DDL"),
             )

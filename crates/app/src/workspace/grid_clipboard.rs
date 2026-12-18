@@ -40,21 +40,132 @@ pub(super) enum CopyOutcome {
     Nothing,
 }
 
+const COPY_FAILED_PREFIX: &str = "Copy failed: ";
+
+/// Whether the footer still shows the reason an earlier copy failed.
+pub(super) fn is_copy_failure(footer_message: &Option<String>) -> bool {
+    footer_message
+        .as_deref()
+        .is_some_and(|message| message.starts_with(COPY_FAILED_PREFIX))
+}
+
+/// Retires a "Copy failed" footer after a Copy or Cut key press in a text field wrote the
+/// clipboard. `footer_before` is the footer before the key press: a failure the press itself
+/// produced stays. Text counts as written when the clipboard text changed; re-copying the very
+/// same text cannot be told apart from copying nothing, so that case keeps the notice.
+pub(super) fn retire_stale_copy_failure(
+    footer_message: &mut Option<String>,
+    footer_before: &Option<String>,
+    clipboard_before: Option<&str>,
+    clipboard_after: Option<&str>,
+) -> bool {
+    let retire = is_copy_failure(footer_message)
+        && footer_message == footer_before
+        && clipboard_after.is_some()
+        && clipboard_after != clipboard_before;
+    if retire {
+        *footer_message = None;
+    }
+    retire
+}
+
+/// Footer text for a context-menu copy that a newer copy overtook. The clipboard already holds
+/// the newer copy's result, so only a failure reason that copy left in the footer must survive.
+fn mark_superseded(footer_message: &mut Option<String>) {
+    if is_copy_failure(footer_message) {
+        return;
+    }
+    *footer_message = Some("Copy superseded by a newer request".into());
+}
+
+/// State a background context-menu copy sees when it finishes.
+struct ContextCopy {
+    request: u64,
+    tab_request: u64,
+    current_request: u64,
+    result_unchanged: bool,
+    rows: u64,
+    format: CopyFormat,
+}
+
+/// Applies a finished background copy to the footer and returns the text to put on the
+/// clipboard, if any. A copy overtaken on its tab is dropped silently.
+fn finish_context_copy<E: std::fmt::Display>(
+    footer_message: &mut Option<String>,
+    copy: &ContextCopy,
+    result: Result<String, E>,
+) -> Option<String> {
+    if copy.tab_request != copy.request {
+        return None;
+    }
+    if copy.current_request != copy.request {
+        mark_superseded(footer_message);
+        return None;
+    }
+    if !copy.result_unchanged {
+        *footer_message = Some("Copy cancelled: result changed".into());
+        return None;
+    }
+    match result {
+        Ok(text) => {
+            *footer_message = Some(format!(
+                "Copied {} row(s) as {}",
+                copy.rows,
+                copy.format.label()
+            ));
+            Some(text)
+        }
+        Err(error) => {
+            *footer_message = Some(format!("{COPY_FAILED_PREFIX}{error}"));
+            None
+        }
+    }
+}
+
 pub(super) fn copy_outcome<E: std::fmt::Display>(result: Result<Option<String>, E>) -> CopyOutcome {
     match result {
         Ok(Some(text)) => CopyOutcome::Clipboard(text),
         Ok(None) => CopyOutcome::Nothing,
-        Err(error) => CopyOutcome::Failed(format!("Copy failed: {error}")),
+        Err(error) => CopyOutcome::Failed(format!("{COPY_FAILED_PREFIX}{error}")),
     }
 }
 
 impl CopyOutcome {
     pub(super) fn apply(self, footer_message: &mut Option<String>, cx: &mut App) {
-        match self {
-            Self::Clipboard(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            Self::Failed(message) => *footer_message = Some(message),
-            Self::Nothing => {}
+        if let Some(text) = self.update_footer(footer_message) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    /// Updates the footer for this outcome and returns the text to put on the clipboard.
+    fn update_footer(self, footer_message: &mut Option<String>) -> Option<String> {
+        match self {
+            Self::Clipboard(text) => {
+                // A successful copy retires an earlier failure notice; other messages stay.
+                if is_copy_failure(footer_message) {
+                    *footer_message = None;
+                }
+                Some(text)
+            }
+            Self::Failed(message) => {
+                *footer_message = Some(message);
+                None
+            }
+            Self::Nothing => None,
+        }
+    }
+}
+
+impl Workspace {
+    /// Copies text from a panel button or shortcut: supersedes any background grid copy and
+    /// retires a stale "Copy failed" footer on the active tab.
+    pub(super) fn copy_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        self.clipboard_request_id += 1;
+        match self.tabs.get_mut(self.active_tab) {
+            Some(tab) => CopyOutcome::Clipboard(text).apply(&mut tab.export.message, cx),
+            None => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+        }
+        cx.notify();
     }
 }
 
@@ -230,8 +341,9 @@ impl Workspace {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if cell.is_some() {
-            self.commit_cell_edit();
+        if cell.is_some() && !self.commit_cell_edit() {
+            cx.notify();
+            return;
         }
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
@@ -310,29 +422,22 @@ impl Workspace {
                 let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) else {
                     return;
                 };
-                if tab.clipboard_request_id != request {
-                    return;
-                }
-                let message = if this.clipboard_request_id != request {
-                    "Copy superseded by a newer request".into()
-                } else if !tab
-                    .current_result
-                    .grid
-                    .pager
-                    .as_ref()
-                    .is_some_and(|p| Arc::ptr_eq(p, &pager))
-                {
-                    "Copy cancelled: result changed".into()
-                } else {
-                    match result {
-                        Ok(text) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            format!("Copied {rows} row(s) as {}", format.label())
-                        }
-                        Err(error) => format!("Copy failed: {error}"),
-                    }
+                let outcome = ContextCopy {
+                    request,
+                    tab_request: tab.clipboard_request_id,
+                    current_request: this.clipboard_request_id,
+                    result_unchanged: tab
+                        .current_result
+                        .grid
+                        .pager
+                        .as_ref()
+                        .is_some_and(|p| Arc::ptr_eq(p, &pager)),
+                    rows,
+                    format,
                 };
-                tab.export.message = Some(message);
+                if let Some(text) = finish_context_copy(&mut tab.export.message, &outcome, result) {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
                 cx.notify();
             });
         })
@@ -524,6 +629,7 @@ impl Workspace {
 mod tests {
     use super::{
         CLIPBOARD_LIMIT, ClipboardWriter, CopyFormat, CopyOutcome, SelectionSnapshot, copy_outcome,
+        mark_superseded,
     };
     use db_wire::{ColumnMeta, DbDriverKind, QueryResultPager, sql::SqlDialect};
     use mem_engine::DataType;
@@ -549,6 +655,180 @@ mod tests {
             copy_outcome(Err::<Option<String>, _>("page 0 unreadable")),
             CopyOutcome::Failed("Copy failed: page 0 unreadable".into())
         );
+    }
+
+    #[test]
+    fn superseded_copy_keeps_a_newer_copy_failure_in_the_footer() {
+        let mut footer = Some("Copy failed: page 0 unreadable".to_string());
+        mark_superseded(&mut footer);
+        assert_eq!(footer.as_deref(), Some("Copy failed: page 0 unreadable"));
+    }
+
+    #[test]
+    fn superseded_copy_replaces_any_other_footer_message() {
+        for before in [None, Some("Copying selection as CSV…".to_string())] {
+            let mut footer = before;
+            mark_superseded(&mut footer);
+            assert_eq!(
+                footer.as_deref(),
+                Some("Copy superseded by a newer request")
+            );
+        }
+    }
+
+    #[test]
+    fn copy_outcome_clears_a_stale_copy_failure_on_success() {
+        let mut footer = Some("Copy failed: page 0 unreadable".to_string());
+        let text = CopyOutcome::Clipboard("a".into()).update_footer(&mut footer);
+        assert_eq!(text.as_deref(), Some("a"));
+        assert_eq!(footer, None);
+    }
+
+    fn context_copy(request: u64, current_request: u64) -> super::ContextCopy {
+        super::ContextCopy {
+            request,
+            tab_request: request,
+            current_request,
+            result_unchanged: true,
+            rows: 3,
+            format: CopyFormat::Csv,
+        }
+    }
+
+    #[test]
+    fn superseded_context_copy_keeps_a_newer_copy_failure() {
+        let mut footer = Some("Copy failed: page 0 unreadable".to_string());
+        let text = super::finish_context_copy(
+            &mut footer,
+            &context_copy(1, 2),
+            Ok::<_, String>("a".into()),
+        );
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Copy failed: page 0 unreadable"));
+    }
+
+    #[test]
+    fn superseded_context_copy_replaces_other_messages_and_writes_nothing() {
+        let mut footer = Some("Copying selection as CSV…".to_string());
+        let text = super::finish_context_copy(
+            &mut footer,
+            &context_copy(1, 2),
+            Ok::<_, String>("a".into()),
+        );
+        assert_eq!(text, None);
+        assert_eq!(
+            footer.as_deref(),
+            Some("Copy superseded by a newer request")
+        );
+    }
+
+    #[test]
+    fn current_context_copy_returns_text_and_reports_rows() {
+        let mut footer = None;
+        let text = super::finish_context_copy(
+            &mut footer,
+            &context_copy(2, 2),
+            Ok::<_, String>("a".into()),
+        );
+        assert_eq!(text.as_deref(), Some("a"));
+        assert_eq!(footer.as_deref(), Some("Copied 3 row(s) as CSV"));
+    }
+
+    #[test]
+    fn current_context_copy_error_sets_the_failure_footer() {
+        let mut footer = None;
+        let text = super::finish_context_copy(&mut footer, &context_copy(2, 2), Err("boom"));
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Copy failed: boom"));
+    }
+
+    #[test]
+    fn context_copy_for_another_tab_request_is_dropped_untouched() {
+        let mut footer = Some("Exported 3 rows".to_string());
+        let mut copy = context_copy(2, 2);
+        copy.tab_request = 3;
+        let text = super::finish_context_copy(&mut footer, &copy, Ok::<_, String>("a".into()));
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
+    }
+
+    #[test]
+    fn context_copy_of_a_changed_result_is_cancelled() {
+        let mut footer = None;
+        let mut copy = context_copy(2, 2);
+        copy.result_unchanged = false;
+        let text = super::finish_context_copy(&mut footer, &copy, Ok::<_, String>("a".into()));
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Copy cancelled: result changed"));
+    }
+
+    #[test]
+    fn text_copy_retires_a_stale_copy_failure() {
+        use super::retire_stale_copy_failure;
+        let failed = || Some("Copy failed: page 0 unreadable".to_string());
+        // Clipboard text changed and the failure predates the key press: cleared.
+        let mut footer = failed();
+        assert!(retire_stale_copy_failure(
+            &mut footer,
+            &failed(),
+            Some("old"),
+            Some("SELECT 1")
+        ));
+        assert_eq!(footer, None);
+        // Nothing was copied (clipboard untouched): the failure stays.
+        let mut footer = failed();
+        assert!(!retire_stale_copy_failure(
+            &mut footer,
+            &failed(),
+            Some("old"),
+            Some("old")
+        ));
+        assert_eq!(footer, failed());
+        // The key press itself produced the failure: it stays.
+        let mut footer = failed();
+        assert!(!retire_stale_copy_failure(
+            &mut footer,
+            &None,
+            Some("old"),
+            Some("new")
+        ));
+        assert_eq!(footer, failed());
+        // Other messages stay.
+        let mut footer = Some("Exported 3 rows".to_string());
+        let before = footer.clone();
+        assert!(!retire_stale_copy_failure(
+            &mut footer,
+            &before,
+            Some("old"),
+            Some("new")
+        ));
+        assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
+    }
+
+    #[test]
+    fn is_copy_failure_matches_only_copy_failure_messages() {
+        use super::is_copy_failure;
+        assert!(is_copy_failure(&Some(
+            "Copy failed: page 0 unreadable".into()
+        )));
+        assert!(!is_copy_failure(&Some("Exported 3 rows".into())));
+        assert!(!is_copy_failure(&None));
+    }
+
+    #[test]
+    fn copy_outcome_keeps_unrelated_footer_messages_on_success() {
+        let mut footer = Some("Exported 3 rows".to_string());
+        let text = CopyOutcome::Clipboard("a".into()).update_footer(&mut footer);
+        assert_eq!(text.as_deref(), Some("a"));
+        assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
+    }
+
+    #[test]
+    fn copy_outcome_failure_sets_the_footer_and_returns_no_text() {
+        let mut footer = None;
+        let text = CopyOutcome::Failed("Copy failed: x".into()).update_footer(&mut footer);
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Copy failed: x"));
     }
 
     #[test]

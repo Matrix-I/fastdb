@@ -347,10 +347,7 @@ impl Workspace {
                                 .text_size(px(12.0))
                                 .child(super::script_tools::tool("Copy column details").on_click(
                                     cx.listener(move |this, _, _, cx| {
-                                        this.clipboard_request_id += 1;
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ));
+                                        this.copy_text_to_clipboard(copy.clone(), cx);
                                     }),
                                 ))
                                 .child(details),

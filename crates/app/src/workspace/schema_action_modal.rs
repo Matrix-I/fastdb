@@ -1423,11 +1423,13 @@ impl Workspace {
                 div()
                     .flex()
                     .gap_2()
-                    .child(tool("Copy SQL").on_click(cx.listener(move |_, _, _, cx| {
-                        if !copy_sql.is_empty() {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
-                        }
-                    }))),
+                    .child(
+                        tool("Copy SQL").on_click(cx.listener(move |this, _, _, cx| {
+                            if !copy_sql.is_empty() {
+                                this.copy_text_to_clipboard(copy_sql.clone(), cx);
+                            }
+                        })),
+                    ),
             )
             .child(
                 div()

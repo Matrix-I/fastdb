@@ -22,36 +22,73 @@ pub struct CachedColumn<'a> {
     pub is_pk: bool,
 }
 
+/// A schema cache built away from the shared one (see `SchemaCache::build_detached`),
+/// waiting to be swapped in by `SchemaCache::install`
+pub struct DetachedSchema {
+    conn: Connection,
+}
+
+/// Opens an empty in-memory database with the cache's tables and indexes
+fn open_empty() -> Result<Connection> {
+    let conn = Connection::open_in_memory()
+        .context("Failed to open SQLite in-memory database for SchemaCache")?;
+
+    conn.execute_batch(
+        r#"
+        CREATE TABLE tables (
+            schema_name TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            table_type TEXT NOT NULL,
+            PRIMARY KEY (schema_name, table_name)
+        );
+
+        CREATE TABLE columns (
+            schema_name TEXT NOT NULL,
+            table_name TEXT NOT NULL,
+            column_name TEXT NOT NULL,
+            data_type TEXT NOT NULL,
+            is_pk INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (schema_name, table_name, column_name)
+        );
+
+        CREATE INDEX idx_tables_name ON tables (table_name);
+        CREATE INDEX idx_columns_table ON columns (table_name, column_name);
+        "#,
+    )?;
+    Ok(conn)
+}
+
+/// Inserts every table and column inside `tx`
+fn insert_all<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    tables: impl IntoIterator<Item = CachedTable<'a>>,
+    columns: impl IntoIterator<Item = CachedColumn<'a>>,
+) -> Result<()> {
+    let mut insert_table = tx.prepare(
+        "INSERT OR REPLACE INTO tables (schema_name, table_name, table_type) VALUES (?1, ?2, ?3);",
+    )?;
+    for t in tables {
+        insert_table.execute(params![t.schema, t.table, t.table_type])?;
+    }
+    let mut insert_column = tx.prepare(
+        "INSERT OR REPLACE INTO columns (schema_name, table_name, column_name, data_type, is_pk) VALUES (?1, ?2, ?3, ?4, ?5);",
+    )?;
+    for c in columns {
+        insert_column.execute(params![
+            c.schema,
+            c.table,
+            c.column,
+            c.data_type,
+            if c.is_pk { 1 } else { 0 }
+        ])?;
+    }
+    Ok(())
+}
+
 impl SchemaCache {
     pub fn new() -> Result<Self> {
-        let conn = Connection::open_in_memory()
-            .context("Failed to open SQLite in-memory database for SchemaCache")?;
-
-        conn.execute_batch(
-            r#"
-            CREATE TABLE tables (
-                schema_name TEXT NOT NULL,
-                table_name TEXT NOT NULL,
-                table_type TEXT NOT NULL,
-                PRIMARY KEY (schema_name, table_name)
-            );
-
-            CREATE TABLE columns (
-                schema_name TEXT NOT NULL,
-                table_name TEXT NOT NULL,
-                column_name TEXT NOT NULL,
-                data_type TEXT NOT NULL,
-                is_pk INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (schema_name, table_name, column_name)
-            );
-
-            CREATE INDEX idx_tables_name ON tables (table_name);
-            CREATE INDEX idx_columns_table ON columns (table_name, column_name);
-            "#,
-        )?;
-
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Mutex::new(open_empty()?),
         })
     }
 
@@ -127,7 +164,8 @@ impl SchemaCache {
 
     /// Replaces every cached table and column in one transaction under one lock: much
     /// faster than per-row inserts, and an error keeps the previous schema (the
-    /// uncommitted transaction rolls back when dropped)
+    /// uncommitted transaction rolls back when dropped). Holds the lock for the whole
+    /// load; `build_detached` plus `install` keeps it for a swap only
     pub fn replace_all<'a>(
         &self,
         tables: impl IntoIterator<Item = CachedTable<'a>>,
@@ -136,28 +174,30 @@ impl SchemaCache {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute_batch("DELETE FROM tables; DELETE FROM columns;")?;
-        {
-            let mut insert_table = tx.prepare(
-                "INSERT OR REPLACE INTO tables (schema_name, table_name, table_type) VALUES (?1, ?2, ?3);",
-            )?;
-            for t in tables {
-                insert_table.execute(params![t.schema, t.table, t.table_type])?;
-            }
-            let mut insert_column = tx.prepare(
-                "INSERT OR REPLACE INTO columns (schema_name, table_name, column_name, data_type, is_pk) VALUES (?1, ?2, ?3, ?4, ?5);",
-            )?;
-            for c in columns {
-                insert_column.execute(params![
-                    c.schema,
-                    c.table,
-                    c.column,
-                    c.data_type,
-                    if c.is_pk { 1 } else { 0 }
-                ])?;
-            }
-        }
+        insert_all(&tx, tables, columns)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Builds a cache holding exactly these tables and columns without touching any
+    /// shared one, so a large schema can load on a background thread; an error leaves
+    /// nothing to install
+    pub fn build_detached<'a>(
+        tables: impl IntoIterator<Item = CachedTable<'a>>,
+        columns: impl IntoIterator<Item = CachedColumn<'a>>,
+    ) -> Result<DetachedSchema> {
+        let mut conn = open_empty()?;
+        let tx = conn.transaction()?;
+        insert_all(&tx, tables, columns)?;
+        tx.commit()?;
+        Ok(DetachedSchema { conn })
+    }
+
+    /// Swaps in a schema from `build_detached`, replacing every previous row; the lock
+    /// is held for the swap only, and the old database is freed after it is released
+    pub fn install(&self, schema: DetachedSchema) {
+        let previous = std::mem::replace(&mut *self.conn.lock().unwrap(), schema.conn);
+        drop(previous);
     }
 }
 
@@ -268,5 +308,73 @@ mod tests {
                 .is_err()
         );
         assert_eq!(cache.search_tables("").unwrap(), vec!["kept"]);
+    }
+
+    #[test]
+    fn an_installed_detached_schema_answers_like_replace_all() {
+        let tables = || [table("users"), table("orders")];
+        let columns = || {
+            [
+                column("users", "email"),
+                column("users", "id"),
+                column("orders", "total"),
+            ]
+        };
+        let replaced = SchemaCache::new().unwrap();
+        replaced.replace_all(tables(), columns()).unwrap();
+        let installed = SchemaCache::new().unwrap();
+        installed.install(SchemaCache::build_detached(tables(), columns()).unwrap());
+
+        for prefix in ["", "u", "o", "x"] {
+            assert_eq!(
+                installed.search_tables(prefix).unwrap(),
+                replaced.search_tables(prefix).unwrap()
+            );
+        }
+        for (table, prefix) in [("users", ""), ("orders", "to"), ("", ""), ("", "i")] {
+            assert_eq!(
+                installed.search_columns(table, prefix).unwrap(),
+                replaced.search_columns(table, prefix).unwrap()
+            );
+        }
+        assert_eq!(
+            installed.search_tables("").unwrap(),
+            vec!["orders", "users"]
+        );
+    }
+
+    #[test]
+    fn install_replaces_every_previous_row() {
+        let cache = SchemaCache::new().unwrap();
+        cache.add_table("public", "old", "BASE TABLE").unwrap();
+        cache
+            .add_column("public", "old", "gone", "int", false)
+            .unwrap();
+        cache.install(SchemaCache::build_detached([table("new")], [column("new", "a")]).unwrap());
+        assert_eq!(cache.search_tables("").unwrap(), vec!["new"]);
+        assert_eq!(cache.search_columns("", "").unwrap(), vec!["a"]);
+
+        cache.install(SchemaCache::build_detached([], []).unwrap());
+        assert!(cache.search_tables("").unwrap().is_empty());
+        assert!(cache.search_columns("", "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_installed_cache_still_accepts_row_inserts() {
+        let cache = SchemaCache::new().unwrap();
+        cache.install(SchemaCache::build_detached([table("a")], []).unwrap());
+        cache.add_table("public", "b", "BASE TABLE").unwrap();
+        assert_eq!(cache.search_tables("").unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn building_a_detached_schema_leaves_the_cache_untouched_until_install() {
+        let cache = SchemaCache::new().unwrap();
+        cache.replace_all([table("kept")], []).unwrap();
+        let detached = SchemaCache::build_detached([table("new")], [column("new", "a")]).unwrap();
+        assert_eq!(cache.search_tables("").unwrap(), vec!["kept"]);
+        assert!(cache.search_columns("", "").unwrap().is_empty());
+        cache.install(detached);
+        assert_eq!(cache.search_tables("").unwrap(), vec!["new"]);
     }
 }

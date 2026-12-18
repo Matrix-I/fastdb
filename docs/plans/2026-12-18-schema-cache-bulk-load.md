@@ -410,10 +410,23 @@ The per-row path re-measured after the change: 25.7, 25.0, 25.0 (2,000 × 5) and
 Lookup latency (investigation, 2026-12-18; temporary probe of `get_completions`, 500 calls per query (table-prefix, alias-column and all-table column prefixes); probe removed afterwards):
 - 2,000 × 5: worst p99 0.050 ms (a column search across all tables).
 - 10,000 × 10: worst p99 0.168 ms, max 0.218 ms; table-prefix p99 0.038 ms; alias column p99 0.006 ms.
-- Lock wait: refresh and lookup both run on the UI thread, so they cannot overlap; `replace_all` holds the lock for the whole reload (~72 ms at 10,000 × 10), still on the UI thread.
+- Lock wait: refresh and lookup both run on the UI thread, so they cannot overlap; `replace_all` holds the lock for the whole reload (~72 ms at 10,000 × 10), still on the UI thread (superseded: see "Follow-up done: reload off the UI thread" below).
 
 ## Deviations
 - Tasks 1 and 2 share one commit: the example measures the per-row path and `replace_all` side by side, so it changed in both tasks.
 - The `schema_cache_load_tests` module imports `super::{ColumnMeta, load_schema_cache}` instead of `super::*`: the glob import hit "recursion limit reached while expanding #[test]" in `connections.rs` (cause not investigated; gpui's `test` macro suspected).
 - `replace_all` uses SQLite's default DEFERRED transaction: the only connection sits behind the cache's `Mutex`, so no other reader or writer can observe it mid-reload.
 - Known gap (review, Minor): if `replace_all` fails, `apply_schema_metadata_for` logs a warning and keeps the previous autocomplete schema while the navigator shows the new metadata, until the next successful refresh. An in-memory insert failing is close to unreachable.
+
+## Follow-up done: reload off the UI thread
+`apply_schema_metadata_for` no longer loads the cache on the UI thread. It builds a fresh in-memory SQLite database on the GPUI background executor (`SchemaCache::build_detached`, no lock held), then `SchemaCache::install` swaps it into the shared `Mutex<Connection>`; the `Arc<SchemaCache>` the editor's completion holds is unchanged. A build is installed only if the session is still open and connected, still owns the same cache (a reconnect replaces it), and its `metadata_generation` is unchanged, so an older refresh finishing last, a disconnect or a closed connection never installs a stale schema. A failed build keeps the previous cache and logs a warning, as before.
+
+Release build, same example, 2026-12-19, three runs each, in milliseconds:
+
+| Schema size | `replace_all` (lock held throughout) | `build_detached` (background, no lock) | `install` (lock hold, upper bound) |
+| --- | --- | --- | --- |
+| 2,000 tables × 5 columns | 7.4, 7.3, 8.7 | 7.5, 7.1, 7.8 | 0.0, 0.0, 0.0 |
+| 10,000 tables × 10 columns | 77.7, 82.0, 79.5 | 76.5, 76.8, 76.9 | 0.3, 0.3, 0.3 |
+
+`install` time includes freeing the previous database after the unlock. The UI thread clones the session's table list into the build ticket: 0.18 ms for 10,000 tables (release build, best of 50, a struct of three `String`s and an `Option<u64>`), so `ConnectionSession.tables` stays a plain `Vec`. Until the first build installs, a new connection's autocomplete is empty for about the build time.
+- A build overtaken by a newer refresh, a disconnect or a reconnect is not cancelled: it runs to the end and its result is dropped by the generation check. No wrong result, only wasted background CPU; cancellation was left out on purpose.

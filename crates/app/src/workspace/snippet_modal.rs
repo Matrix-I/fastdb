@@ -83,10 +83,16 @@ impl Workspace {
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        let tab = &mut self.tabs[tab_idx];
-        if tab.file_busy {
+        if self.tabs[tab_idx].file_busy {
             return;
         }
+        // A cell editor can be open while the modal is (`open_snippet_modal` does not check):
+        // commit it first and insert nothing when that fails, so keys and text stay together.
+        if !self.focus_script_editor(true) {
+            cx.notify();
+            return;
+        }
+        let tab = &mut self.tabs[tab_idx];
 
         let before_rev = tab.editor.buffer.revision();
         if let Some(range) = tab.editor.buffer.selection() {
@@ -104,7 +110,6 @@ impl Workspace {
             self.schedule_autosave(id, rev, cx);
         }
 
-        self.focus_script_editor(true);
         cx.notify();
     }
 
