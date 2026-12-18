@@ -1354,5 +1354,6 @@ impl Workspace {
   - m1 → the native-panel risk is restated as a limitation.
   - m2 → the Help/Edit text is softened.
   - m3 → the visibility note is shortened.
+- Merged to `main` as bac6628 (#43, squash). Follow-up on branch `docs/menu-status-bar-followups`: the round-2 Minor (guide sentence on when the Error line clears) now lists the clearing actions found by `grep -n "last_error = None" crates/app/src` (run, save, Commit/Rollback, session setting, cell edit/paste). Still open: GUI E2E steps 1–15 and the pending Technical Defaults (Cut in Edit, Quit placement, default 11).
 - Round 3 (reviewer, opus): Approved; its three Minor findings were applied (stale default references, `menu_command.rs` docs, column-editor Existing Data row).
 - Execution review (code-review-strict, reviewer opus), round 1: Needs fixes, 0 Critical, 1 Important, 7 Minor. The user approved fixing all of them. I1 (GPUI wiring could drift): `TabState::cell_edit_holds_keyboard` is now shared by `keyboard.rs` and `menu_blocked`, with a test, and the `workspace_commands!` macro now generates `command_for` and `register_menu_commands` from one table (3e3132b). m2–m5 (guide and ROADMAP wording, plus the non-run `last_error` shown as Error) are in 0c70dcf. m6 (long connection name truncates) and m8 (test placement) are in 3e3132b. m7 (completion popup) is now an Existing Data row.
