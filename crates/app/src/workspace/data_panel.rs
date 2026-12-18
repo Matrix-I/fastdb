@@ -366,15 +366,9 @@ impl Workspace {
                                         .hover(|s| s.bg(theme.bg_surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.clipboard_request_id += 1;
-                                            match &text_copy {
-                                                Ok(text) => {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                                }
-                                                Err(error) => {
-                                                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
-                                                        tab.export.message = Some(format!("Copy failed: {error}"));
-                                                    }
-                                                }
+                                            let outcome = copy_outcome(text_copy.as_ref().map(|text| Some(text.clone())));
+                                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                                outcome.apply(&mut tab.export.message, cx);
                                             }
                                             cx.notify();
                                         }))

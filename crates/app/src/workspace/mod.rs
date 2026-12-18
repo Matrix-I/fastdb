@@ -36,6 +36,7 @@ mod filter_builder;
 mod filter_suggest;
 mod filter_timeline;
 mod grid_clipboard;
+use grid_clipboard::copy_outcome;
 mod grid_paste;
 mod grid_references;
 mod grid_selection;
