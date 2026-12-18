@@ -40,22 +40,23 @@ fn drain_rows(
             }
             match settings.format {
                 FullExportFormat::Csv => {
-                    let mut strings = Vec::with_capacity(num_cols);
-                    for c in 0..num_cols {
-                        if let Some(cell) = p.get_cell(*read_rows, c) {
-                            let s = match String::from_utf8(cell) {
-                                Ok(s) => s,
-                                Err(e) => crate::value::hex_text(&e.into_bytes()),
-                            };
-                            strings.push(Some(s));
-                        } else {
-                            strings.push(None);
+                    p.with_row(*read_rows, |row| -> Result<()> {
+                        // Valid UTF-8 is borrowed from the page; other bytes become hex text
+                        let cells: Vec<Option<std::borrow::Cow<'_, str>>> = (0..num_cols)
+                            .map(|c| {
+                                row.cell(c).map(|cell| match std::str::from_utf8(cell) {
+                                    Ok(text) => std::borrow::Cow::Borrowed(text),
+                                    Err(_) => std::borrow::Cow::Owned(crate::value::hex_text(cell)),
+                                })
+                            })
+                            .collect();
+                        let record_cells: Vec<Option<&str>> =
+                            cells.iter().map(|cell| cell.as_deref()).collect();
+                        if let Some(cw) = csv_writer {
+                            cw.write_record(&record_cells)?;
                         }
-                    }
-                    let record_cells: Vec<_> = strings.iter().map(|s| s.as_deref()).collect();
-                    if let Some(cw) = csv_writer {
-                        cw.write_record(&record_cells)?;
-                    }
+                        Ok(())
+                    })?;
                 }
                 FullExportFormat::Sql => {
                     writeln!(
@@ -63,21 +64,27 @@ fn drain_rows(
                         "INSERT INTO {} ({}) VALUES (",
                         settings.target_table, col_list
                     )?;
-                    for c in 0..num_cols {
-                        if c > 0 {
-                            sql_writer.write_all(b", ")?;
-                        }
-                        if let Some(cell) = p.get_cell(*read_rows, c) {
-                            if let Ok(s) = std::str::from_utf8(&cell) {
-                                write!(sql_writer, "{}", settings.dialect.literal(Some(s)))?;
-                            } else {
-                                let bin = crate::value::binary_literal(&cell, settings.dialect.0);
-                                write!(sql_writer, "{bin}")?;
+                    p.with_row(*read_rows, |row| -> Result<()> {
+                        for c in 0..num_cols {
+                            if c > 0 {
+                                sql_writer.write_all(b", ")?;
                             }
-                        } else {
-                            sql_writer.write_all(b"NULL")?;
+                            match row.cell(c) {
+                                Some(cell) => match std::str::from_utf8(cell) {
+                                    Ok(s) => {
+                                        write!(sql_writer, "{}", settings.dialect.literal(Some(s)))?
+                                    }
+                                    Err(_) => write!(
+                                        sql_writer,
+                                        "{}",
+                                        crate::value::binary_literal(cell, settings.dialect.0)
+                                    )?,
+                                },
+                                None => sql_writer.write_all(b"NULL")?,
+                            }
                         }
-                    }
+                        Ok(())
+                    })?;
                     writeln!(sql_writer, ");")?;
                 }
             }
