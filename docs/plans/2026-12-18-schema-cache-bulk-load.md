@@ -417,3 +417,15 @@ Lookup latency (investigation, 2026-12-18; temporary probe of `get_completions`,
 - The `schema_cache_load_tests` module imports `super::{ColumnMeta, load_schema_cache}` instead of `super::*`: the glob import hit "recursion limit reached while expanding #[test]" in `connections.rs` (cause not investigated; gpui's `test` macro suspected).
 - `replace_all` uses SQLite's default DEFERRED transaction: the only connection sits behind the cache's `Mutex`, so no other reader or writer can observe it mid-reload.
 - Known gap (review, Minor): if `replace_all` fails, `apply_schema_metadata_for` logs a warning and keeps the previous autocomplete schema while the navigator shows the new metadata, until the next successful refresh. An in-memory insert failing is close to unreachable.
+
+## Follow-up done: reload off the UI thread
+`apply_schema_metadata_for` no longer loads the cache on the UI thread. It builds a fresh in-memory SQLite database on the GPUI background executor (`SchemaCache::build_detached`, no lock held), then `SchemaCache::install` swaps it into the shared `Mutex<Connection>`; the `Arc<SchemaCache>` the editor's completion holds is unchanged. A build is installed only if the session is still open and connected, still owns the same cache (a reconnect replaces it), and its `metadata_generation` is unchanged, so an older refresh finishing last, a disconnect or a closed connection never installs a stale schema. A failed build keeps the previous cache and logs a warning, as before.
+
+Release build, same example, 2026-12-19, three runs each, in milliseconds:
+
+| Schema size | `replace_all` (lock held throughout) | `build_detached` (background, no lock) | `install` (lock hold, upper bound) |
+| --- | --- | --- | --- |
+| 2,000 tables × 5 columns | 7.4, 7.3, 8.7 | 7.5, 7.1, 7.8 | 0.0, 0.0, 0.0 |
+| 10,000 tables × 10 columns | 77.7, 82.0, 79.5 | 76.5, 76.8, 76.9 | 0.3, 0.3, 0.3 |
+
+`install` time includes freeing the previous database after the unlock. The UI thread still clones the session's table list to hand it to the background build (not measured). Until the first build installs, a new connection's autocomplete is empty for about the build time.
