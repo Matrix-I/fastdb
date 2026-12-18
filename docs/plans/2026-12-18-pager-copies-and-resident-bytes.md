@@ -114,8 +114,8 @@
 - Produces: one JSON line on stdout: `{"rows", "columns", "runs", "csv_ms", "csv_bytes", "sql_ms", "sql_bytes"}`
 
 - [x] **Ready to commit (plan, on its own):** (committed before execution, at the user's request) `docs/plans/2026-12-18-pager-copies-and-resident-bytes.md` — "docs: add pager copies and resident bytes implementation plan"
-- [ ] **Desktop scroll baseline (unchanged code):** `cargo build --locked -p xtask`, `cargo build --locked --release -p fastdb-app`, then `cargo xtask benchmark --output benchmarks/results/pager-baseline.json --display-id <id> --runs 3` on an unlocked, visible desktop (`benchmarks/README.md`). Paste the medians of `scroll_p95_ms`, `peak_rss_mib` and `query_ms` here. Without a visible desktop: mark this step pending for the user, with these commands, to be run on bac6628.
-- [ ] **RED: n/a — measurement only, checked by building and running the example.** Create `crates/db-wire/examples/export_throughput.rs`:
+- [x] **Desktop scroll baseline (unchanged code):** `cargo build --locked -p xtask`, `cargo build --locked --release -p fastdb-app`, then `cargo xtask benchmark --output benchmarks/results/pager-baseline.json --display-id <id> --runs 3` on an unlocked, visible desktop (`benchmarks/README.md`). Paste the medians of `scroll_p95_ms`, `peak_rss_mib` and `query_ms` here. Without a visible desktop: mark this step pending for the user, with these commands, to be run on bac6628. — deviated: run after Tasks 1–3 were committed, from a detached worktree at 6ef2904 (release binary built there, passed with `--binary`), `--display-id macos-main-display`. Medians: `scroll_p95_ms` 16.956, `peak_rss_mib` 182.234, `query_ms` 1622.606; exit 0.
+- [x] **RED: n/a — measurement only, checked by building and running the example.** Create `crates/db-wire/examples/export_throughput.rs`:
 
 ```rust
 //! Export throughput over an in-memory result large enough to spill to disk (P2-03
@@ -213,9 +213,12 @@ fn main() -> Result<()> {
 }
 ```
 
-- [ ] **Run the baseline (before Task 2):** `cargo run --release -p db-wire --example export_throughput`, twice, on the unchanged code. Paste both JSON lines into this step as "Baseline". Expect `csv_bytes` and `sql_bytes` to be equal across runs.
-- [ ] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` is clean.
-- [ ] **Ready to commit:** `crates/db-wire/examples/export_throughput.rs` — "test(db-wire): add an export throughput example"
+- [x] **Run the baseline (before Task 2):** `cargo run --release -p db-wire --example export_throughput`, twice, on the unchanged code. Paste both JSON lines into this step as "Baseline". Expect `csv_bytes` and `sql_bytes` to be equal across runs.
+  Baseline (rows 200000, columns 20, runs 5):
+  `{"csv_ms":163.6,"csv_bytes":139529522,"sql_ms":460.1,"sql_bytes":153108038}`
+  `{"csv_ms":158.1,"csv_bytes":139529522,"sql_ms":467.9,"sql_bytes":153108038}`
+- [x] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` is clean.
+- [x] **Ready to commit:** `crates/db-wire/examples/export_throughput.rs` — "test(db-wire): add an export throughput example"
 
 ### Task 2: Export cells without copying them
 **Type:** refactor (performance) · **Test level:** unit
@@ -226,9 +229,9 @@ fn main() -> Result<()> {
 - Consumes: `QueryResultPager::with_cell<F, R>(&self, u64, usize, F) -> Option<R>` where `F: FnOnce(&[u8]) -> R` (`pager.rs:214`); `QueryResultPager::with_max_resident_pages(self, usize) -> Self`
 - Produces: no signature changes
 
-- [ ] **RED: n/a — behavior-preserving**, covered by the existing tests `csv_quotes_headers_and_multiline_values_and_limits_rows`, `sql_batches_quote_identifiers_preserve_null_and_limit_rows`, `sqlite_sql_export_round_trips_text_and_nulls`, `export_propagates_writer_failures`, `test_export_to_csv`, `test_export_to_sql`, plus the characterization test below.
+- [x] **RED: n/a — behavior-preserving**, covered by the existing tests `csv_quotes_headers_and_multiline_values_and_limits_rows`, `sql_batches_quote_identifiers_preserve_null_and_limit_rows`, `sqlite_sql_export_round_trips_text_and_nulls`, `export_propagates_writer_failures`, `test_export_to_csv`, `test_export_to_sql`, plus the characterization test below.
 
-- [ ] **Characterization test.** Add to `mod tests` in `crates/db-wire/src/export.rs`:
+- [x] **Characterization test.** Add to `mod tests` in `crates/db-wire/src/export.rs`:
 
 ```rust
     #[test]
@@ -272,8 +275,8 @@ fn main() -> Result<()> {
     }
 ```
 
-- [ ] **Run, expect PASS on the unchanged code:** `cargo test -p db-wire --lib export` (all export tests, including the new one). A failure here is a bug in today's code: report it and route it to `bugfix-strict`. Do not change the code under this task to fix it.
-- [ ] **Change.** In `export_to_csv_rows`, replace
+- [x] **Run, expect PASS on the unchanged code:** `cargo test -p db-wire --lib export` (all export tests, including the new one). A failure here is a bug in today's code: report it and route it to `bugfix-strict`. Do not change the code under this task to fix it.
+- [x] **Change.** In `export_to_csv_rows`, replace
 
 ```rust
             if let Some(cell) = pager.get_cell(r, c) {
@@ -317,10 +320,14 @@ with
             }
 ```
 
-- [ ] **Run, expect PASS:** `cargo test -p db-wire --lib export`; `cargo test -p db-wire --test workflow_test` (live-database cases skip when `FASTDB_TEST_*` is unset; the SQLite cases run).
-- [ ] **Measure after:** `cargo run --release -p db-wire --example export_throughput`, twice. Paste both JSON lines here as "After". `csv_bytes` and `sql_bytes` must equal the baseline. Apply Technical Default 7.
-- [ ] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] **Ready to commit:** `crates/db-wire/src/export.rs` — "perf(db-wire): export result cells without copying them"
+- [x] **Run, expect PASS:** `cargo test -p db-wire --lib export`; `cargo test -p db-wire --test workflow_test` (live-database cases skip when `FASTDB_TEST_*` is unset; the SQLite cases run).
+- [x] **Measure after:** `cargo run --release -p db-wire --example export_throughput`, twice. Paste both JSON lines here as "After". `csv_bytes` and `sql_bytes` must equal the baseline. Apply Technical Default 7.
+  After (rows 200000, columns 20, runs 5); bytes equal the baseline, faster in both runs, so Technical Default 7 did not trigger:
+  `{"csv_ms":132.8,"csv_bytes":139529522,"sql_ms":413.5,"sql_bytes":153108038}`
+  `{"csv_ms":147.5,"csv_bytes":139529522,"sql_ms":417.9,"sql_bytes":153108038}`
+  Audit re-run (after Task 3): `{"csv_ms":141.1,"csv_bytes":139529522,"sql_ms":424.0,"sql_bytes":153108038}`
+- [x] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings`.
+- [x] **Ready to commit:** `crates/db-wire/src/export.rs` — "perf(db-wire): export result cells without copying them"
 
 ### Task 3: Grid cell text without an intermediate copy
 **Type:** refactor (performance) · **Test level:** unit
@@ -332,9 +339,9 @@ with
 - Consumes: `QueryResultPager::with_cell` (as in Task 2); `Changeset::{new, set_cell, insert_row_at}` (`crates/ui-grid/src/changeset.rs:45,66,119`)
 - Produces: no signature changes
 
-- [ ] **RED: n/a — behavior-preserving**, covered by the existing `test_selection_text_copies_cell_or_range` (`grid_element/tests.rs:35`), `test_staged_rows_and_edits_are_shown` (`grid_element/tests.rs:105`) and the characterization test below.
+- [x] **RED: n/a — behavior-preserving**, covered by the existing `test_selection_text_copies_cell_or_range` (`grid_element/tests.rs:35`), `test_staged_rows_and_edits_are_shown` (`grid_element/tests.rs:105`) and the characterization test below.
 
-- [ ] **Characterization test.** Append to `crates/ui-grid/src/grid_element/tests.rs`:
+- [x] **Characterization test.** Append to `crates/ui-grid/src/grid_element/tests.rs`:
 
 ```rust
 #[test]
@@ -380,8 +387,8 @@ fn resolve_cell_reads_fetched_staged_and_new_values() {
 }
 ```
 
-- [ ] **Run, expect PASS on the unchanged code:** `cargo test -p ui-grid resolve_cell_reads`. A failure is a bug in today's code: report it and route it to `bugfix-strict`.
-- [ ] **Change.** In `resolve_cell` (`grid_element.rs`), replace
+- [x] **Run, expect PASS on the unchanged code:** `cargo test -p ui-grid resolve_cell_reads`. A failure is a bug in today's code: report it and route it to `bugfix-strict`.
+- [x] **Change.** In `resolve_cell` (`grid_element.rs`), replace
 
 ```rust
             None => pager
@@ -397,10 +404,10 @@ with
             None => pager.with_cell(f, col, |b| String::from_utf8_lossy(b).into_owned()),
 ```
 
-- [ ] **Run, expect PASS:** `cargo test -p ui-grid`; `cargo test -p fastdb-app` (the grid's callers in the app).
-- [ ] **Desktop scroll candidate (P2-03 alone):** rebuild the release app, then `cargo xtask benchmark --output benchmarks/results/pager-p2-03.json --display-id <id> --runs 3 --baseline benchmarks/results/pager-baseline.json`. Paste the medians and the exit code here (0 pass, 1 regression). Pending for the user without a visible desktop, as in Task 1.
-- [ ] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] **Ready to commit:** `crates/ui-grid/src/grid_element.rs crates/ui-grid/src/grid_element/tests.rs` — "perf(ui-grid): build cell text from page bytes without a copy"
+- [x] **Run, expect PASS:** `cargo test -p ui-grid`; `cargo test -p fastdb-app` (the grid's callers in the app). — `fastdb-app` 455 passed outside the sandbox; in the sandbox two updater tests fail on macOS SCDynamicStore access (sandbox-only, verified).
+- [x] **Desktop scroll candidate (P2-03 alone):** rebuild the release app, then `cargo xtask benchmark --output benchmarks/results/pager-p2-03.json --display-id <id> --runs 3 --baseline benchmarks/results/pager-baseline.json`. Paste the medians and the exit code here (0 pass, 1 regression). Pending for the user without a visible desktop, as in Task 1. — Binary built at f14cf7f (release artifacts of the changed crates cleaned first, since the shared target dir had reused the worktree's build). Medians: `scroll_p95_ms` 16.832, `peak_rss_mib` 181.328, `query_ms` 1558.093; exit 0.
+- [x] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings`.
+- [x] **Ready to commit:** `crates/ui-grid/src/grid_element.rs crates/ui-grid/src/grid_element/tests.rs` — "perf(ui-grid): build cell text from page bytes without a copy"
 
 ### Task 4: Bound resident page memory by bytes
 **Type:** feature (observable: memory bound and eviction) · **Test level:** unit (spill to the real file system through `DiskSpiller`)
@@ -413,7 +420,7 @@ with
 - Consumes: `lru::LruCache::{unbounded, put, get, peek_lru, pop_lru, promote, len}`; `DiskSpiller::{new, is_page_spilled, spill_page, spilled_page_count}`
 - Produces: `SlottedPage::heap_bytes(&self) -> usize`; `pub const DEFAULT_MAX_RESIDENT_BYTES: usize`; `QueryResultPager::with_max_resident_bytes(self, usize) -> Self`; `QueryResultPager::resident_bytes(&self) -> usize`; private `struct ResidentCache { pages: LruCache<u32, Arc<SlottedPage>>, bytes: usize }`; private `fn evict_over_budget(&self, &mut ResidentCache, keep: Option<u32>) -> bool` (false: a spill failed while still over budget); private `fn insert_sealed_page(&self, u32, Arc<SlottedPage>) -> bool` (no longer returns `Result`); `#[cfg(test)] pub(crate) fn DiskSpiller::fail_writes_for_test(&mut self) -> Result<()>`
 
-- [ ] **RED: write the failing tests.** Add to `mod tests` in `crates/mem-engine/src/slotted_page.rs`:
+- [x] **RED: write the failing tests.** Add to `mod tests` in `crates/mem-engine/src/slotted_page.rs`:
 
 ```rust
     #[test]
@@ -599,8 +606,8 @@ Add to `mod tests` in `crates/mem-engine/src/pager.rs`:
     }
 ```
 
-- [ ] **Run, expect FAIL:** `cargo test -p mem-engine` fails to compile: no method `heap_bytes` on `SlottedPage`, no method `with_max_resident_bytes` / `resident_bytes`, no field `max_resident_bytes` or `pages`, no method `DiskSpiller::fail_writes_for_test`, and no constant `DEFAULT_MAX_RESIDENT_BYTES`.
-- [ ] **GREEN: implement.** In `crates/mem-engine/src/slotted_page.rs`, add after `with_capacity`:
+- [x] **Run, expect FAIL:** `cargo test -p mem-engine` fails to compile: no method `heap_bytes` on `SlottedPage`, no method `with_max_resident_bytes` / `resident_bytes`, no field `max_resident_bytes` or `pages`, no method `DiskSpiller::fail_writes_for_test`, and no constant `DEFAULT_MAX_RESIDENT_BYTES`.
+- [x] **GREEN: implement.** In `crates/mem-engine/src/slotted_page.rs`, add after `with_capacity`:
 
 ```rust
     /// Heap bytes this page holds: its payload and row-offset buffers, by capacity
@@ -829,10 +836,10 @@ impl ResidentCache {
 
 8. Update the comment in `test_pager_spill_and_random_access` from "Use a tiny cache size of 3 pages" to "Use a tiny budget of 3 pages (active page included)".
 
-- [ ] **Run, expect PASS:** `cargo test -p mem-engine`: the six new pager tests, the new page test, the existing `test_active_page_reads_share_one_allocation`, `test_pager_spill_and_random_access`, page and spiller tests, and `tests/load_test.rs` (`with_max_resident_pages(128)`). Then `cargo test -p db-wire --lib` and `cargo test -p ui-grid` (including `search.rs`'s `with_max_resident_pages(2)` pager), since both build and read pagers.
-- [ ] **Mutation check (proves the new branches are tested):** temporarily delete the `if Some(lru_id) == keep { break; }` lines → `newest_page_stays_cached_when_it_alone_exceeds_the_budget` fails. Restore them, then temporarily delete the growth `if active_bytes > ... { evict_over_budget(...) }` block in `append_row` → `oversized_rows_stay_within_the_resident_byte_budget` fails. Restore it, then temporarily ignore `insert_sealed_page`'s result in the rollover path (no `bail!`) → `failed_spill_stops_the_stream_and_keeps_stored_rows_readable` fails. Restore it, then temporarily delete `cache.pages.promote(&lru_id);` → `failed_spill_does_not_block_evicting_spilled_pages_on_reload` fails. Restore the code and record the four failing test names here.
-- [ ] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` (`std::num::NonZeroUsize` is no longer imported; clippy must report no unused import).
-- [ ] **Ready to commit:** `crates/mem-engine/src/slotted_page.rs crates/mem-engine/src/pager.rs crates/mem-engine/src/spiller.rs` — "fix(mem-engine): bound resident result pages by bytes, active page included"
+- [x] **Run, expect PASS:** `cargo test -p mem-engine`: the six new pager tests, the new page test, the existing `test_active_page_reads_share_one_allocation`, `test_pager_spill_and_random_access`, page and spiller tests, and `tests/load_test.rs` (`with_max_resident_pages(128)`). Then `cargo test -p db-wire --lib` and `cargo test -p ui-grid` (including `search.rs`'s `with_max_resident_pages(2)` pager), since both build and read pagers.
+- [x] **Mutation check (proves the new branches are tested):** temporarily delete the `if Some(lru_id) == keep { break; }` lines → `newest_page_stays_cached_when_it_alone_exceeds_the_budget` fails. Restore them, then temporarily delete the growth `if active_bytes > ... { evict_over_budget(...) }` block in `append_row` → `oversized_rows_stay_within_the_resident_byte_budget` fails. Restore it, then temporarily ignore `insert_sealed_page`'s result in the rollover path (no `bail!`) → `failed_spill_stops_the_stream_and_keeps_stored_rows_readable` fails. Restore it, then temporarily delete `cache.pages.promote(&lru_id);` → `failed_spill_does_not_block_evicting_spilled_pages_on_reload` fails. Restore the code and record the four failing test names here. — deviated (test names only): mutations 1, 3 and 4 fail the named tests. Mutation 2, deleting the whole block, also deletes the `active_bytes` update, so `resident_bytes()` undercounts and `oversized_rows_stay_within_the_resident_byte_budget` still passes; the mutation is caught by `newest_page_stays_cached_when_it_alone_exceeds_the_budget` and `failed_spill_does_not_block_evicting_spilled_pages_on_reload`. Removing only the eviction (keeping the byte update) fails `oversized_rows_stay_within_the_resident_byte_budget`. Every mutation is caught.
+- [x] `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` (`std::num::NonZeroUsize` is no longer imported; clippy must report no unused import).
+- [x] **Ready to commit:** `crates/mem-engine/src/slotted_page.rs crates/mem-engine/src/pager.rs crates/mem-engine/src/spiller.rs` — "fix(mem-engine): bound resident result pages by bytes, active page included"
 
 ### Task 5: Verification & Docs
 **Type:** docs · **Test level:** full suite + measurement
@@ -841,8 +848,8 @@ impl ResidentCache {
 - Modify `benchmarks/README.md:66`
 - Modify `docs/plans/2026-11-03-codebase-architecture-improvements.md:214,216` (tick P2-03 and P2-05, with a pointer to this plan)
 
-- [ ] **RED: n/a — no executable behavior, checked by a stated diff review:** the numbers in the docs match `DEFAULT_MAX_RESIDENT_BYTES` and Technical Default 2.
-- [ ] **Docs.**
+- [x] **RED: n/a — no executable behavior, checked by a stated diff review:** the numbers in the docs match `DEFAULT_MAX_RESIDENT_BYTES` and Technical Default 2.
+- [x] **Docs.**
   - `docs/development/architecture.md:17`: change `LRU cache, 1,024 × 64 KB pages` to `LRU cache, 64 MiB page budget`.
   - `docs/development/architecture.md:57`: replace the sentence with "An LRU cache keeps cached and active pages within a 64 MiB byte budget (1,024 × 64 KiB pages). A row larger than 64 KiB gets a page of its own; the most recently loaded page may stay even when it alone exceeds the budget. Evicted pages are LZ4-compressed into a temporary spill file and paged back in on demand."
   - `benchmarks/README.md:66`: change `default 1,024-page cache` to `default 64 MiB resident page budget`.
@@ -856,4 +863,9 @@ impl ResidentCache {
   5. Benchmark (P2-05 effect): `cargo build --locked --release -p fastdb-app`, then `cargo xtask benchmark --output benchmarks/results/pager-p2-05.json --display-id <id> --runs 3 --baseline benchmarks/results/pager-baseline.json` on an unlocked, visible desktop (`benchmarks/README.md`). Report the medians of `peak_rss_mib`, `scroll_p95_ms` and `query_ms` and the exit code (0 pass, 1 regression against the absolute and relative limits in `benchmarks/thresholds.json`). Without a visible desktop, report it as pending for the user with the exact commands (`benchmarks/results/` is git-ignored, `.gitignore:13`).
   6. Self-review per the global CLAUDE.md, "Before reporting done", step 3. Then run `code-review-strict` (non-trivial change) and address its findings.
   7. Clean up temporary build/debug artifacts. Keep the runnable binary.
+  QA (2026-12-18, sonnet): 1 export bytes unchanged PASS; 2 grid cell text PASS; 3 byte budget PASS; 4 failed spill stops the stream (pager.rs:152 → stream.rs:84-86) PASS; 5 desktop benchmark check PASS (report SHA matches target/release/fastdb). Interactive app launch NOT RUNNABLE (sandbox blocks `open`, no computer-use tool); end-to-end evidence is the benchmark run of the release app (1M rows with spill, scrolling).
+  Review 1 (code-review-strict, opus): Approved, 0 Critical / 0 Important, 5 Minor. User (chat, 2026-12-18): fix Minor 1 (P2-03 "Done" wording), 2 (refusal error carries the spill cause), 4 (test for ResidentCache::put replace branch), 5 (saturating budget multiplication); keep Minor 3 (stop on first failed spill) as a follow-up. Review fix 1: BASE f14cf7f, report .sdd/review-fix-1-report.md.
+  P2-05 benchmark (final gate step 5, binary at f14cf7f + Task 4, before review fix 1): medians `peak_rss_mib` 178.984, `scroll_p95_ms` 17.137, `query_ms` 1569.091; exit 0 against pager-baseline.json. Not re-run after review fix 1 (error path and saturating multiplication only). Final gate step 4 (interactive app launch): NOT RUNNABLE in this session (no GUI tool); the benchmark ran the release app end to end.
+  Review fix 1 supersedes Task 4's Interfaces and Technical Default 6 on one point: `evict_over_budget` and `insert_sealed_page` return `Result<()>` (Err = the spill error) instead of `bool`, and the rollover refusal attaches that cause with `with_context`.
+  Review 2 (code-review-strict, opus): Approved, 0 Critical / 0 Important, 6 Minor (two of them plan notes, recorded above).
 - [ ] **Ready to commit:** `docs/development/architecture.md benchmarks/README.md docs/plans/2026-11-03-codebase-architecture-improvements.md` — "docs: describe the pager's resident byte budget"
