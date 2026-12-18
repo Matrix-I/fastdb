@@ -235,13 +235,7 @@ impl Workspace {
                 Some("Use Value editor to edit binary bytes without text conversion".into());
             return;
         }
-        if tab
-            .record_view
-            .as_ref()
-            .is_some_and(|view| view.compact && !compact_row)
-        {
-            tab.leave_record_view();
-        }
+        // Seed first: a failed read must not close the compact record view.
         let text = match editor_seed(&tab.current_result.grid, row, col) {
             Ok(text) => text,
             Err(message) => {
@@ -249,6 +243,13 @@ impl Workspace {
                 return;
             }
         };
+        if tab
+            .record_view
+            .as_ref()
+            .is_some_and(|view| view.compact && !compact_row)
+        {
+            tab.leave_record_view();
+        }
         tab.current_result.grid.selection = ui_grid::GridSelection::single(row, col);
         tab.current_result.grid.editing_cell = Some(CellEdit {
             row,
@@ -1065,6 +1066,40 @@ mod value_tests {
         tab.cancel_cell_edit();
         assert!(tab.current_result.grid.editing_cell.is_none());
         assert_eq!(tab.current_result.last_error, None);
+    }
+
+    #[test]
+    fn cancel_cell_edit_clears_stale_unreadable_cell_banner() {
+        let mut tab = TabState::blank(1);
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+        tab.current_result.last_error = Some(format!("{UNREADABLE_CELL_PREFIX}: page lost"));
+        tab.cancel_cell_edit();
+        assert!(tab.current_result.grid.editing_cell.is_none());
+        assert_eq!(tab.current_result.last_error, None);
+    }
+
+    #[test]
+    fn cancel_cell_edit_keeps_unrelated_errors() {
+        let mut tab = TabState::blank(1);
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+        tab.current_result.last_error = Some("Connection lost".into());
+        tab.cancel_cell_edit();
+        assert_eq!(
+            tab.current_result.last_error.as_deref(),
+            Some("Connection lost")
+        );
     }
 
     #[test]
