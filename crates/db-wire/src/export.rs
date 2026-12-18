@@ -25,18 +25,20 @@ pub fn export_to_csv_rows<W: Write>(
     }
     writer.write_all(b"\n")?;
 
-    // 2. Stream Rows
+    // 2. Stream Rows: one page lookup per row; cells are borrowed from the page
     let total_rows = rows.min(pager.total_rows());
     for r in 0..total_rows {
-        for c in 0..num_cols {
-            if c > 0 {
-                writer.write_all(b",")?;
+        pager.with_row(r, |row| -> Result<()> {
+            for c in 0..num_cols {
+                if c > 0 {
+                    writer.write_all(b",")?;
+                }
+                if let Some(cell) = row.cell(c) {
+                    write_csv_field(writer, cell)?;
+                }
             }
-            // Borrow the page's bytes instead of copying each cell
-            if let Some(written) = pager.with_cell(r, c, |cell| write_csv_field(writer, cell)) {
-                written?;
-            }
-        }
+            Ok(())
+        })?;
         writer.write_all(b"\n")?;
     }
 
@@ -111,22 +113,22 @@ pub fn export_to_sql_inserts_for_target<W: Write>(
         }
 
         writer.write_all(b"  (")?;
-        for c in 0..num_cols {
-            if c > 0 {
-                writer.write_all(b", ")?;
+        pager.with_row(r, |row| -> Result<()> {
+            for c in 0..num_cols {
+                if c > 0 {
+                    writer.write_all(b", ")?;
+                }
+                match row.cell(c) {
+                    Some(cell) => write!(
+                        writer,
+                        "{}",
+                        dialect.literal(Some(&String::from_utf8_lossy(cell)))
+                    )?,
+                    None => writer.write_all(b"NULL")?,
+                }
             }
-            let literal = pager.with_cell(r, c, |cell| {
-                write!(
-                    writer,
-                    "{}",
-                    dialect.literal(Some(&String::from_utf8_lossy(cell)))
-                )
-            });
-            match literal {
-                Some(written) => written?,
-                None => writer.write_all(b"NULL")?,
-            }
-        }
+            Ok(())
+        })?;
 
         current_batch += 1;
         if current_batch >= batch_size || r + 1 == total_rows {
