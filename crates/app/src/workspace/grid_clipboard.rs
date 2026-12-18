@@ -31,6 +31,33 @@ pub(super) struct GridContextMenu {
     revision: u64,
 }
 
+/// What a keyboard or text-view copy does with its result: the clipboard is written only on
+/// success, and a failure surfaces as a footer message instead of copying wrong data.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CopyOutcome {
+    Clipboard(String),
+    Failed(String),
+    Nothing,
+}
+
+pub(super) fn copy_outcome<E: std::fmt::Display>(result: Result<Option<String>, E>) -> CopyOutcome {
+    match result {
+        Ok(Some(text)) => CopyOutcome::Clipboard(text),
+        Ok(None) => CopyOutcome::Nothing,
+        Err(error) => CopyOutcome::Failed(format!("Copy failed: {error}")),
+    }
+}
+
+impl CopyOutcome {
+    pub(super) fn apply(self, footer_message: &mut Option<String>, cx: &mut App) {
+        match self {
+            Self::Clipboard(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Self::Failed(message) => *footer_message = Some(message),
+            Self::Nothing => {}
+        }
+    }
+}
+
 impl GridContextMenu {
     fn matches_result(&self, tab: &TabState) -> bool {
         tab.id == self.tab_id
@@ -495,12 +522,34 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLIPBOARD_LIMIT, ClipboardWriter, CopyFormat, SelectionSnapshot};
+    use super::{
+        CLIPBOARD_LIMIT, ClipboardWriter, CopyFormat, CopyOutcome, SelectionSnapshot, copy_outcome,
+    };
     use db_wire::{ColumnMeta, DbDriverKind, QueryResultPager, sql::SqlDialect};
     use mem_engine::DataType;
     use std::{io::Write, sync::Arc};
     use ui_core::theme::Theme;
     use ui_grid::{GridCoord, GridSelection, VirtualDataGrid};
+
+    #[test]
+    fn copy_outcome_writes_text_only_when_the_copy_succeeded() {
+        assert_eq!(
+            copy_outcome(Ok::<_, String>(Some("a\tb".into()))),
+            CopyOutcome::Clipboard("a\tb".into())
+        );
+        assert_eq!(
+            copy_outcome(Ok::<Option<String>, String>(None)),
+            CopyOutcome::Nothing
+        );
+    }
+
+    #[test]
+    fn copy_outcome_reports_a_failed_copy_without_clipboard_text() {
+        assert_eq!(
+            copy_outcome(Err::<Option<String>, _>("page 0 unreadable")),
+            CopyOutcome::Failed("Copy failed: page 0 unreadable".into())
+        );
+    }
 
     #[test]
     fn grid_refresh_targets_only_the_active_table_data_tab() {
@@ -572,7 +621,7 @@ mod tests {
             snapshot
                 .serialize(CopyFormat::Tsv, dialect, "unused", CLIPBOARD_LIMIT)
                 .unwrap(),
-            grid.selection_text().unwrap()
+            grid.selection_text().unwrap().unwrap()
         );
     }
 
@@ -727,6 +776,33 @@ mod tests {
                 "{format:?}: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn selection_text_fails_on_an_unreadable_spilled_page_instead_of_copying_empty_cells() {
+        let pager = Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("text", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        // About 1 KiB per row seals several 64 KiB pages, so page 0 spills.
+        for row in 0..400u64 {
+            pager
+                .append_row([Some(format!("r{row:04}{}", "x".repeat(1000)))])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        let mut grid = VirtualDataGrid::new(Some(pager), Theme::dark());
+        grid.selection
+            .set_range(GridCoord { row: 0, col: 0 }, GridCoord { row: 1, col: 0 });
+        // Cmd/Ctrl+C and Edit > Copy write this text to the clipboard.
+        let error = grid
+            .selection_text()
+            .expect_err("rows of an unreadable page were copied as empty text");
+        assert!(
+            error.contains("page"),
+            "error names the failed read: {error}"
+        );
     }
 
     #[test]

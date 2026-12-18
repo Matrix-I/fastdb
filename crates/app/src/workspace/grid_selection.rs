@@ -149,7 +149,7 @@ mod tests {
         );
         // The selected rectangle is directly usable by existing clipboard formats.
         assert_eq!(
-            tab.current_result.grid.selection_text().as_deref(),
+            tab.current_result.grid.selection_text().unwrap().as_deref(),
             Some("label\nlabel")
         );
     }

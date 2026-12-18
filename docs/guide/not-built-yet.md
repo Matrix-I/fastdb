@@ -8,6 +8,8 @@
 
 - **Workflow acceptance.** The SQLite, PostgreSQL and MySQL data paths have automated coverage. The PostgreSQL Linux X11 smoke verified the staged-edit guards, script autosave, and GUI save-failure recovery. Native macOS Quit and About cases and the full PostgreSQL release acceptance remain pending. See the [desktop case record](../WORKFLOW_ACCEPTANCE.md#postgresql-desktop-smoke-follow-up-2026-11-23).
 
+- **Copy failure acceptance.** `Cmd/Ctrl + C`, Edit > Copy and the text view's **Copy** fail on an unreadable spilled page with a footer message; desktop acceptance is pending.
+
 - **Table transactions acceptance.** Table tabs own dedicated physical sessions with Auto-Commit and Manual modes, Save/Commit/Rollback transaction boundaries, read-your-writes, and batch savepoint recovery; manual GUI verification is pending.
 
 - **Workspace header acceptance.** Separate title/toolbar/tab rows, always-visible transaction controls (Commit/Rollback disabled in Auto-Commit) and button-anchored menus are implemented; native dragging/zoom, narrow-window scrolling and popup placement await manual GUI acceptance. Smart commit remains unavailable.
@@ -36,8 +38,6 @@ The [audited roadmap](../ROADMAP.md) separates working paths, partial features, 
 
 - **Deferred desktop providers for v0.2.0.** MariaDB, Oracle, SQL Server and Db2 connection choices are disabled with **Feature is coming**; existing profiles cannot Test/Connect. PostgreSQL is the current release acceptance gate; MySQL and SQLite remain selectable.
 - **Data transfer limits.** Transfer and import write only into existing tables (no create-table-from-source). The destination picker lists tables whose columns were loaded when the connection opened; refresh the connection after creating a table. Mapping choices are not saved between runs. MySQL-to-SQLite BLOB fidelity passed on a Linux development build. Packaged desktop acceptance for CSV import, transfer and export remains pending, including PostgreSQL transfer cancellation cleanup. Retest **Browse…** in CSV import with the Linux file portal unavailable.
-- **Unreadable spill pages in quick copies.** Exports, transfers, fetch-more, grid Save and context-menu copies fail when a spilled page of a large result cannot be read back. `Cmd/Ctrl + C` (Edit > Copy) and the text view's Copy still copy those rows as empty or NULL.
-
 - **Additional Properties mutations.** Virtual keys/relationships are not implemented. Properties catalog sections remain read-only. PostgreSQL's separate [Administration dialog](navigator-and-tables.md#postgresql-administration) provides catalog browsing and reviewed SQL templates for routines, sequences, triggers, rules, policies, partitions, roles and privileges; manual desktop acceptance is pending. Dedicated form editors and administration on other providers are not implemented.
 - **Advanced column editing.** PostgreSQL ordinary-column drafts, preview/Persist and Revert are implemented; identity/generated/storage/collation/permissions transitions and other-provider mutation support remain open. The [GUI/business analysis](../DBEAVER_WORKFLOWS.md) specifies this workflow and broader screen coverage.
 - **Core DBeaver workflows.** ER diagram desktop acceptance (including SVG heading fit in an external viewer) and schema-aware XML editing remain open (CSV data import, streaming table transfer, full-source export, workspace session restoration and preferences are implemented; desktop acceptance pending). See the roadmap for scope and acceptance criteria.

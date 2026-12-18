@@ -308,7 +308,10 @@ impl Workspace {
                         }
                         DataViewMode::Text => {
                             let tab = &self.tabs[active_tab_idx];
-                            let text_lines = if let Some(ref pager) = tab.current_result.grid.pager {
+                            let tab_id = tab.id;
+                            // The Copy button uses the same lines, so an unreadable page shows an
+                            // error line here and fails the copy instead of copying NULLs.
+                            let text_result = if let Some(ref pager) = tab.current_result.grid.pager {
                                 format_text_presentation(
                                     pager,
                                     &tab.current_result.grid.changeset,
@@ -316,13 +319,19 @@ impl Workspace {
                                     tab.current_result.grid.row_count() as usize,
                                 )
                             } else {
-                                Vec::new()
+                                Ok(Vec::new())
+                            };
+                            let (text_lines, text_copy) = match text_result {
+                                Ok(lines) => {
+                                    let copy = lines.join("\n");
+                                    (lines, Ok(copy))
+                                }
+                                Err(error) => (vec![format!("Cannot read the result: {error}")], Err(error)),
                             };
 
                             let total_rows = tab.current_result.grid.row_count();
                             let max_line_len = text_lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
                             let table_width_px = (max_line_len as f32 * 7.5 + 40.0).max(100.0);
-                            let text_copy = text_lines.join("\n");
 
                             let header = div()
                                 .flex()
@@ -357,7 +366,10 @@ impl Workspace {
                                         .hover(|s| s.bg(theme.bg_surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.clipboard_request_id += 1;
-                                            cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
+                                            let outcome = copy_outcome(text_copy.as_ref().map(|text| Some(text.clone())));
+                                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                                outcome.apply(&mut tab.export.message, cx);
+                                            }
                                             cx.notify();
                                         }))
                                         .child("📋 Copy"),
@@ -489,9 +501,9 @@ pub(super) fn format_text_presentation(
     changeset: &ui_grid::Changeset,
     display_columns: &[usize],
     row_count: usize,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     if pager.columns.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let columns: Vec<usize> = if display_columns.is_empty() {
@@ -501,7 +513,7 @@ pub(super) fn format_text_presentation(
     };
 
     if columns.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let num_rows = row_count.min(2000);
@@ -515,18 +527,19 @@ pub(super) fn format_text_presentation(
                 .map_or("", |column| column.name.as_str())
         })
         .collect();
-    let rows: Vec<Vec<String>> = (0..num_rows)
+    let rows = (0..num_rows)
         .map(|row| {
             columns
                 .iter()
                 .map(|&column| {
-                    ui_grid::resolve_cell(pager, changeset, row as u64, column)
-                        .map_or_else(|| "[NULL]".into(), |text| sanitize_text_cell(&text))
+                    ui_grid::try_resolve_cell(pager, changeset, row as u64, column).map(|cell| {
+                        cell.map_or_else(|| "[NULL]".into(), |text| sanitize_text_cell(&text))
+                    })
                 })
-                .collect()
+                .collect::<Result<Vec<String>, String>>()
         })
-        .collect();
-    format_text_table(&headers, &rows)
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(format_text_table(&headers, &rows))
 }
 
 /// Aligned text table shared by full results and transposed records.
@@ -711,7 +724,7 @@ mod tests {
             .unwrap();
 
         let changeset = Changeset::default();
-        let lines = format_text_presentation(&pager, &changeset, &[0, 1], 2);
+        let lines = format_text_presentation(&pager, &changeset, &[0, 1], 2).unwrap();
 
         assert_eq!(lines.len(), 4);
 
@@ -759,7 +772,7 @@ mod tests {
         pager.append_row(vec![Some(b"2".as_slice()), None]).unwrap();
 
         let changeset = Changeset::default();
-        let lines = format_text_presentation(&pager, &changeset, &[0, 1], 2);
+        let lines = format_text_presentation(&pager, &changeset, &[0, 1], 2).unwrap();
 
         assert_eq!(lines.len(), 4);
         // Header
@@ -780,7 +793,7 @@ mod tests {
         ];
         let pager = QueryResultPager::new(cols).unwrap();
         let changeset = Changeset::default();
-        let lines = format_text_presentation(&pager, &changeset, &[0, 1], 0);
+        let lines = format_text_presentation(&pager, &changeset, &[0, 1], 0).unwrap();
 
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "col_a|col_b|");
@@ -796,10 +809,34 @@ mod tests {
         let mut changeset = Changeset::default();
         changeset.set_cell(0, 0, Some(b"Alice".to_vec()), Some("Bob".to_string()));
 
-        let lines = format_text_presentation(&pager, &changeset, &[0], 1);
+        let lines = format_text_presentation(&pager, &changeset, &[0], 1).unwrap();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "name|");
         assert_eq!(lines[1], "----+");
         assert_eq!(lines[2], "Bob |");
+    }
+
+    #[test]
+    fn text_presentation_does_not_show_an_unreadable_spilled_page_as_null() {
+        let pager = std::sync::Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("text", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        // About 1 KiB per row seals several 64 KiB pages, so page 0 spills.
+        for row in 0..400u64 {
+            pager
+                .append_row([Some(format!("r{row:04}{}", "x".repeat(1000)))])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+
+        // The text view's Copy button joins these lines into the clipboard.
+        let result = format_text_presentation(&pager, &Changeset::default(), &[0], 2);
+        let error = result.expect_err("rows of an unreadable page were turned into text");
+        assert!(
+            error.contains("page"),
+            "error names the failed read: {error}"
+        );
     }
 }
