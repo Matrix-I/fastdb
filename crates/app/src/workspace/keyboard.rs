@@ -94,11 +94,34 @@ impl Workspace {
             // A newer clipboard action supersedes any background grid copy.
             self.clipboard_request_id += 1;
         }
+        let copy_key = (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+            && matches!(event.keystroke.key.as_str(), "c" | "x");
+        // Only read the system clipboard when a failure notice could be retired.
+        let stale_failure = copy_key
+            .then(|| {
+                let footer = self.tabs.get(self.active_tab)?.export.message.clone();
+                grid_clipboard::is_copy_failure(&footer).then(|| {
+                    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+                    (footer, clipboard)
+                })
+            })
+            .flatten();
         let before = self
             .tabs
             .get(self.active_tab)
             .map(|t| (t.id, t.editor.buffer.revision()));
         self.handle_workspace_key_down(event, cx);
+        if let Some((footer_before, clipboard_before)) = stale_failure {
+            let clipboard_after = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                grid_clipboard::retire_stale_copy_failure(
+                    &mut tab.export.message,
+                    &footer_before,
+                    clipboard_before.as_deref(),
+                    clipboard_after.as_deref(),
+                );
+            }
+        }
         if let Some((id, revision)) = before
             && let Some(tab) = self.tabs.iter().find(|t| t.id == id)
             && tab.is_script()

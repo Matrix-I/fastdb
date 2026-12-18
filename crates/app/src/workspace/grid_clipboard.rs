@@ -43,10 +43,29 @@ pub(super) enum CopyOutcome {
 const COPY_FAILED_PREFIX: &str = "Copy failed: ";
 
 /// Whether the footer still shows the reason an earlier copy failed.
-fn is_copy_failure(footer_message: &Option<String>) -> bool {
+pub(super) fn is_copy_failure(footer_message: &Option<String>) -> bool {
     footer_message
         .as_deref()
         .is_some_and(|message| message.starts_with(COPY_FAILED_PREFIX))
+}
+
+/// Retires a "Copy failed" footer after a Copy or Cut key press in a text field wrote the
+/// clipboard. `footer_before` is the footer before the key press: a failure the press itself
+/// produced stays. Text counts as written when the clipboard text changed; re-copying the very
+/// same text cannot be told apart from copying nothing, so that case keeps the notice.
+pub(super) fn retire_stale_copy_failure(
+    footer_message: &mut Option<String>,
+    footer_before: &Option<String>,
+    clipboard_before: Option<&str>,
+    clipboard_after: Option<&str>,
+) {
+    if is_copy_failure(footer_message)
+        && footer_message == footer_before
+        && clipboard_after.is_some()
+        && clipboard_after != clipboard_before
+    {
+        *footer_message = None;
+    }
 }
 
 /// Footer text for a context-menu copy that a newer copy overtook. The clipboard already holds
@@ -719,6 +738,49 @@ mod tests {
         let text = super::finish_context_copy(&mut footer, &context_copy(2, 2), Err("boom"));
         assert_eq!(text, None);
         assert_eq!(footer.as_deref(), Some("Copy failed: boom"));
+    }
+
+    #[test]
+    fn context_copy_for_another_tab_request_is_dropped_untouched() {
+        let mut footer = Some("Exported 3 rows".to_string());
+        let mut copy = context_copy(2, 2);
+        copy.tab_request = 3;
+        let text = super::finish_context_copy(&mut footer, &copy, Ok::<_, String>("a".into()));
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
+    }
+
+    #[test]
+    fn context_copy_of_a_changed_result_is_cancelled() {
+        let mut footer = None;
+        let mut copy = context_copy(2, 2);
+        copy.result_unchanged = false;
+        let text = super::finish_context_copy(&mut footer, &copy, Ok::<_, String>("a".into()));
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Copy cancelled: result changed"));
+    }
+
+    #[test]
+    fn text_copy_retires_a_stale_copy_failure() {
+        use super::retire_stale_copy_failure;
+        let failed = || Some("Copy failed: page 0 unreadable".to_string());
+        // Clipboard text changed and the failure predates the key press: cleared.
+        let mut footer = failed();
+        retire_stale_copy_failure(&mut footer, &failed(), Some("old"), Some("SELECT 1"));
+        assert_eq!(footer, None);
+        // Nothing was copied (clipboard untouched): the failure stays.
+        let mut footer = failed();
+        retire_stale_copy_failure(&mut footer, &failed(), Some("old"), Some("old"));
+        assert_eq!(footer, failed());
+        // The key press itself produced the failure: it stays.
+        let mut footer = failed();
+        retire_stale_copy_failure(&mut footer, &None, Some("old"), Some("new"));
+        assert_eq!(footer, failed());
+        // Other messages stay.
+        let mut footer = Some("Exported 3 rows".to_string());
+        let before = footer.clone();
+        retire_stale_copy_failure(&mut footer, &before, Some("old"), Some("new"));
+        assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
     }
 
     #[test]
