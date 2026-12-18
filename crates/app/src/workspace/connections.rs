@@ -265,7 +265,7 @@ impl Workspace {
                                 ..ConnectionSession::default()
                             },
                         );
-                        this.apply_schema_metadata(metadata);
+                        this.apply_schema_metadata(metadata, cx);
                         this.form.show_connection_modal = false;
                         this.form.test_result = None;
 
@@ -516,7 +516,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(metadata)=>{
-                        this.apply_schema_metadata_for(&owner,metadata);
+                        this.apply_schema_metadata_for(&owner, metadata, cx);
                         if this.connections.active_connection_id.as_deref() == Some(&owner)
                             && this.navigator_filter.mode
                                 == super::navigator_filter::NavigatorFilterMode::TablesAndObjects
@@ -539,22 +539,17 @@ impl Workspace {
     }
 
     /// Replaces the cached tables, columns, constraints and indexes of the open connection
-    fn apply_schema_metadata(&mut self, metadata: SchemaMetadata) {
+    fn apply_schema_metadata(&mut self, metadata: SchemaMetadata, cx: &mut Context<Self>) {
         if let Some(owner) = self.connections.active_connection_id.clone() {
-            self.apply_schema_metadata_for(&owner, metadata);
+            self.apply_schema_metadata_for(&owner, metadata, cx);
         }
     }
-    fn apply_schema_metadata_for(&mut self, connection_id: &str, metadata: SchemaMetadata) {
-        if let Err(error) = load_schema_cache(
-            &self.connections.session(connection_id).schema_cache,
-            &metadata.tables,
-            &metadata.columns,
-        ) {
-            tracing::warn!(
-                "Keeping the previous autocomplete schema; reloading it failed: {error:#}"
-            );
-        }
-
+    fn apply_schema_metadata_for(
+        &mut self,
+        connection_id: &str,
+        metadata: SchemaMetadata,
+        cx: &mut Context<Self>,
+    ) {
         let mut col_map = HashMap::new();
         for (schema, table, cols) in metadata.columns {
             col_map.insert((schema, table), cols);
@@ -654,6 +649,35 @@ impl Workspace {
                 tab.diagram.pan = None;
             }
         }
+        self.reload_schema_cache_in_background(connection_id, cx);
+    }
+
+    /// Rebuilds the autocomplete cache from the session's tables and columns on the
+    /// background executor (tens of milliseconds for a large schema) and swaps it in
+    /// on completion, unless a newer refresh, a disconnect or a reconnect overtook it
+    fn reload_schema_cache_in_background(&self, connection_id: &str, cx: &mut Context<Self>) {
+        let session = self.connections.session(connection_id);
+        let cache = session.schema_cache.clone();
+        let generation = session.metadata_generation;
+        let tables = session.tables.clone();
+        let columns = session.table_columns.clone();
+        let owner = connection_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let built = cx
+                .background_executor()
+                .spawn(async move { build_schema_cache(&tables, &columns) })
+                .await;
+            let _ = this.update(cx, |this, _cx| {
+                if schema_build_is_current(
+                    this.connections.sessions.get(&owner),
+                    &cache,
+                    generation,
+                ) {
+                    install_schema_cache(&cache, built);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_new_connection_dialog(&mut self) {
@@ -887,19 +911,19 @@ fn disconnect_tabs_for_connection(tabs: &mut [TabState], conn_id: &str) {
     }
 }
 
-/// Replaces the autocomplete cache with these tables and columns in one transaction
-fn load_schema_cache(
-    cache: &sql_intel::SchemaCache,
-    tables: &[db_wire::TableSummary],
-    columns: &[(String, String, Vec<ColumnMeta>)],
-) -> anyhow::Result<()> {
-    cache.replace_all(
+/// Builds an autocomplete cache holding these tables and columns, apart from the
+/// shared one so that it can run off the UI thread
+fn build_schema_cache(
+    tables: &[TableSummary],
+    columns: &super::object_search::ColumnMap,
+) -> anyhow::Result<sql_intel::DetachedSchema> {
+    sql_intel::SchemaCache::build_detached(
         tables.iter().map(|t| sql_intel::CachedTable {
             schema: &t.schema,
             table: &t.name,
             table_type: &t.table_type,
         }),
-        columns.iter().flat_map(|(schema, table, cols)| {
+        columns.iter().flat_map(|((schema, table), cols)| {
             cols.iter().map(move |c| sql_intel::CachedColumn {
                 schema,
                 table,
@@ -909,6 +933,34 @@ fn load_schema_cache(
             })
         }),
     )
+}
+
+/// Swaps a built schema into the shared cache; a failed build keeps the previous one
+fn install_schema_cache(
+    cache: &sql_intel::SchemaCache,
+    built: anyhow::Result<sql_intel::DetachedSchema>,
+) {
+    match built {
+        Ok(schema) => cache.install(schema),
+        Err(error) => tracing::warn!(
+            "Keeping the previous autocomplete schema; reloading it failed: {error:#}"
+        ),
+    }
+}
+
+/// Whether a cache build started for `cache` at metadata `generation` may still be
+/// installed: the session is open, connected, still owns that cache (a reconnect
+/// replaces it), and no newer metadata load or disconnect bumped the generation
+fn schema_build_is_current(
+    session: Option<&ConnectionSession>,
+    cache: &Arc<sql_intel::SchemaCache>,
+    generation: u64,
+) -> bool {
+    session.is_some_and(|s| {
+        s.driver.is_some()
+            && Arc::ptr_eq(&s.schema_cache, cache)
+            && s.metadata_generation == generation
+    })
 }
 
 #[cfg(test)]
@@ -1006,7 +1058,10 @@ mod metadata_tests {
 mod schema_cache_load_tests {
     // Explicit imports: a glob would also bring the gpui `test` macro in scope, which
     // shadows the built-in `#[test]` and recurses
-    use super::{ColumnMeta, load_schema_cache};
+    use super::{ColumnMeta, build_schema_cache, install_schema_cache, schema_build_is_current};
+    use crate::workspace::connection_state::ConnectionSession;
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn loads_every_table_and_column_and_replaces_the_previous_schema() {
@@ -1020,18 +1075,69 @@ mod schema_cache_load_tests {
         }];
         let mut id = ColumnMeta::new("id", db_wire::DataType::Int4);
         id.is_primary_key = true;
-        let columns = vec![(
-            "sales".to_string(),
-            "orders".to_string(),
+        let columns = HashMap::from([(
+            ("sales".to_string(), "orders".to_string()),
             vec![id, ColumnMeta::new("total", db_wire::DataType::Numeric)],
-        )];
+        )]);
 
-        load_schema_cache(&cache, &tables, &columns).unwrap();
+        install_schema_cache(&cache, build_schema_cache(&tables, &columns));
 
         assert_eq!(cache.search_tables("").unwrap(), vec!["orders"]);
         assert_eq!(
             cache.search_columns("orders", "").unwrap(),
             vec!["id", "total"]
         );
+    }
+
+    #[test]
+    fn a_failed_build_keeps_the_previous_schema() {
+        let cache = sql_intel::SchemaCache::new().unwrap();
+        cache.add_table("public", "kept", "BASE TABLE").unwrap();
+        install_schema_cache(&cache, Err(anyhow::anyhow!("build failed")));
+        assert_eq!(cache.search_tables("").unwrap(), vec!["kept"]);
+    }
+
+    fn connected() -> ConnectionSession {
+        ConnectionSession {
+            driver: Some(Arc::new(db_wire::SqliteDriver::new_memory())),
+            ..ConnectionSession::default()
+        }
+    }
+
+    #[test]
+    fn a_build_installs_only_into_the_session_and_generation_it_was_started_for() {
+        let session = connected();
+        let cache = session.schema_cache.clone();
+        let generation = session.metadata_generation;
+        assert!(schema_build_is_current(Some(&session), &cache, generation));
+
+        // A newer refresh of the same connection started after this build
+        let mut refreshed = connected();
+        refreshed.schema_cache = cache.clone();
+        refreshed.metadata_generation = generation.wrapping_add(1);
+        assert!(!schema_build_is_current(
+            Some(&refreshed),
+            &cache,
+            generation
+        ));
+
+        // The connection was disconnected (driver dropped, generation bumped)
+        let mut disconnected = connected();
+        disconnected.schema_cache = cache.clone();
+        disconnected.driver = None;
+        assert!(!schema_build_is_current(
+            Some(&disconnected),
+            &cache,
+            generation
+        ));
+
+        // The connection was closed, or replaced by a reconnect with a new cache
+        assert!(!schema_build_is_current(None, &cache, generation));
+        let reconnected = connected();
+        assert!(!schema_build_is_current(
+            Some(&reconnected),
+            &cache,
+            generation
+        ));
     }
 }
