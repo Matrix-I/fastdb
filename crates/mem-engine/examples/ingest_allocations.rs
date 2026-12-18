@@ -84,5 +84,12 @@ fn main() -> Result<()> {
         Ok(())
     })?;
     println!("append_row: {allocs:.2} allocations/row, {rate:.0} rows/s");
+
+    // The call `RowSink::commit_row` makes after P2-01: the borrowed row as is
+    let (allocs, rate) = measure(|pager, row| {
+        pager.append_cells(row)?;
+        Ok(())
+    })?;
+    println!("append_cells: {allocs:.2} allocations/row, {rate:.0} rows/s");
     Ok(())
 }

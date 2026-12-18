@@ -122,15 +122,16 @@ impl QueryResultPager {
         I: IntoIterator<Item = Option<C>>,
         C: AsRef<[u8]>,
     {
-        let cells_vec: Vec<Option<C>> = cells.into_iter().collect();
+        let cells: Vec<Option<C>> = cells.into_iter().collect();
+        self.append_cells(&cells)
+    }
+
+    /// `append_row` for a borrowed row, without collecting it: the ingest hot path
+    pub fn append_cells<C: AsRef<[u8]>>(&self, cells: &[Option<C>]) -> Result<(u64, bool)> {
         let mut active = self.active_page.lock();
         let mut rollover = false;
 
-        let row_slices: Vec<Option<&[u8]>> = cells_vec
-            .iter()
-            .map(|c| c.as_ref().map(|b| b.as_ref()))
-            .collect();
-        if !Arc::make_mut(&mut *active).try_append_row(row_slices.iter().copied()) {
+        if !Arc::make_mut(&mut *active).try_append_cells(cells) {
             // Active page is full. Seal it and start a new page.
             rollover = true;
             let current_id = active.page_id;
@@ -155,7 +156,7 @@ impl QueryResultPager {
                 })?;
 
             // Now append into the new active page
-            let ok = Arc::make_mut(&mut *active).try_append_row(row_slices);
+            let ok = Arc::make_mut(&mut *active).try_append_cells(cells);
             if !ok {
                 bail!("Row is larger than maximum page capacity (64KB)");
             }
@@ -592,6 +593,17 @@ mod tests {
             pager
                 .append_row([Some(mixed_text(row)), None, Some(Vec::new())])
                 .unwrap();
+        }
+        assert_mixed_rows(&pager);
+    }
+
+    #[test]
+    fn null_and_empty_cells_survive_rollover_and_spill_through_append_cells() {
+        let pager = mixed_pager();
+        let mut cells: [Option<Vec<u8>>; 3] = [None, None, Some(Vec::new())];
+        for row in 0..MIXED_ROWS {
+            cells[0] = Some(mixed_text(row));
+            pager.append_cells(&cells).unwrap();
         }
         assert_mixed_rows(&pager);
     }
