@@ -40,11 +40,25 @@ pub(super) enum CopyOutcome {
     Nothing,
 }
 
+const COPY_FAILED_PREFIX: &str = "Copy failed: ";
+
+/// Footer text for a context-menu copy that a newer copy overtook. The clipboard already holds
+/// the newer copy's result, so only a failure reason that copy left in the footer must survive.
+fn mark_superseded(footer_message: &mut Option<String>) {
+    if footer_message
+        .as_deref()
+        .is_some_and(|message| message.starts_with(COPY_FAILED_PREFIX))
+    {
+        return;
+    }
+    *footer_message = Some("Copy superseded by a newer request".into());
+}
+
 pub(super) fn copy_outcome<E: std::fmt::Display>(result: Result<Option<String>, E>) -> CopyOutcome {
     match result {
         Ok(Some(text)) => CopyOutcome::Clipboard(text),
         Ok(None) => CopyOutcome::Nothing,
-        Err(error) => CopyOutcome::Failed(format!("Copy failed: {error}")),
+        Err(error) => CopyOutcome::Failed(format!("{COPY_FAILED_PREFIX}{error}")),
     }
 }
 
@@ -313,9 +327,12 @@ impl Workspace {
                 if tab.clipboard_request_id != request {
                     return;
                 }
-                let message = if this.clipboard_request_id != request {
-                    "Copy superseded by a newer request".into()
-                } else if !tab
+                if this.clipboard_request_id != request {
+                    mark_superseded(&mut tab.export.message);
+                    cx.notify();
+                    return;
+                }
+                let message = if !tab
                     .current_result
                     .grid
                     .pager
@@ -329,7 +346,7 @@ impl Workspace {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                             format!("Copied {rows} row(s) as {}", format.label())
                         }
-                        Err(error) => format!("Copy failed: {error}"),
+                        Err(error) => format!("{COPY_FAILED_PREFIX}{error}"),
                     }
                 };
                 tab.export.message = Some(message);
@@ -524,6 +541,7 @@ impl Workspace {
 mod tests {
     use super::{
         CLIPBOARD_LIMIT, ClipboardWriter, CopyFormat, CopyOutcome, SelectionSnapshot, copy_outcome,
+        mark_superseded,
     };
     use db_wire::{ColumnMeta, DbDriverKind, QueryResultPager, sql::SqlDialect};
     use mem_engine::DataType;
@@ -549,6 +567,25 @@ mod tests {
             copy_outcome(Err::<Option<String>, _>("page 0 unreadable")),
             CopyOutcome::Failed("Copy failed: page 0 unreadable".into())
         );
+    }
+
+    #[test]
+    fn superseded_copy_keeps_a_newer_copy_failure_in_the_footer() {
+        let mut footer = Some("Copy failed: page 0 unreadable".to_string());
+        mark_superseded(&mut footer);
+        assert_eq!(footer.as_deref(), Some("Copy failed: page 0 unreadable"));
+    }
+
+    #[test]
+    fn superseded_copy_replaces_any_other_footer_message() {
+        for before in [None, Some("Copying selection as CSV…".to_string())] {
+            let mut footer = before;
+            mark_superseded(&mut footer);
+            assert_eq!(
+                footer.as_deref(),
+                Some("Copy superseded by a newer request")
+            );
+        }
     }
 
     #[test]
