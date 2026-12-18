@@ -410,7 +410,7 @@ The per-row path re-measured after the change: 25.7, 25.0, 25.0 (2,000 × 5) and
 Lookup latency (investigation, 2026-12-18; temporary probe of `get_completions`, 500 calls per query (table-prefix, alias-column and all-table column prefixes); probe removed afterwards):
 - 2,000 × 5: worst p99 0.050 ms (a column search across all tables).
 - 10,000 × 10: worst p99 0.168 ms, max 0.218 ms; table-prefix p99 0.038 ms; alias column p99 0.006 ms.
-- Lock wait: refresh and lookup both run on the UI thread, so they cannot overlap; `replace_all` holds the lock for the whole reload (~72 ms at 10,000 × 10), still on the UI thread.
+- Lock wait: refresh and lookup both run on the UI thread, so they cannot overlap; `replace_all` holds the lock for the whole reload (~72 ms at 10,000 × 10), still on the UI thread (superseded: see "Follow-up done: reload off the UI thread" below).
 
 ## Deviations
 - Tasks 1 and 2 share one commit: the example measures the per-row path and `replace_all` side by side, so it changed in both tasks.
