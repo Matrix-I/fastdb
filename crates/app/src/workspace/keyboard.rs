@@ -84,18 +84,21 @@ impl DialogKeys {
     }
 }
 
+/// Copy or cut shortcut; the key compares case-insensitively like the handlers do.
+fn is_copy_or_cut_key(keystroke: &Keystroke) -> bool {
+    (keystroke.modifiers.platform || keystroke.modifiers.control)
+        && (keystroke.key.eq_ignore_ascii_case("c") || keystroke.key.eq_ignore_ascii_case("x"))
+}
+
 impl Workspace {
     /// Handles every key press for the window: app shortcuts, the connection form,
     /// the filter bar and the SQL editor
     pub(super) fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && matches!(event.keystroke.key.as_str(), "c" | "x")
-        {
+        let copy_key = is_copy_or_cut_key(&event.keystroke);
+        if copy_key {
             // A newer clipboard action supersedes any background grid copy.
             self.clipboard_request_id += 1;
         }
-        let copy_key = (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && matches!(event.keystroke.key.as_str(), "c" | "x");
         // Only read the system clipboard when a failure notice could be retired.
         let stale_failure = copy_key
             .then(|| {
@@ -113,13 +116,15 @@ impl Workspace {
         self.handle_workspace_key_down(event, cx);
         if let Some((footer_before, clipboard_before)) = stale_failure {
             let clipboard_after = cx.read_from_clipboard().and_then(|item| item.text());
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                grid_clipboard::retire_stale_copy_failure(
+            if let Some(tab) = self.tabs.get_mut(self.active_tab)
+                && grid_clipboard::retire_stale_copy_failure(
                     &mut tab.export.message,
                     &footer_before,
                     clipboard_before.as_deref(),
                     clipboard_after.as_deref(),
-                );
+                )
+            {
+                cx.notify();
             }
         }
         if let Some((id, revision)) = before
@@ -784,6 +789,19 @@ mod tests {
     use ui_grid::{GridSelection, VirtualDataGrid};
 
     use super::{DataViewMode, TabState, TableSubTab, closes_record_view, opens_record_view};
+
+    #[test]
+    fn copy_or_cut_key_ignores_key_case_and_needs_a_command_modifier() {
+        use super::is_copy_or_cut_key;
+        let key = |text: &str| Keystroke::parse(text).unwrap();
+        assert!(is_copy_or_cut_key(&key("cmd-c")));
+        assert!(is_copy_or_cut_key(&key("ctrl-x")));
+        let mut upper = key("cmd-c");
+        upper.key = "C".into();
+        assert!(is_copy_or_cut_key(&upper));
+        assert!(!is_copy_or_cut_key(&key("c")));
+        assert!(!is_copy_or_cut_key(&key("cmd-v")));
+    }
 
     #[test]
     fn keyboard_dialog_priority_matches_existing_branch_order() {

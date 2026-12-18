@@ -720,9 +720,11 @@ impl Workspace {
                 div()
                     .flex()
                     .gap_2()
-                    .child(tool("Copy SQL").on_click(cx.listener(move |_, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                    })))
+                    .child(
+                        tool("Copy SQL").on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_text_to_clipboard(copy.clone(), cx);
+                        })),
+                    )
                     .child(tool("Persist").on_click(
                         cx.listener(move |this, _, _, cx| this.persist_column_tab(id, cx)),
                     ))

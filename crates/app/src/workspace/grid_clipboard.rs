@@ -58,14 +58,15 @@ pub(super) fn retire_stale_copy_failure(
     footer_before: &Option<String>,
     clipboard_before: Option<&str>,
     clipboard_after: Option<&str>,
-) {
-    if is_copy_failure(footer_message)
+) -> bool {
+    let retire = is_copy_failure(footer_message)
         && footer_message == footer_before
         && clipboard_after.is_some()
-        && clipboard_after != clipboard_before
-    {
+        && clipboard_after != clipboard_before;
+    if retire {
         *footer_message = None;
     }
+    retire
 }
 
 /// Footer text for a context-menu copy that a newer copy overtook. The clipboard already holds
@@ -766,20 +767,40 @@ mod tests {
         let failed = || Some("Copy failed: page 0 unreadable".to_string());
         // Clipboard text changed and the failure predates the key press: cleared.
         let mut footer = failed();
-        retire_stale_copy_failure(&mut footer, &failed(), Some("old"), Some("SELECT 1"));
+        assert!(retire_stale_copy_failure(
+            &mut footer,
+            &failed(),
+            Some("old"),
+            Some("SELECT 1")
+        ));
         assert_eq!(footer, None);
         // Nothing was copied (clipboard untouched): the failure stays.
         let mut footer = failed();
-        retire_stale_copy_failure(&mut footer, &failed(), Some("old"), Some("old"));
+        assert!(!retire_stale_copy_failure(
+            &mut footer,
+            &failed(),
+            Some("old"),
+            Some("old")
+        ));
         assert_eq!(footer, failed());
         // The key press itself produced the failure: it stays.
         let mut footer = failed();
-        retire_stale_copy_failure(&mut footer, &None, Some("old"), Some("new"));
+        assert!(!retire_stale_copy_failure(
+            &mut footer,
+            &None,
+            Some("old"),
+            Some("new")
+        ));
         assert_eq!(footer, failed());
         // Other messages stay.
         let mut footer = Some("Exported 3 rows".to_string());
         let before = footer.clone();
-        retire_stale_copy_failure(&mut footer, &before, Some("old"), Some("new"));
+        assert!(!retire_stale_copy_failure(
+            &mut footer,
+            &before,
+            Some("old"),
+            Some("new")
+        ));
         assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
     }
 
