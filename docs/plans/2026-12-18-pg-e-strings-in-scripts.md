@@ -151,7 +151,7 @@ fn split_script_policy(sql: &str, postgres: bool) -> Result<Vec<String>, String>
 
 `RED: n/a — no executable behavior, checked by the full suite.`
 
-- [ ] `cargo fmt --all --check`; expect no diff.
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`; expect no warnings.
-- [ ] `cargo test --workspace`; expect PASS (live-provider tests skip without `FASTDB_TEST_*`; report them as skipped).
-- [ ] End to end: PostgreSQL Run script with `E''` against a live server was not run, because no `FASTDB_TEST_*` database or GUI is available. The splitter is exercised through `vendor_script::split(Postgres)`, the function the app calls (`sql_script.rs:7`). Report the live run as not verified.
+- [x] `cargo fmt --all --check`; expect no diff.
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`; expect no warnings.
+- [x] `cargo test --workspace`; expect PASS (live-provider tests skip without `FASTDB_TEST_*`; report them as skipped).
+- [x] End to end: PostgreSQL Run script with `E''` against a live server was not run, because no `FASTDB_TEST_*` database or GUI is available. The splitter is exercised through `vendor_script::split(Postgres)`, the function the app calls (`sql_script.rs:7`). Report the live run as not verified.
