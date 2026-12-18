@@ -74,27 +74,6 @@ pub fn app_menus() -> Vec<Menu> {
     ]
 }
 
-/// The workspace command a menu action runs; `None` for actions the app-level handlers
-/// in `main.rs` own
-fn command_for(action: &dyn Action) -> Option<MenuCommand> {
-    let action = action.as_any();
-    [
-        (action.is::<AddConnection>(), MenuCommand::AddConnection),
-        (action.is::<NewSqlScript>(), MenuCommand::NewSqlScript),
-        (action.is::<CloseTab>(), MenuCommand::CloseTab),
-        (action.is::<CutSelection>(), MenuCommand::Cut),
-        (action.is::<CopySelection>(), MenuCommand::Copy),
-        (action.is::<PasteClipboard>(), MenuCommand::Paste),
-        (action.is::<SelectAllText>(), MenuCommand::SelectAll),
-        (action.is::<RunQuery>(), MenuCommand::RunStatement),
-        (action.is::<RunScript>(), MenuCommand::RunScript),
-        (action.is::<CancelQuery>(), MenuCommand::CancelQuery),
-        (action.is::<FormatSql>(), MenuCommand::FormatSql),
-    ]
-    .into_iter()
-    .find_map(|(matches, command)| matches.then_some(command))
-}
-
 /// Runs `command` in the workspace window once the menu dispatch has released the
 /// window it borrows
 fn dispatch(command: MenuCommand, cx: &mut App) {
@@ -120,19 +99,41 @@ fn on_command<A: Action>(cx: &mut App) {
     });
 }
 
-/// Registers the handlers of the menu entries that run workspace commands
-pub fn register_menu_commands(cx: &mut App) {
-    on_command::<AddConnection>(cx);
-    on_command::<NewSqlScript>(cx);
-    on_command::<CloseTab>(cx);
-    on_command::<CutSelection>(cx);
-    on_command::<CopySelection>(cx);
-    on_command::<PasteClipboard>(cx);
-    on_command::<SelectAllText>(cx);
-    on_command::<RunQuery>(cx);
-    on_command::<RunScript>(cx);
-    on_command::<CancelQuery>(cx);
-    on_command::<FormatSql>(cx);
+/// Declares the menu actions that run workspace commands once, so `command_for` and
+/// `register_menu_commands` cannot list different pairs
+macro_rules! workspace_commands {
+    ($($action:ident => $command:ident),+ $(,)?) => {
+        /// The workspace command a menu action runs; `None` for actions the app-level
+        /// handlers in `main.rs` own
+        fn command_for(action: &dyn Action) -> Option<MenuCommand> {
+            let action = action.as_any();
+            $(
+                if action.is::<$action>() {
+                    return Some(MenuCommand::$command);
+                }
+            )+
+            None
+        }
+
+        /// Registers the handlers of the menu entries that run workspace commands
+        pub fn register_menu_commands(cx: &mut App) {
+            $(on_command::<$action>(cx);)+
+        }
+    };
+}
+
+workspace_commands! {
+    AddConnection => AddConnection,
+    NewSqlScript => NewSqlScript,
+    CloseTab => CloseTab,
+    CutSelection => Cut,
+    CopySelection => Copy,
+    PasteClipboard => Paste,
+    SelectAllText => SelectAll,
+    RunQuery => RunStatement,
+    RunScript => RunScript,
+    CancelQuery => CancelQuery,
+    FormatSql => FormatSql,
 }
 
 #[cfg(test)]

@@ -621,6 +621,8 @@ fn is_scrolled_to_bottom(grid: &VirtualDataGrid) -> bool {
 mod tests {
     // Not a glob: `super::*` brings in `gpui::test`, which shadows the built-in `#[test]`.
     use super::format_text_presentation;
+    use db_wire::{ColumnMeta, DataType, QueryResultPager};
+    use ui_grid::Changeset;
 
     #[test]
     fn grid_viewport_leaves_room_for_the_status_bar() {
@@ -628,8 +630,6 @@ mod tests {
         assert_eq!(super::grid_viewport_height(800.0), 598.0);
         assert_eq!(super::grid_viewport_height(300.0), 200.0);
     }
-    use db_wire::{ColumnMeta, DataType, QueryResultPager};
-    use ui_grid::Changeset;
 
     #[test]
     fn panels_toggle_shows_the_focused_value_in_compact_record() {

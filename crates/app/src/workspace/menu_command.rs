@@ -131,11 +131,10 @@ impl Workspace {
             || self.menus.tx_menu.is_some()
             || self.navigator_filter.menu_open
             || self.navigator_filter.field_focused
-            || self.tabs.get(self.active_tab).is_some_and(|tab| {
-                tab.active_subtab == TableSubTab::Data
-                    && tab.current_result.grid.editing_cell.is_some()
-                    && (!tab.is_script() || !tab.editor_focused)
-            })
+            || self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(TabState::cell_edit_holds_keyboard)
     }
 }
 

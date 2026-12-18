@@ -311,6 +311,15 @@ impl TabState {
         self.column_editor.is_none() && self.table_name.is_none()
     }
 
+    /// Whether an in-place grid cell edit owns the keyboard: the Data sub-tab has an open
+    /// cell editor, and in a script tab the SQL editor does not hold focus. Shared by the
+    /// key router and the menu guard so they cannot diverge.
+    pub(super) fn cell_edit_holds_keyboard(&self) -> bool {
+        self.active_subtab == TableSubTab::Data
+            && self.current_result.grid.editing_cell.is_some()
+            && (!self.is_script() || !self.editor_focused)
+    }
+
     pub(super) fn blank(id: u64) -> Self {
         Self {
             id,
@@ -875,6 +884,33 @@ mod relocated_tests {
         tab.result_split.editor_fraction = 0.65;
         tab.select_result(0);
         assert_eq!(tab.result_split.editor_fraction, 0.65);
+    }
+
+    fn open_cell_edit(tab: &mut crate::workspace::TabState) {
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+    }
+
+    #[test]
+    fn cell_edit_holds_the_keyboard_only_for_an_open_edit_that_the_editor_does_not_own() {
+        let mut table = sample_table_tab();
+        assert!(!table.cell_edit_holds_keyboard());
+        open_cell_edit(&mut table);
+        assert!(table.cell_edit_holds_keyboard());
+        table.active_subtab = crate::workspace::TableSubTab::Properties;
+        assert!(!table.cell_edit_holds_keyboard());
+
+        let mut script = sample_script_tab("");
+        open_cell_edit(&mut script);
+        assert!(script.editor_focused);
+        assert!(!script.cell_edit_holds_keyboard());
+        script.editor_focused = false;
+        assert!(script.cell_edit_holds_keyboard());
     }
 
     #[test]
