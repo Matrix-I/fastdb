@@ -50,6 +50,7 @@ See [Building and packaging](docs/development/building.md) for prerequisites on 
 | [SQL editor](docs/guide/sql-editor.md) | Scripts, execution, transactions, query plans, history, formatting |
 | [Type handling](docs/guide/type-handling.md) | How column types are decoded per provider |
 | [Keyboard shortcuts](docs/guide/shortcuts.md) | macOS and Linux shortcut matrix |
+| [Menus and status bar](docs/guide/menus-and-status-bar.md) | macOS menu bar entries and the bottom status bar |
 | [Software updates](docs/guide/updates.md) | Update checks, release notes and installer download |
 | [Not built yet](docs/guide/not-built-yet.md) | Known gaps and unsupported workflows |
 | [Provider setup and live tests](docs/PROVIDERS.md) | Vendor ODBC drivers and provider containers |

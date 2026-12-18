@@ -466,11 +466,11 @@ impl Workspace {
                     cx.notify();
                 }
             }
-        } else if self.tabs.get(self.active_tab).is_some_and(|t| {
-            t.active_subtab == TableSubTab::Data
-                && t.current_result.grid.editing_cell.is_some()
-                && (!t.is_script() || !t.editor_focused)
-        }) {
+        } else if self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(TabState::cell_edit_holds_keyboard)
+        {
             self.handle_cell_edit_key(event, cx);
         } else if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
             && event.keystroke.key.eq_ignore_ascii_case("s")

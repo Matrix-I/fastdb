@@ -24,5 +24,13 @@ actions!(
         ExportCsv,
         ExportSql,
         CheckForUpdates,
+        AddConnection,
+        NewSqlScript,
+        CutSelection,
+        CopySelection,
+        PasteClipboard,
+        SelectAllText,
+        RunScript,
+        FormatSql,
     ]
 );

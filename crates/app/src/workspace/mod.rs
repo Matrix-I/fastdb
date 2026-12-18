@@ -42,6 +42,7 @@ mod grid_selection;
 mod import_modal;
 mod import_view;
 mod keyboard;
+mod menu_command;
 mod native_backup_modal;
 mod nav_context_menu;
 mod navigator;
@@ -85,6 +86,7 @@ mod session_controls;
 mod software_update;
 mod sql_script;
 mod staged_cell;
+mod status_bar;
 mod tab_context_menu;
 mod table_session;
 mod table_transaction;
@@ -107,6 +109,7 @@ use workspace_state::{WorkspaceInput, WorkspaceLayout, WorkspaceMenus};
 pub use column_menu::ColumnMenu;
 pub use connection_config::SavedConnection;
 pub use filter_suggest::FilterSuggest;
+pub use menu_command::MenuCommand;
 pub use nav_context_menu::{NavContextMenu, NavContextTarget};
 use panel_resize::{CENTER_CHROME_WIDTH, NAVIGATOR_DEFAULT_WIDTH, PanelDrag, PanelSplitter};
 pub use panes::Panes;
@@ -603,6 +606,8 @@ impl Render for Workspace {
             body = body.child(panes.navigator(self.layout.navigator_width));
         }
         root = root.child(body.child(panes.table_view()));
+        // 3. Status bar: connection, transaction mode and the last result
+        root = root.child(panes.status_bar());
 
         if let Some(menu) = self.menus.nav_context_menu.clone() {
             root = root.child(self.render_nav_context_menu(menu, cx));
@@ -729,6 +734,8 @@ impl Workspace {
     fn notify_result(&self, cx: &mut Context<Self>) {
         if let Some(panes) = &self.panes {
             panes.notify_table(cx);
+            // Streamed rows and run outcomes change the status bar's result summary
+            panes.notify_status_bar(cx);
         } else {
             cx.notify();
         }

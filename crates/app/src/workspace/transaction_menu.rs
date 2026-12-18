@@ -29,7 +29,7 @@ fn transaction_mode_icon(manual: bool) -> &'static str {
     }
 }
 
-fn transaction_mode_label(manual: bool) -> &'static str {
+pub(super) fn transaction_mode_label(manual: bool) -> &'static str {
     if manual { "Manual" } else { "Auto" }
 }
 
