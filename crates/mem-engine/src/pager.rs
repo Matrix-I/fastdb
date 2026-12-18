@@ -292,6 +292,38 @@ impl QueryResultPager {
         let slice = page.get_cell(local_row, col_idx)?;
         Some(f(slice))
     }
+
+    /// Calls `f` with one row's cells after a single page lookup, for loops that read
+    /// every cell of a row. As with `with_cell`, a row out of range or on a page that
+    /// cannot be read shows every cell as None.
+    pub fn with_row<F, R>(&self, global_row_idx: u64, f: F) -> R
+    where
+        F: FnOnce(RowCells<'_>) -> R,
+    {
+        let Some((page_id, row)) = self.locate_row(global_row_idx) else {
+            return f(RowCells { page: None, row: 0 });
+        };
+        let Ok(page) = self.get_page(page_id) else {
+            return f(RowCells { page: None, row: 0 });
+        };
+        f(RowCells {
+            page: Some(page.as_ref()),
+            row,
+        })
+    }
+}
+
+/// One row's cells, borrowed from its page for a `with_row` callback
+pub struct RowCells<'a> {
+    page: Option<&'a SlottedPage>,
+    row: usize,
+}
+
+impl<'a> RowCells<'a> {
+    /// The cell's bytes; None for SQL NULL, a column out of range or an unreadable row
+    pub fn cell(&self, col_idx: usize) -> Option<&'a [u8]> {
+        self.page?.get_cell(self.row, col_idx)
+    }
 }
 
 #[cfg(test)]
@@ -606,5 +638,43 @@ mod tests {
             pager.append_cells(&cells).unwrap();
         }
         assert_mixed_rows(&pager);
+    }
+
+    #[test]
+    fn with_row_matches_get_cell_on_spilled_cached_and_active_rows() {
+        let pager = mixed_pager();
+        for row in 0..MIXED_ROWS {
+            pager
+                .append_row([Some(mixed_text(row)), None, Some(Vec::new())])
+                .unwrap();
+        }
+        assert!(pager.spiller.lock().is_page_spilled(0));
+        for row in mixed_probe_rows(&pager) {
+            let cells = pager.with_row(row, |cells| {
+                (0..4)
+                    .map(|col| cells.cell(col).map(<[u8]>::to_vec))
+                    .collect::<Vec<_>>()
+            });
+            let expected: Vec<_> = (0..4).map(|col| pager.get_cell(row, col)).collect();
+            assert_eq!(cells, expected, "row {row}");
+            assert_eq!(cells[0], Some(mixed_text(row)));
+            assert_eq!(cells[1], None);
+            assert_eq!(cells[2], Some(Vec::new()));
+            assert_eq!(cells[3], None, "column out of range");
+        }
+    }
+
+    #[test]
+    fn with_row_past_the_end_shows_every_cell_as_none() {
+        let pager = mixed_pager();
+        pager
+            .append_row([Some(b"a".as_slice()), None, Some(b"")])
+            .unwrap();
+        let called = pager.with_row(1, |cells| {
+            assert_eq!(cells.cell(0), None);
+            assert_eq!(cells.cell(2), None);
+            true
+        });
+        assert!(called, "the callback runs even for a missing row");
     }
 }
