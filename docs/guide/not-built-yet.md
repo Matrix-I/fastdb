@@ -8,6 +8,8 @@
 
 - **Workflow acceptance.** The SQLite, PostgreSQL and MySQL data paths have automated coverage. The PostgreSQL Linux X11 smoke verified the staged-edit guards, script autosave, and GUI save-failure recovery. Native macOS Quit and About cases and the full PostgreSQL release acceptance remain pending. See the [desktop case record](../WORKFLOW_ACCEPTANCE.md#postgresql-desktop-smoke-follow-up-2026-11-23).
 
+- **Copy failure acceptance.** `Cmd/Ctrl + C`, Edit > Copy and the text view's **Copy** fail on an unreadable spilled page with a footer message; desktop acceptance is pending.
+
 - **Table transactions acceptance.** Table tabs own dedicated physical sessions with Auto-Commit and Manual modes, Save/Commit/Rollback transaction boundaries, read-your-writes, and batch savepoint recovery; manual GUI verification is pending.
 
 - **Workspace header acceptance.** Separate title/toolbar/tab rows, always-visible transaction controls (Commit/Rollback disabled in Auto-Commit) and button-anchored menus are implemented; native dragging/zoom, narrow-window scrolling and popup placement await manual GUI acceptance. Smart commit remains unavailable.
