@@ -295,7 +295,8 @@ impl QueryResultPager {
 
     /// Calls `f` with one row's cells after a single page lookup, for loops that read
     /// every cell of a row. As with `with_cell`, a row out of range or on a page that
-    /// cannot be read shows every cell as None.
+    /// cannot be read shows every cell as None. Export code must use `try_with_row`, which
+    /// reports those cases instead of turning them into SQL NULLs.
     pub fn with_row<F, R>(&self, global_row_idx: u64, f: F) -> R
     where
         F: FnOnce(RowCells<'_>) -> R,
@@ -310,6 +311,25 @@ impl QueryResultPager {
             page: Some(page.as_ref()),
             row,
         })
+    }
+
+    /// Like `with_row`, but a row out of range or a page that cannot be read back (spill
+    /// I/O error, missing index entry, LZ4 failure) is an error, so an export fails
+    /// instead of writing unreadable rows as NULL.
+    pub fn try_with_row<F, R>(&self, global_row_idx: u64, f: F) -> Result<R>
+    where
+        F: FnOnce(RowCells<'_>) -> R,
+    {
+        let (page_id, row) = self
+            .locate_row(global_row_idx)
+            .with_context(|| format!("row {global_row_idx} is past the end of the result"))?;
+        let page = self
+            .get_page(page_id)
+            .with_context(|| format!("failed to read page {page_id} for row {global_row_idx}"))?;
+        Ok(f(RowCells {
+            page: Some(page.as_ref()),
+            row,
+        }))
     }
 }
 
@@ -676,5 +696,66 @@ mod tests {
             true
         });
         assert!(called, "the callback runs even for a missing row");
+    }
+
+    fn filled_mixed_pager() -> QueryResultPager {
+        let pager = mixed_pager();
+        for row in 0..MIXED_ROWS {
+            pager
+                .append_row([Some(mixed_text(row)), None, Some(Vec::new())])
+                .unwrap();
+        }
+        pager
+    }
+
+    #[test]
+    fn try_with_row_matches_with_row_on_readable_rows() {
+        let pager = filled_mixed_pager();
+        for row in mixed_probe_rows(&pager) {
+            let cells = pager
+                .try_with_row(row, |cells| {
+                    (0..4)
+                        .map(|col| cells.cell(col).map(<[u8]>::to_vec))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap();
+            let expected: Vec<_> = (0..4).map(|col| pager.get_cell(row, col)).collect();
+            assert_eq!(cells, expected, "row {row}");
+        }
+    }
+
+    #[test]
+    fn try_with_row_past_the_end_is_an_error() {
+        let pager = filled_mixed_pager();
+        let err = pager
+            .try_with_row(MIXED_ROWS, |_| {
+                unreachable!("no callback for a missing row")
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&MIXED_ROWS.to_string()),
+            "error names the row: {err}"
+        );
+    }
+
+    #[test]
+    fn try_with_row_reports_an_unreadable_spilled_page_while_with_row_shows_none() {
+        let pager = filled_mixed_pager();
+        assert!(pager.spiller.lock().is_page_spilled(0));
+        pager.spiller.lock().truncate_file_for_test().unwrap();
+
+        let err = pager
+            .try_with_row(0, |_| unreachable!("no callback for an unreadable page"))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("row 0"),
+            "error names the row: {err:#}"
+        );
+
+        // The infallible variant used by the grid selection keeps showing None
+        let cells = pager.with_row(0, |cells| {
+            (cells.cell(0).is_none(), cells.cell(2).is_none())
+        });
+        assert_eq!(cells, (true, true));
     }
 }

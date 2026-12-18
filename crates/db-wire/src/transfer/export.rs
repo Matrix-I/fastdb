@@ -40,7 +40,7 @@ fn drain_rows(
             }
             match settings.format {
                 FullExportFormat::Csv => {
-                    p.with_row(*read_rows, |row| -> Result<()> {
+                    p.try_with_row(*read_rows, |row| -> Result<()> {
                         // Valid UTF-8 is borrowed from the page; other bytes become hex text
                         let cells: Vec<Option<std::borrow::Cow<'_, str>>> = (0..num_cols)
                             .map(|c| {
@@ -56,7 +56,7 @@ fn drain_rows(
                             cw.write_record(&record_cells)?;
                         }
                         Ok(())
-                    })?;
+                    })??;
                 }
                 FullExportFormat::Sql => {
                     writeln!(
@@ -64,7 +64,7 @@ fn drain_rows(
                         "INSERT INTO {} ({}) VALUES (",
                         settings.target_table, col_list
                     )?;
-                    p.with_row(*read_rows, |row| -> Result<()> {
+                    p.try_with_row(*read_rows, |row| -> Result<()> {
                         for c in 0..num_cols {
                             if c > 0 {
                                 sql_writer.write_all(b", ")?;
@@ -84,7 +84,7 @@ fn drain_rows(
                             }
                         }
                         Ok(())
-                    })?;
+                    })??;
                     writeln!(sql_writer, ");")?;
                 }
             }

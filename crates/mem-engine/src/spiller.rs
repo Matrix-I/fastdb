@@ -53,6 +53,14 @@ impl DiskSpiller {
         Ok(())
     }
 
+    /// Truncates the spill file so reading any spilled page back fails with an I/O error,
+    /// for testing how callers handle an unreadable page
+    #[cfg(test)]
+    pub(crate) fn truncate_file_for_test(&mut self) -> Result<()> {
+        self.file.set_len(0)?;
+        Ok(())
+    }
+
     pub fn is_page_spilled(&self, page_id: u32) -> bool {
         self.index.contains_key(&page_id)
     }

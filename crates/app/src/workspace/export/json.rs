@@ -23,7 +23,7 @@ pub(super) fn write_json(
     for row in 0..rows {
         writer.write_all(if row == 0 { b"\n  {" } else { b",\n  {" })?;
         // One page lookup per row; cells are borrowed from the page
-        pager.with_row(row, |cells| -> anyhow::Result<()> {
+        pager.try_with_row(row, |cells| -> anyhow::Result<()> {
             for (index, column) in pager.columns.iter().enumerate() {
                 if index > 0 {
                     writer.write_all(b",")?;
@@ -33,7 +33,7 @@ pub(super) fn write_json(
                 write_value(writer, cells.cell(index), column.data_type, provider)?;
             }
             Ok(())
-        })?;
+        })??;
         writer.write_all(b"}")?;
     }
     if rows > 0 {

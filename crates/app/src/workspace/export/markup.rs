@@ -45,7 +45,7 @@ impl Markup {
                 Self::Markdown => b"|",
             })?;
             // One page lookup per row; valid UTF-8 is borrowed from the page
-            pager.with_row(row, |cells| -> anyhow::Result<()> {
+            pager.try_with_row(row, |cells| -> anyhow::Result<()> {
                 for (index, column) in pager.columns.iter().enumerate() {
                     let text = cells
                         .cell(index)
@@ -66,7 +66,7 @@ impl Markup {
                     self.cell(writer, text.as_deref(), false)?;
                 }
                 Ok(())
-            })?;
+            })??;
             writer.write_all(match self {
                 Self::Html => b"</tr>\n",
                 Self::Markdown => b"\n",

@@ -28,7 +28,7 @@ pub fn export_to_csv_rows<W: Write>(
     // 2. Stream Rows: one page lookup per row; cells are borrowed from the page
     let total_rows = rows.min(pager.total_rows());
     for r in 0..total_rows {
-        pager.with_row(r, |row| -> Result<()> {
+        pager.try_with_row(r, |row| -> Result<()> {
             for c in 0..num_cols {
                 if c > 0 {
                     writer.write_all(b",")?;
@@ -38,7 +38,7 @@ pub fn export_to_csv_rows<W: Write>(
                 }
             }
             Ok(())
-        })?;
+        })??;
         writer.write_all(b"\n")?;
     }
 
@@ -113,7 +113,7 @@ pub fn export_to_sql_inserts_for_target<W: Write>(
         }
 
         writer.write_all(b"  (")?;
-        pager.with_row(r, |row| -> Result<()> {
+        pager.try_with_row(r, |row| -> Result<()> {
             for c in 0..num_cols {
                 if c > 0 {
                     writer.write_all(b", ")?;
@@ -128,7 +128,7 @@ pub fn export_to_sql_inserts_for_target<W: Write>(
                 }
             }
             Ok(())
-        })?;
+        })??;
 
         current_batch += 1;
         if current_batch >= batch_size || r + 1 == total_rows {
