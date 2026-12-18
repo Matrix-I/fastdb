@@ -889,4 +889,38 @@ mod tests {
         }
         assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
+
+    #[test]
+    fn every_export_format_fails_on_an_unreadable_spilled_page_and_keeps_the_destination() {
+        let dialect = SqlDialect(DbDriverKind::Sqlite);
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Json,
+            ExportFormat::Html,
+            ExportFormat::Markdown,
+            ExportFormat::Sql,
+        ] {
+            let pager = spilled_mixed_pager();
+            pager.break_spill_file_for_test().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let name = format.extension();
+            let path = dir.path().join(format!("result.{name}"));
+            std::fs::write(&path, "previous").unwrap();
+
+            let Err(err) = write_export(&path, format, &pager, 400, dialect, "\"t\"") else {
+                panic!("{name}: export of an unreadable page succeeded");
+            };
+            assert!(format!("{err:#}").contains("row 0"), "{name}: {err:#}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "previous",
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                1,
+                "{name} leaves no temporary file"
+            );
+        }
+    }
 }

@@ -33,6 +33,10 @@ minisign-verify = "=0.3.0"
 sha2 = "=0.10.9"
 tempfile = "3.17"
 
+[dev-dependencies]
+# Fault hooks for tests of consumers that must fail on an unreadable spilled page
+mem-engine = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2.7"
 block = "0.1.6"

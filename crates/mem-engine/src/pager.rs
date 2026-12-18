@@ -331,6 +331,15 @@ impl QueryResultPager {
             row,
         }))
     }
+
+    /// Truncates the spill file so every spilled page that is not cached fails to read
+    /// back, for testing how consumers handle an unreadable page. Only built for tests and
+    /// for other crates' tests through the `test-util` feature.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn break_spill_file_for_test(&self) -> Result<()> {
+        self.spiller.lock().truncate_file_for_test()
+    }
 }
 
 /// One row's cells, borrowed from its page for a `with_row` callback
@@ -742,7 +751,7 @@ mod tests {
     fn try_with_row_reports_an_unreadable_spilled_page_while_with_row_shows_none() {
         let pager = filled_mixed_pager();
         assert!(pager.spiller.lock().is_page_spilled(0));
-        pager.spiller.lock().truncate_file_for_test().unwrap();
+        pager.break_spill_file_for_test().unwrap();
 
         let err = pager
             .try_with_row(0, |_| unreachable!("no callback for an unreadable page"))

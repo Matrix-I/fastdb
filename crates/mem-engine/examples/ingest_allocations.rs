@@ -78,7 +78,7 @@ fn measure(
 }
 
 fn main() -> Result<()> {
-    // The call `RowSink::commit_row` makes today: borrowed slices through `append_row`
+    // The call `RowSink::commit_row` made before P2-01: borrowed slices through `append_row`
     let (allocs, rate) = measure(|pager, row| {
         pager.append_row(row.iter().map(|cell| cell.as_deref()))?;
         Ok(())

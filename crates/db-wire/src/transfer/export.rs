@@ -204,3 +204,101 @@ pub async fn run_full_export(
     })
     .await
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::{ColumnMeta, DataType, TableSummary};
+    use async_trait::async_trait;
+    use mem_engine::QueryResultPager;
+
+    /// A source whose query result has 1 KiB text rows and whose spilled pages cannot be
+    /// read back, so any consumer of row 0 must fail
+    pub(in crate::transfer) struct BrokenSpillSource {
+        pager: Arc<QueryResultPager>,
+    }
+
+    impl BrokenSpillSource {
+        pub(in crate::transfer) fn new() -> Arc<Self> {
+            let pager = QueryResultPager::new(vec![ColumnMeta::new("val", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2);
+            for row in 0..300u32 {
+                let text = format!("{row:06}-{}", "x".repeat(1024));
+                pager.append_row([Some(text.into_bytes())]).unwrap();
+            }
+            pager.break_spill_file_for_test().unwrap();
+            Arc::new(Self {
+                pager: Arc::new(pager),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl DatabaseDriver for BrokenSpillSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(&self, _: &str, tx: flume::Sender<StreamEvent>) -> Result<()> {
+            let total_rows = self.pager.total_rows();
+            tx.send_async(StreamEvent::SchemaReady(self.pager.clone()))
+                .await?;
+            tx.send_async(StreamEvent::Completed {
+                total_rows,
+                elapsed_ms: 0,
+            })
+            .await?;
+            Ok(())
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    fn export_broken_source(format: FullExportFormat) -> (Result<u64>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.out");
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let (progress, _) = watch::channel(0);
+        let settings = FullExportSettings {
+            format,
+            csv_options: CsvOptions::default(),
+            target_table: "items".into(),
+            dialect: SqlDialect(crate::DbDriverKind::Sqlite),
+        };
+        let result = crate::get_runtime().block_on(run_full_export(
+            BrokenSpillSource::new(),
+            "SELECT val FROM items".into(),
+            &path,
+            settings,
+            cancel,
+            progress,
+        ));
+        (result, path.exists())
+    }
+
+    #[test]
+    fn full_csv_export_fails_on_an_unreadable_spilled_page_and_writes_no_file() {
+        let (result, written) = export_broken_source(FullExportFormat::Csv);
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("row 0"), "{err:#}");
+        assert!(!written, "a failed export must not create the destination");
+    }
+
+    #[test]
+    fn full_sql_export_fails_on_an_unreadable_spilled_page_and_writes_no_file() {
+        let (result, written) = export_broken_source(FullExportFormat::Sql);
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("row 0"), "{err:#}");
+        assert!(!written, "a failed export must not create the destination");
+    }
+}
