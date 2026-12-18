@@ -36,6 +36,7 @@ Invariant: Run script never sends a statement boundary that differs from the ser
 | `split_script_policy` (private) | `split_script` | rejects `\` in literals / same | unchanged (Task 1 test) |
 | `split_script_policy` | `split_session_script`, `split_script_with_transactions` | rejects `E'a\'b'` / accepts it | intended (Task 1 test) |
 | `split_session_script` | `vendor_script::split`/`split_selection(Postgres)` → Run script (`query.rs:195`), Execute and selected-block runs (`query.rs:126-128`), Explain (`query_plan.rs:21`), parameter modal (`params_modal.rs:297-306`); `transaction_mode.rs:97` and `params_modal.rs:798` (tests only) | rejects `E'a\'b'` / accepts it | intended (Task 1 tests: `vendor_script::split`, `split_selection`, `plan_statement`) |
+| `params.rs` `scan_parameters` (review round 1) | `extract_parameters*`, `substitute_parameters*` → Execute params modal, Explain, redactions; every provider | a parameter-like text inside `E'…\'…'` was found and `:p` after such a literal was missed / both read correctly; plain `'…'` unchanged | intended (`params.rs` tests) |
 
 ## Existing Data & States
 none: no persisted data; scripts are parsed on each run.
