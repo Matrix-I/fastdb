@@ -6,6 +6,22 @@ pub struct SchemaCache {
     conn: Mutex<Connection>,
 }
 
+/// One table for `SchemaCache::replace_all`
+pub struct CachedTable<'a> {
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub table_type: &'a str,
+}
+
+/// One column for `SchemaCache::replace_all`
+pub struct CachedColumn<'a> {
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub column: &'a str,
+    pub data_type: &'a str,
+    pub is_pk: bool,
+}
+
 impl SchemaCache {
     pub fn new() -> Result<Self> {
         let conn = Connection::open_in_memory()
@@ -108,6 +124,41 @@ impl SchemaCache {
         conn.execute_batch("DELETE FROM tables; DELETE FROM columns;")?;
         Ok(())
     }
+
+    /// Replaces every cached table and column in one transaction under one lock: much
+    /// faster than per-row inserts, and an error keeps the previous schema (the
+    /// uncommitted transaction rolls back when dropped)
+    pub fn replace_all<'a>(
+        &self,
+        tables: impl IntoIterator<Item = CachedTable<'a>>,
+        columns: impl IntoIterator<Item = CachedColumn<'a>>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute_batch("DELETE FROM tables; DELETE FROM columns;")?;
+        {
+            let mut insert_table = tx.prepare(
+                "INSERT OR REPLACE INTO tables (schema_name, table_name, table_type) VALUES (?1, ?2, ?3);",
+            )?;
+            for t in tables {
+                insert_table.execute(params![t.schema, t.table, t.table_type])?;
+            }
+            let mut insert_column = tx.prepare(
+                "INSERT OR REPLACE INTO columns (schema_name, table_name, column_name, data_type, is_pk) VALUES (?1, ?2, ?3, ?4, ?5);",
+            )?;
+            for c in columns {
+                insert_column.execute(params![
+                    c.schema,
+                    c.table,
+                    c.column,
+                    c.data_type,
+                    if c.is_pk { 1 } else { 0 }
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -138,5 +189,84 @@ mod tests {
 
         let all_cols = cache.search_columns("users", "").unwrap();
         assert_eq!(all_cols.len(), 2);
+    }
+
+    fn table<'a>(table: &'a str) -> CachedTable<'a> {
+        CachedTable {
+            schema: "public",
+            table,
+            table_type: "BASE TABLE",
+        }
+    }
+
+    fn column<'a>(table: &'a str, column: &'a str) -> CachedColumn<'a> {
+        CachedColumn {
+            schema: "public",
+            table,
+            column,
+            data_type: "varchar",
+            is_pk: false,
+        }
+    }
+
+    #[test]
+    fn replace_all_loads_tables_and_their_columns() {
+        let cache = SchemaCache::new().unwrap();
+        cache
+            .replace_all(
+                [table("users"), table("orders")],
+                [
+                    column("users", "email"),
+                    column("users", "id"),
+                    column("orders", "total"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(cache.search_tables("").unwrap(), vec!["orders", "users"]);
+        assert_eq!(
+            cache.search_columns("users", "").unwrap(),
+            vec!["email", "id"]
+        );
+        assert_eq!(cache.search_columns("orders", "to").unwrap(), vec!["total"]);
+    }
+
+    #[test]
+    fn replace_all_drops_tables_from_the_previous_load() {
+        let cache = SchemaCache::new().unwrap();
+        cache.add_table("public", "old", "BASE TABLE").unwrap();
+        cache
+            .add_column("public", "old", "gone", "int", false)
+            .unwrap();
+        cache
+            .replace_all(
+                [table("new"), table("new")],
+                [column("new", "a"), column("new", "a")],
+            )
+            .unwrap();
+        assert_eq!(cache.search_tables("").unwrap(), vec!["new"]);
+        assert_eq!(cache.search_columns("", "").unwrap(), vec!["a"]);
+
+        cache.replace_all([], []).unwrap();
+        assert!(cache.search_tables("").unwrap().is_empty());
+        assert!(cache.search_columns("", "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_replace_all_keeps_the_previous_schema() {
+        let cache = SchemaCache::new().unwrap();
+        cache.replace_all([table("kept")], []).unwrap();
+        // Break the transaction: its DELETE FROM columns fails on the dropped table
+        cache
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE columns;")
+            .unwrap();
+        assert!(
+            cache
+                .replace_all([table("new")], [column("new", "a")])
+                .is_err()
+        );
+        assert_eq!(cache.search_tables("").unwrap(), vec!["kept"]);
     }
 }
