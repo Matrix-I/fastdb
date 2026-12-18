@@ -32,7 +32,7 @@ fn read_original_cell(
 ) -> Result<Option<Vec<u8>>, String> {
     pager
         .try_with_row(row, |cells| cells.cell(col).map(<[u8]>::to_vec))
-        .map_err(|error| format!("Cannot read original cell: {error:#}"))
+        .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error:#}"))
 }
 
 /// Text the cell editor opens with: the staged value if any, else the original. Fails when
@@ -41,15 +41,9 @@ fn editor_seed(grid: &VirtualDataGrid, row: u64, col: usize) -> Result<String, S
     let Some(pager) = grid.pager.as_ref() else {
         return Ok(String::new());
     };
-    if let RowRef::Fetched(fetched) = grid.changeset.resolve_row(row)
-        && grid.changeset.edited_value(fetched, col).is_none()
-    {
-        let original = read_original_cell(pager, fetched, col)?;
-        return Ok(original
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default());
-    }
-    Ok(grid.cell_value(row, col).unwrap_or_default())
+    ui_grid::try_resolve_cell(pager, &grid.changeset, row, col)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error}"))
 }
 
 /// Stages the editor's text for its cell as one undo step. Nothing is staged when the
@@ -85,6 +79,39 @@ fn stage_cell_text(
         }
     }
     Ok(())
+}
+
+/// Stages the open editor's text and closes it. On failure the editor stays open with
+/// the typed text, so a page that became unreadable does not eat the user's input.
+fn commit_editor(
+    grid: &mut VirtualDataGrid,
+    pager: &db_wire::QueryResultPager,
+) -> Result<Option<CellEdit>, String> {
+    let Some(edit) = grid.editing_cell.take() else {
+        return Ok(None);
+    };
+    if let Err(message) = stage_cell_text(grid, pager, edit.clone()) {
+        grid.editing_cell = Some(edit);
+        return Err(message);
+    }
+    Ok(Some(edit))
+}
+
+/// Prefix of the banner shown when a cell's original value cannot be read back
+/// from a spilled page.
+const UNREADABLE_CELL_PREFIX: &str = "Cannot read original cell";
+
+/// Whether `message` is an unreadable-cell banner that a later successful edit
+/// step makes stale; any other message is unrelated and must stay.
+fn is_stale_cell_read_error(message: Option<&str>) -> bool {
+    message.is_some_and(|message| message.starts_with(UNREADABLE_CELL_PREFIX))
+}
+
+/// Drops a stale unreadable-cell banner after a successful begin, commit or cancel.
+pub(super) fn clear_stale_cell_read_error(tab: &mut TabState) {
+    if is_stale_cell_read_error(tab.current_result.last_error.as_deref()) {
+        tab.current_result.last_error = None;
+    }
 }
 
 /// Drops the "Save or Cancel ..." departure-guard banner once nothing is staged,
@@ -159,7 +186,9 @@ impl Workspace {
 
     /// Opens the in-place editor on a cell (double-click or the "Edit cell" button)
     pub(super) fn begin_cell_edit(&mut self, row: u64, col: usize) {
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            return;
+        }
         if !self.can_edit_active_rows() {
             return;
         }
@@ -206,13 +235,7 @@ impl Workspace {
                 Some("Use Value editor to edit binary bytes without text conversion".into());
             return;
         }
-        if tab
-            .record_view
-            .as_ref()
-            .is_some_and(|view| view.compact && !compact_row)
-        {
-            tab.leave_record_view();
-        }
+        // Seed first: a failed read must not close the compact record view.
         let text = match editor_seed(&tab.current_result.grid, row, col) {
             Ok(text) => text,
             Err(message) => {
@@ -220,6 +243,13 @@ impl Workspace {
                 return;
             }
         };
+        if tab
+            .record_view
+            .as_ref()
+            .is_some_and(|view| view.compact && !compact_row)
+        {
+            tab.leave_record_view();
+        }
         tab.current_result.grid.selection = ui_grid::GridSelection::single(row, col);
         tab.current_result.grid.editing_cell = Some(CellEdit {
             row,
@@ -228,6 +258,7 @@ impl Workspace {
             caret: usize::MAX,
             anchor: Some(0),
         });
+        clear_stale_cell_read_error(tab);
         self.input.cell_edit_history.clear();
         self.input.is_filter_focused = false;
         self.blur_fetch_size();
@@ -245,35 +276,43 @@ impl Workspace {
         }
     }
 
-    /// Closes the in-place editor, staging its text in the changeset as one undo step
-    pub(super) fn commit_cell_edit(&mut self) {
+    /// Closes the in-place editor, staging its text in the changeset as one undo step.
+    /// Returns `false` when staging failed: the editor stays open with the typed text and
+    /// the error is shown, so callers about to save, move focus or leave must stop.
+    #[must_use]
+    pub(super) fn commit_cell_edit(&mut self) -> bool {
         if self.operations.is_running() {
-            return;
+            return true;
         }
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
-        let Some(edit) = tab.current_result.grid.editing_cell.take() else {
-            return;
+            return true;
         };
         let Some(pager) = tab.current_result.grid.pager.clone() else {
-            return;
+            tab.current_result.grid.editing_cell = None;
+            return true;
         };
-        let record_view = tab
+        let edit = match commit_editor(&mut tab.current_result.grid, &pager) {
+            Ok(Some(edit)) => edit,
+            Ok(None) => return true,
+            Err(message) => {
+                tab.current_result.last_error = Some(message);
+                return false;
+            }
+        };
+        clear_stale_cell_read_error(tab);
+        if let Some(view) = tab
             .record_view
             .as_mut()
-            .filter(|view| view.shows_compact_row(&tab.current_result.grid, edit.row));
-        let record_value = record_view
-            .as_ref()
-            .map(|_| super::record_view::preview(edit.text.as_bytes()));
-        let col = edit.col;
-        if let Err(message) = stage_cell_text(&mut tab.current_result.grid, &pager, edit) {
-            tab.current_result.last_error = Some(message);
-            return;
+            .filter(|view| view.shows_compact_row(&tab.current_result.grid, edit.row))
+        {
+            let value = super::record_view::preview(edit.text.as_bytes());
+            view.update_compact_cell(
+                edit.col,
+                value,
+                tab.current_result.grid.changeset_revision(),
+            );
         }
-        if let Some((view, value)) = record_view.zip(record_value) {
-            view.update_compact_cell(col, value, tab.current_result.grid.changeset_revision());
-        }
+        true
     }
 
     pub(super) fn set_grid_empty_value(
@@ -334,7 +373,7 @@ impl Workspace {
                     Ok(page) => page,
                     Err(error) => {
                         tab.current_result.last_error =
-                            Some(format!("Cannot read original cell: {error}"));
+                            Some(format!("{UNREADABLE_CELL_PREFIX}: {error}"));
                         cx.notify();
                         return;
                     }
@@ -378,7 +417,9 @@ impl Workspace {
         if !self.can_edit_active_rows() {
             return;
         }
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            return;
+        }
         let tab = &mut self.tabs[self.active_tab];
         let num_cols = tab
             .current_result
@@ -429,7 +470,9 @@ impl Workspace {
         if !self.can_edit_active_rows() {
             return;
         }
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            return;
+        }
         let provider = self.tab_provider(self.active_tab);
         let tab = &mut self.tabs[self.active_tab];
         let Some((min_r, max_r, _, _)) = tab.current_result.grid.selection.bounding_box() else {
@@ -573,7 +616,9 @@ impl Workspace {
         if self.operations.is_running() {
             return;
         }
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            return;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.step_pending_edits(redo);
         }
@@ -657,7 +702,10 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.commit_cell_edit();
+        if !self.commit_cell_edit() {
+            cx.notify();
+            return;
+        }
         if self
             .tabs
             .get(self.active_tab)
@@ -909,7 +957,8 @@ impl Workspace {
 #[cfg(test)]
 mod value_tests {
     use super::{
-        CellEdit, clear_pending_edit_guard_error, duplicate_cell, editor_seed, stage_cell_text,
+        CellEdit, UNREADABLE_CELL_PREFIX, clear_pending_edit_guard_error, commit_editor,
+        duplicate_cell, editor_seed, is_stale_cell_read_error, stage_cell_text,
         validate_duplicate_range,
     };
     use crate::workspace::TabState;
@@ -1020,6 +1069,40 @@ mod value_tests {
     }
 
     #[test]
+    fn cancel_cell_edit_clears_stale_unreadable_cell_banner() {
+        let mut tab = TabState::blank(1);
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+        tab.current_result.last_error = Some(format!("{UNREADABLE_CELL_PREFIX}: page lost"));
+        tab.cancel_cell_edit();
+        assert!(tab.current_result.grid.editing_cell.is_none());
+        assert_eq!(tab.current_result.last_error, None);
+    }
+
+    #[test]
+    fn cancel_cell_edit_keeps_unrelated_errors() {
+        let mut tab = TabState::blank(1);
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+        tab.current_result.last_error = Some("Connection lost".into());
+        tab.cancel_cell_edit();
+        assert_eq!(
+            tab.current_result.last_error.as_deref(),
+            Some("Connection lost")
+        );
+    }
+
+    #[test]
     fn discard_pending_edits_clears_guard_banner() {
         let mut tab = TabState::blank(1);
         tab.current_result
@@ -1081,6 +1164,57 @@ mod value_tests {
             !grid.changeset.is_dirty(),
             "a no-op edit staged an overwrite with a NULL original"
         );
+    }
+
+    #[test]
+    fn stale_unreadable_cell_banner_is_cleared_but_other_messages_are_kept() {
+        let stale = format!("{UNREADABLE_CELL_PREFIX}: page lost");
+        assert!(is_stale_cell_read_error(Some(&stale)));
+        assert!(!is_stale_cell_read_error(Some("Connection lost")));
+        assert!(!is_stale_cell_read_error(Some(
+            "Save or Cancel row edits before continuing"
+        )));
+        assert!(!is_stale_cell_read_error(None));
+    }
+
+    #[test]
+    fn a_failed_commit_keeps_the_editor_open_with_the_typed_text() {
+        let mut grid = grid_with_unreadable_first_page();
+        let pager = grid.pager.clone().unwrap();
+        let typed = CellEdit {
+            row: 0,
+            col: 0,
+            text: "typed".into(),
+            caret: 5,
+            anchor: Some(1),
+        };
+        grid.editing_cell = Some(typed.clone());
+        let error = commit_editor(&mut grid, &pager).expect_err("the page is unreadable");
+        assert!(error.starts_with("Cannot read original cell"), "{error}");
+        assert_eq!(grid.editing_cell, Some(typed));
+        assert!(!grid.changeset.is_dirty());
+    }
+
+    #[test]
+    fn a_successful_commit_closes_the_editor_and_stages_the_text() {
+        let mut grid = grid_with_unreadable_first_page();
+        let pager = grid.pager.clone().unwrap();
+        grid.stage(|changes| {
+            changes.insert_row_at(400, vec![None]);
+        });
+        let row = grid.row_count() - 1;
+        let typed = CellEdit {
+            row,
+            col: 0,
+            text: "typed".into(),
+            caret: 0,
+            anchor: None,
+        };
+        grid.editing_cell = Some(typed.clone());
+        assert_eq!(commit_editor(&mut grid, &pager), Ok(Some(typed)));
+        assert_eq!(grid.editing_cell, None);
+        assert_eq!(grid.cell_value(row, 0).as_deref(), Some("typed"));
+        assert_eq!(commit_editor(&mut grid, &pager), Ok(None));
     }
 
     #[test]

@@ -708,6 +708,7 @@ impl TabState {
     /// departure-guard error once no staged changes remain.
     pub(super) fn cancel_cell_edit(&mut self) {
         self.current_result.grid.editing_cell = None;
+        super::data_edit::clear_stale_cell_read_error(self);
         super::data_edit::clear_pending_edit_guard_error(self);
     }
 
