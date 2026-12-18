@@ -281,21 +281,28 @@ impl VirtualDataGrid {
 
     /// Text of the selected cells for the clipboard: one cell as its bare value,
     /// a range as tab-separated columns and newline-separated rows. Edited cells
-    /// copy their new value, NULL copies as empty. `None` without a selection.
-    pub fn selection_text(&self) -> Option<String> {
-        let pager = self.pager.as_ref()?;
-        let (min_r, max_r, columns) = self.selection_display_range()?;
+    /// copy their new value, NULL copies as empty. `Ok(None)` without a selection; `Err`
+    /// when a selected row sits on a page that cannot be read, so nothing is copied.
+    pub fn selection_text(&self) -> Result<Option<String>, String> {
+        let Some(pager) = self.pager.as_ref() else {
+            return Ok(None);
+        };
+        let Some((min_r, max_r, columns)) = self.selection_display_range() else {
+            return Ok(None);
+        };
         let columns = &self.display_columns[columns];
 
         let mut rows = Vec::new();
         for r in min_r..=max_r {
-            let cells: Vec<String> = columns
+            let cells = columns
                 .iter()
-                .map(|&c| resolve_cell(pager, &self.changeset, r, c).unwrap_or_default())
-                .collect();
+                .map(|&c| {
+                    try_resolve_cell(pager, &self.changeset, r, c).map(Option::unwrap_or_default)
+                })
+                .collect::<Result<Vec<String>, String>>()?;
             rows.push(cells.join("\t"));
         }
-        Some(rows.join("\n"))
+        Ok(Some(rows.join("\n")))
     }
 
     pub fn set_table_name(&mut self, name: impl Into<String>) {

@@ -45,10 +45,10 @@ mod state_and_width_tests {
 
         let mut grid = VirtualDataGrid::new(None, Theme::dark());
         grid.set_pager(Arc::clone(&pager));
-        assert_eq!(grid.selection_text(), None);
+        assert_eq!(grid.selection_text(), Ok(None));
 
         grid.selection = GridSelection::single(0, 1);
-        assert_eq!(grid.selection_text().as_deref(), Some("Alice"));
+        assert_eq!(grid.selection_text().unwrap().as_deref(), Some("Alice"));
 
         grid.changeset
             .set_cell(0, 1, Some(b"Alice".to_vec()), Some("Alicia".to_string()));
@@ -56,7 +56,10 @@ mod state_and_width_tests {
             crate::GridCoord { row: 0, col: 0 },
             crate::GridCoord { row: 1, col: 1 },
         );
-        assert_eq!(grid.selection_text().as_deref(), Some("1\tAlicia\n2\t"));
+        assert_eq!(
+            grid.selection_text().unwrap().as_deref(),
+            Some("1\tAlicia\n2\t")
+        );
     }
 
     #[test]
@@ -89,7 +92,7 @@ mod state_and_width_tests {
         grid.on_rows_appended();
         assert_eq!(grid.column_widths, widths);
         assert!(grid.manual_column_widths.contains(&1));
-        assert_eq!(grid.selection_text(), None);
+        assert_eq!(grid.selection_text(), Ok(None));
         assert_eq!(grid.cell_value(0, 0).as_deref(), Some("2"));
 
         // Other columns are laid out from scratch
@@ -261,7 +264,10 @@ mod state_and_width_tests {
         assert_eq!(grid.column_widths, reference_widths);
         assert_eq!(grid.pager.as_ref().unwrap().columns[0].name, header);
         grid.selection = GridSelection::single(0, 0);
-        assert_eq!(grid.selection_text().as_deref(), Some(value.as_str()));
+        assert_eq!(
+            grid.selection_text().unwrap().as_deref(),
+            Some(value.as_str())
+        );
     }
 
     #[test]
@@ -469,7 +475,7 @@ fn column_layout_copies_in_display_order_and_keeps_source_edits() {
         crate::GridCoord { row: 0, col: 2 },
         crate::GridCoord { row: 0, col: 0 },
     );
-    assert_eq!(grid.selection_text().as_deref(), Some("edited\ta"));
+    assert_eq!(grid.selection_text().unwrap().as_deref(), Some("edited\ta"));
     assert_eq!(grid.adjacent_column(2, true), Some(0));
     grid.refill_pager(pager);
     assert_eq!(grid.display_columns(), [2, 0]);
