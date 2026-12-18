@@ -639,6 +639,54 @@ mod tests {
         );
     }
 
+    /// Text without ASCII punctuation, so Markdown leaves it as is: 400 rows of
+    /// about 1 KiB seal several pages and spill the first under a 2-page budget
+    fn spilled_mixed_pager() -> QueryResultPager {
+        let pager = QueryResultPager::new(vec![
+            ColumnMeta::new("text", DataType::Text),
+            ColumnMeta::new("null", DataType::Text),
+            ColumnMeta::new("empty", DataType::Text),
+            ColumnMeta::new("bad", DataType::Text),
+        ])
+        .unwrap()
+        .with_max_resident_pages(2);
+        for row in 0..400u64 {
+            pager
+                .append_row([
+                    Some(mixed_text(row).into_bytes()),
+                    None,
+                    Some(Vec::new()),
+                    Some(b"\xffa".to_vec()),
+                ])
+                .unwrap();
+        }
+        pager
+    }
+
+    fn mixed_text(row: u64) -> String {
+        format!("r{row:04}{}", "x".repeat(1000))
+    }
+
+    #[test]
+    fn json_export_keeps_null_empty_and_invalid_utf8_across_pages() {
+        let pager = spilled_mixed_pager();
+        let mut out = Vec::new();
+        assert_eq!(
+            super::json::write_json(&pager, &mut out, 400, DbDriverKind::Sqlite).unwrap(),
+            400
+        );
+        let mut expected = String::from("[");
+        for row in 0..400u64 {
+            expected.push_str(if row == 0 { "\n  {" } else { ",\n  {" });
+            expected.push_str(&format!(
+                r#""text":"{}","null":null,"empty":"","bad":"\\xff61"}}"#,
+                mixed_text(row)
+            ));
+        }
+        expected.push_str("\n]\n");
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
     #[test]
     fn json_export_preserves_native_values_and_rejects_duplicate_keys() {
         let dir = tempfile::tempdir().unwrap();
