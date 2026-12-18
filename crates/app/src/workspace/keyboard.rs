@@ -594,9 +594,17 @@ impl Workspace {
             } else if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
                 && event.keystroke.key.eq_ignore_ascii_case("c")
             {
-                if let Some(text) = tab.current_result.grid.selection_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    cx.notify();
+                match tab.current_result.grid.selection_text() {
+                    Ok(Some(text)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                    // Same outcome as the context-menu copy: clipboard untouched, footer says why
+                    Err(error) => {
+                        tab.export.message = Some(format!("Copy failed: {error}"));
+                        cx.notify();
+                    }
                 }
             } else if let Some(undo_key) = UndoKey::from_keystroke(&event.keystroke) {
                 let redo = undo_key == UndoKey::Redo;

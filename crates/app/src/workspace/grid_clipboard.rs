@@ -572,7 +572,7 @@ mod tests {
             snapshot
                 .serialize(CopyFormat::Tsv, dialect, "unused", CLIPBOARD_LIMIT)
                 .unwrap(),
-            grid.selection_text().unwrap()
+            grid.selection_text().unwrap().unwrap()
         );
     }
 
@@ -727,6 +727,33 @@ mod tests {
                 "{format:?}: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn shortcut_copy_text_fails_on_an_unreadable_spilled_page_instead_of_copying_empty_cells() {
+        let pager = Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("text", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        // About 1 KiB per row seals several 64 KiB pages, so page 0 spills.
+        for row in 0..400u64 {
+            pager
+                .append_row([Some(format!("r{row:04}{}", "x".repeat(1000)))])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        let mut grid = VirtualDataGrid::new(Some(pager), Theme::dark());
+        grid.selection
+            .set_range(GridCoord { row: 0, col: 0 }, GridCoord { row: 1, col: 0 });
+        // Cmd/Ctrl+C and Edit > Copy write this text to the clipboard.
+        let error = grid
+            .selection_text()
+            .expect_err("rows of an unreadable page were copied as empty text");
+        assert!(
+            error.contains("page"),
+            "error names the failed read: {error}"
+        );
     }
 
     #[test]

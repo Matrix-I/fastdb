@@ -99,6 +99,33 @@ pub fn resolve_cell(
     }
 }
 
+/// Like `resolve_cell`, but a fetched row whose page cannot be read is an error instead of
+/// `None`. For copies and other paths that write the text somewhere: an unreadable page
+/// must not turn into NULL or empty text.
+pub fn try_resolve_cell(
+    pager: &QueryResultPager,
+    changeset: &Changeset,
+    row: u64,
+    col: usize,
+) -> Result<Option<String>, String> {
+    match changeset.resolve_row(row) {
+        RowRef::New(i) => Ok(changeset
+            .inserted_rows
+            .get(i)
+            .and_then(|r| r.values.get(col).cloned().flatten())),
+        RowRef::Fetched(f) => match changeset.edited_value(f, col) {
+            Some(v) => Ok(v.map(str::to_string)),
+            None => pager
+                .try_with_row(f, |cells| {
+                    cells
+                        .cell(col)
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                })
+                .map_err(|error| format!("{error:#}")),
+        },
+    }
+}
+
 /// Columns of a row that intersect the horizontally scrolled viewport, plus one on each
 /// side, and the x offset (after the gutter) where the first of them starts. Rows only
 /// build these cells, so a wide table costs no more per frame than a narrow one.
