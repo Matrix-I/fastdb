@@ -550,97 +550,7 @@ impl Workspace {
         metadata: SchemaMetadata,
         cx: &mut Context<Self>,
     ) {
-        let mut col_map = HashMap::new();
-        for (schema, table, cols) in metadata.columns {
-            col_map.insert((schema, table), cols);
-        }
-        self.connections.session_mut(connection_id).table_columns = Arc::new(col_map);
-
-        let mut constr_map = HashMap::new();
-        for (schema, table, cname, ctype) in metadata.constraints {
-            constr_map
-                .entry((schema, table))
-                .or_insert_with(Vec::new)
-                .push((cname, ctype));
-        }
-        self.connections
-            .session_mut(connection_id)
-            .table_constraints = constr_map;
-
-        let mut idx_map = HashMap::new();
-        for (schema, table, iname) in metadata.indexes {
-            idx_map
-                .entry((schema, table))
-                .or_insert_with(Vec::new)
-                .push(iname);
-        }
-        self.connections.session_mut(connection_id).table_indexes = idx_map;
-
-        self.connections.session_mut(connection_id).tables = metadata.tables;
-        let session = self.connections.session_mut(connection_id);
-        let mut tree = BTreeMap::<String, Vec<TableSummary>>::new();
-        let mut properties = HashMap::new();
-        let mut foreign_key_map: HashMap<_, Vec<_>> = HashMap::new();
-        for key in &metadata.foreign_keys {
-            foreign_key_map
-                .entry((key.source_schema.clone(), key.source_table.clone()))
-                .or_default()
-                .push(key.clone());
-        }
-        let mut details: HashMap<_, _> = metadata
-            .details
-            .into_iter()
-            .map(|(schema, table, details)| ((schema, table), details))
-            .collect();
-        for table in &session.tables {
-            tree.entry(table.schema.clone())
-                .or_default()
-                .push(table.clone());
-            let key = (table.schema.clone(), table.name.clone());
-            let model = super::properties::model::TableProperties::new(
-                session.kind,
-                table.schema.clone(),
-                table.name.clone(),
-                session.table_columns.get(&key).cloned().unwrap_or_default(),
-                session
-                    .table_constraints
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default(),
-                session.table_indexes.get(&key).cloned().unwrap_or_default(),
-            )
-            .with_metadata(
-                details.remove(&key),
-                metadata
-                    .states
-                    .get(&F::TableDetails)
-                    .and_then(MetadataState::message),
-            )
-            .with_states(
-                metadata.states.clone(),
-                foreign_key_map.remove(&key).unwrap_or_default(),
-            );
-            properties.insert(key, Arc::new(model));
-        }
-        let notices: Vec<_> = [F::Columns, F::ForeignKeys]
-            .into_iter()
-            .filter_map(|feature| {
-                metadata
-                    .states
-                    .get(&feature)
-                    .and_then(MetadataState::message)
-            })
-            .collect();
-        let notice = (!notices.is_empty()).then(|| notices.join(" · "));
-        session.diagram = Arc::new(super::diagram_model::DiagramModel::build(
-            &session.tables,
-            &session.table_columns,
-            metadata.foreign_keys,
-            notice,
-        ));
-        session.schema_tree = Arc::new(tree);
-        session.properties = properties;
-        session.metadata_generation = session.metadata_generation.wrapping_add(1);
+        let ticket = apply_metadata_to_session(&mut self.connections, connection_id, metadata);
         let owner = Some(connection_id);
         for tab in &mut self.tabs {
             if tab.connection_id.as_deref() == owner {
@@ -649,31 +559,30 @@ impl Workspace {
                 tab.diagram.pan = None;
             }
         }
-        self.reload_schema_cache_in_background(connection_id, cx);
+        self.reload_schema_cache_in_background(connection_id.to_string(), ticket, cx);
     }
 
-    /// Rebuilds the autocomplete cache from the session's tables and columns on the
-    /// background executor (tens of milliseconds for a large schema) and swaps it in
-    /// on completion, unless a newer refresh, a disconnect or a reconnect overtook it
-    fn reload_schema_cache_in_background(&self, connection_id: &str, cx: &mut Context<Self>) {
-        let session = self.connections.session(connection_id);
-        let cache = session.schema_cache.clone();
-        let generation = session.metadata_generation;
-        let tables = session.tables.clone();
-        let columns = session.table_columns.clone();
-        let owner = connection_id.to_string();
+    /// Builds the autocomplete cache from the ticket's snapshot on the background
+    /// executor (tens of milliseconds for a large schema) and swaps it in on
+    /// completion, unless a newer refresh, a disconnect or a reconnect overtook it.
+    /// An overtaken build still runs to the end; its result is simply dropped
+    fn reload_schema_cache_in_background(
+        &self,
+        owner: String,
+        ticket: SchemaBuildTicket,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            let built = cx
+            let (ticket, built) = cx
                 .background_executor()
-                .spawn(async move { build_schema_cache(&tables, &columns) })
+                .spawn(async move {
+                    let built = ticket.build();
+                    (ticket, built)
+                })
                 .await;
             let _ = this.update(cx, |this, _cx| {
-                if schema_build_is_current(
-                    this.connections.sessions.get(&owner),
-                    &cache,
-                    generation,
-                ) {
-                    install_schema_cache(&cache, built);
+                if ticket.is_current(this.connections.sessions.get(&owner)) {
+                    install_schema_cache(&ticket.cache, built);
                 }
             });
         })
@@ -911,6 +820,133 @@ fn disconnect_tabs_for_connection(tabs: &mut [TabState], conn_id: &str) {
     }
 }
 
+/// Replaces the session's cached metadata and returns the ticket for rebuilding its
+/// autocomplete cache; the ticket is taken after the generation bump so that only a
+/// later bump can make it stale
+fn apply_metadata_to_session(
+    connections: &mut ConnectionManager,
+    connection_id: &str,
+    metadata: SchemaMetadata,
+) -> SchemaBuildTicket {
+    let mut col_map = HashMap::new();
+    for (schema, table, cols) in metadata.columns {
+        col_map.insert((schema, table), cols);
+    }
+    connections.session_mut(connection_id).table_columns = Arc::new(col_map);
+
+    let mut constr_map = HashMap::new();
+    for (schema, table, cname, ctype) in metadata.constraints {
+        constr_map
+            .entry((schema, table))
+            .or_insert_with(Vec::new)
+            .push((cname, ctype));
+    }
+    connections.session_mut(connection_id).table_constraints = constr_map;
+
+    let mut idx_map = HashMap::new();
+    for (schema, table, iname) in metadata.indexes {
+        idx_map
+            .entry((schema, table))
+            .or_insert_with(Vec::new)
+            .push(iname);
+    }
+    connections.session_mut(connection_id).table_indexes = idx_map;
+
+    connections.session_mut(connection_id).tables = metadata.tables;
+    let session = connections.session_mut(connection_id);
+    let mut tree = BTreeMap::<String, Vec<TableSummary>>::new();
+    let mut properties = HashMap::new();
+    let mut foreign_key_map: HashMap<_, Vec<_>> = HashMap::new();
+    for key in &metadata.foreign_keys {
+        foreign_key_map
+            .entry((key.source_schema.clone(), key.source_table.clone()))
+            .or_default()
+            .push(key.clone());
+    }
+    let mut details: HashMap<_, _> = metadata
+        .details
+        .into_iter()
+        .map(|(schema, table, details)| ((schema, table), details))
+        .collect();
+    for table in &session.tables {
+        tree.entry(table.schema.clone())
+            .or_default()
+            .push(table.clone());
+        let key = (table.schema.clone(), table.name.clone());
+        let model = super::properties::model::TableProperties::new(
+            session.kind,
+            table.schema.clone(),
+            table.name.clone(),
+            session.table_columns.get(&key).cloned().unwrap_or_default(),
+            session
+                .table_constraints
+                .get(&key)
+                .cloned()
+                .unwrap_or_default(),
+            session.table_indexes.get(&key).cloned().unwrap_or_default(),
+        )
+        .with_metadata(
+            details.remove(&key),
+            metadata
+                .states
+                .get(&F::TableDetails)
+                .and_then(MetadataState::message),
+        )
+        .with_states(
+            metadata.states.clone(),
+            foreign_key_map.remove(&key).unwrap_or_default(),
+        );
+        properties.insert(key, Arc::new(model));
+    }
+    let notices: Vec<_> = [F::Columns, F::ForeignKeys]
+        .into_iter()
+        .filter_map(|feature| {
+            metadata
+                .states
+                .get(&feature)
+                .and_then(MetadataState::message)
+        })
+        .collect();
+    let notice = (!notices.is_empty()).then(|| notices.join(" · "));
+    session.diagram = Arc::new(super::diagram_model::DiagramModel::build(
+        &session.tables,
+        &session.table_columns,
+        metadata.foreign_keys,
+        notice,
+    ));
+    session.schema_tree = Arc::new(tree);
+    session.properties = properties;
+    session.metadata_generation = session.metadata_generation.wrapping_add(1);
+    SchemaBuildTicket::new(session)
+}
+
+/// What a background autocomplete build needs, snapshotted on the UI thread
+struct SchemaBuildTicket {
+    cache: Arc<sql_intel::SchemaCache>,
+    generation: u64,
+    tables: Vec<TableSummary>,
+    columns: Arc<super::object_search::ColumnMap>,
+}
+
+impl SchemaBuildTicket {
+    fn new(session: &ConnectionSession) -> Self {
+        Self {
+            cache: session.schema_cache.clone(),
+            generation: session.metadata_generation,
+            tables: session.tables.clone(),
+            columns: session.table_columns.clone(),
+        }
+    }
+
+    fn build(&self) -> anyhow::Result<sql_intel::DetachedSchema> {
+        build_schema_cache(&self.tables, &self.columns)
+    }
+
+    fn is_current(&self, session: Option<&ConnectionSession>) -> bool {
+        schema_build_is_current(session, &self.cache, self.generation)
+    }
+}
+
 /// Builds an autocomplete cache holding these tables and columns, apart from the
 /// shared one so that it can run off the UI thread
 fn build_schema_cache(
@@ -1058,7 +1094,10 @@ mod metadata_tests {
 mod schema_cache_load_tests {
     // Explicit imports: a glob would also bring the gpui `test` macro in scope, which
     // shadows the built-in `#[test]` and recurses
-    use super::{ColumnMeta, build_schema_cache, install_schema_cache, schema_build_is_current};
+    use super::{
+        ColumnMeta, SchemaMetadata, apply_metadata_to_session, build_schema_cache,
+        install_schema_cache, schema_build_is_current,
+    };
     use crate::workspace::connection_state::ConnectionSession;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1139,5 +1178,49 @@ mod schema_cache_load_tests {
             &cache,
             generation
         ));
+    }
+
+    fn metadata(table: &str) -> SchemaMetadata {
+        SchemaMetadata {
+            tables: vec![db_wire::TableSummary {
+                schema: "sales".into(),
+                name: table.into(),
+                table_type: "BASE TABLE".into(),
+                estimated_rows: None,
+            }],
+            columns: vec![(
+                "sales".into(),
+                table.into(),
+                vec![ColumnMeta::new("id", db_wire::DataType::Int4)],
+            )],
+            constraints: Vec::new(),
+            indexes: Vec::new(),
+            details: Vec::new(),
+            states: Arc::default(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn applying_metadata_yields_a_current_ticket_that_fills_the_cache() {
+        let mut manager =
+            crate::workspace::connection_state::ConnectionManager::new(Vec::new(), None);
+        manager.sessions.insert("c".into(), connected());
+
+        let ticket = apply_metadata_to_session(&mut manager, "c", metadata("orders"));
+
+        // The ticket is taken after the generation bump, so it is not already stale
+        assert!(ticket.is_current(manager.sessions.get("c")));
+        install_schema_cache(&ticket.cache, ticket.build());
+        let cache = manager.session("c").schema_cache.clone();
+        assert_eq!(cache.search_tables("").unwrap(), vec!["orders"]);
+        assert_eq!(cache.search_columns("orders", "").unwrap(), vec!["id"]);
+
+        // A later refresh overtakes the first ticket
+        let second = apply_metadata_to_session(&mut manager, "c", metadata("invoices"));
+        assert!(!ticket.is_current(manager.sessions.get("c")));
+        assert!(second.is_current(manager.sessions.get("c")));
+        install_schema_cache(&second.cache, second.build());
+        assert_eq!(cache.search_tables("").unwrap(), vec!["invoices"]);
     }
 }
