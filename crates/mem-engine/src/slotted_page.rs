@@ -24,6 +24,11 @@ impl SlottedPage {
         }
     }
 
+    /// Heap bytes this page holds: its payload and row-offset buffers, by capacity
+    pub fn heap_bytes(&self) -> usize {
+        self.payload.capacity() + self.row_offsets.capacity() * std::mem::size_of::<u32>()
+    }
+
     /// Access the raw byte slice of a cell in O(1) time without memory allocation.
     /// Returns None if cell is SQL NULL or coordinates are out of bounds.
     #[inline(always)]
@@ -261,5 +266,14 @@ mod tests {
         assert_eq!(restored.get_cell(0, 1), Some(&b"value"[..]));
         assert_eq!(restored.get_cell(1, 0), None);
         assert_eq!(restored.get_cell(1, 1), Some(&b"only_val"[..]));
+    }
+
+    #[test]
+    fn heap_bytes_counts_buffer_capacity_including_oversized_rows() {
+        let mut page = SlottedPage::with_capacity(0, 1);
+        assert!(page.heap_bytes() >= PAGE_SIZE + 512 * 4);
+        let big = vec![7u8; 100 * 1024];
+        assert!(page.try_append_row([Some(big.as_slice())]));
+        assert!(page.heap_bytes() >= big.len());
     }
 }

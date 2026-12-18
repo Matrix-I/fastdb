@@ -45,6 +45,14 @@ impl DiskSpiller {
         })
     }
 
+    /// Reopens the spill file read-only so later writes fail while already spilled pages
+    /// stay readable, for testing how the pager handles a full or unwritable spill directory
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&mut self) -> Result<()> {
+        self.file = OpenOptions::new().read(true).open(&self.file_path)?;
+        Ok(())
+    }
+
     pub fn is_page_spilled(&self, page_id: u32) -> bool {
         self.index.contains_key(&page_id)
     }

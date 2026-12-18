@@ -1,15 +1,32 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use lru::LruCache;
 use parking_lot::{Mutex, RwLock};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::slotted_page::SlottedPage;
+use crate::slotted_page::{PAGE_SIZE, SlottedPage};
 use crate::spiller::DiskSpiller;
 use crate::types::ColumnMeta;
 
-pub const DEFAULT_MAX_RESIDENT_PAGES: usize = 1024; // 1,024 pages x 64KB ~= 64 MB RAM
+pub const DEFAULT_MAX_RESIDENT_PAGES: usize = 1024;
+/// Default budget for the pager's cached and active pages: 1,024 x 64 KiB = 64 MiB
+pub const DEFAULT_MAX_RESIDENT_BYTES: usize = DEFAULT_MAX_RESIDENT_PAGES * PAGE_SIZE;
+
+/// Sealed pages kept in memory, least recently used first out, and their heap bytes
+struct ResidentCache {
+    pages: LruCache<u32, Arc<SlottedPage>>,
+    bytes: usize,
+}
+
+impl ResidentCache {
+    /// Caches `page` as the most recently used page and counts its bytes
+    fn put(&mut self, page_id: u32, page: Arc<SlottedPage>) {
+        self.bytes += page.heap_bytes();
+        if let Some(replaced) = self.pages.put(page_id, page) {
+            self.bytes -= replaced.heap_bytes();
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryEditColumn {
@@ -35,9 +52,12 @@ pub struct QueryResultPager {
     pub query_edit_origin: Option<QueryEditOrigin>,
     pub num_cols: u16,
     total_rows: AtomicU64,
-    max_resident_pages: usize,
-    /// LRU Cache for cached slotted pages
-    cache: Mutex<LruCache<u32, Arc<SlottedPage>>>,
+    /// Budget for cached plus active page heap bytes (see `evict_over_budget`)
+    max_resident_bytes: usize,
+    /// LRU cache of sealed pages, with their byte count
+    cache: Mutex<ResidentCache>,
+    /// Heap bytes of the active page, readable without its lock
+    active_bytes: AtomicUsize,
     /// Disk spiller for offloading cold pages
     spiller: Mutex<DiskSpiller>,
     /// The current active page receiving incoming rows. Readers share the Arc;
@@ -51,7 +71,6 @@ impl QueryResultPager {
     pub fn new(columns: Vec<ColumnMeta>) -> Result<Self> {
         let num_cols = columns.len() as u16;
         let spiller = DiskSpiller::new()?;
-        let cap = NonZeroUsize::new(DEFAULT_MAX_RESIDENT_PAGES).unwrap();
         let active_page = Arc::new(SlottedPage::with_capacity(0, num_cols));
 
         Ok(Self {
@@ -59,19 +78,32 @@ impl QueryResultPager {
             query_edit_origin: None,
             num_cols,
             total_rows: AtomicU64::new(0),
-            max_resident_pages: DEFAULT_MAX_RESIDENT_PAGES,
-            cache: Mutex::new(LruCache::new(cap)),
+            max_resident_bytes: DEFAULT_MAX_RESIDENT_BYTES,
+            cache: Mutex::new(ResidentCache {
+                pages: LruCache::unbounded(),
+                bytes: 0,
+            }),
+            active_bytes: AtomicUsize::new(active_page.heap_bytes()),
             spiller: Mutex::new(spiller),
             active_page: Mutex::new(active_page),
             page_row_starts: RwLock::new(vec![0]),
         })
     }
 
-    pub fn with_max_resident_pages(mut self, max: usize) -> Self {
-        self.max_resident_pages = max.max(2);
-        let cap = NonZeroUsize::new(self.max_resident_pages).unwrap();
-        *self.cache.lock() = LruCache::new(cap);
+    /// Budget of `max` 64 KiB pages (at least two), the active page included
+    pub fn with_max_resident_pages(self, max: usize) -> Self {
+        self.with_max_resident_bytes(max.max(2).saturating_mul(PAGE_SIZE))
+    }
+
+    /// Budget for the heap bytes of the cached pages plus the active page
+    pub fn with_max_resident_bytes(mut self, max: usize) -> Self {
+        self.max_resident_bytes = max;
         self
+    }
+
+    /// Heap bytes of the pages this pager holds in memory: cached and active
+    pub fn resident_bytes(&self) -> usize {
+        self.cache.lock().bytes + self.active_bytes.load(Ordering::Acquire)
     }
 
     pub fn total_rows(&self) -> u64 {
@@ -106,12 +138,21 @@ impl QueryResultPager {
                 &mut *active,
                 Arc::new(SlottedPage::with_capacity(current_id + 1, self.num_cols)),
             );
+            self.active_bytes
+                .store(active.heap_bytes(), Ordering::Release);
 
-            self.insert_sealed_page(current_id, sealed_page)?;
-
-            // Register start of new page
+            // Register the new page first, so a refusal below leaves the pager consistent:
+            // an empty active page whose start is known
             let current_total = self.total_rows.load(Ordering::Relaxed);
             self.page_row_starts.write().push(current_total);
+
+            // Keep memory bounded: end the stream instead of caching every later page
+            self.insert_sealed_page(current_id, sealed_page)
+                .with_context(|| {
+                    format!(
+                        "Cannot spill result pages to disk, so the result stops at {current_total} rows"
+                    )
+                })?;
 
             // Now append into the new active page
             let ok = Arc::make_mut(&mut *active).try_append_row(row_slices);
@@ -121,23 +162,58 @@ impl QueryResultPager {
         }
 
         let new_total = self.total_rows.fetch_add(1, Ordering::Release) + 1;
+        // A first oversized row or a larger row-offset buffer grows the active page
+        let active_bytes = active.heap_bytes();
+        if active_bytes > self.active_bytes.swap(active_bytes, Ordering::AcqRel) {
+            // The row is already stored: a failed spill is logged inside
+            // `evict_over_budget`, and the next rollover refuses further rows
+            let _ = self.evict_over_budget(&mut self.cache.lock(), None);
+        }
         Ok((new_total, rollover))
     }
 
+    /// Caches a sealed page; Err (the spill error) when the pages cannot be brought
+    /// within the budget
     fn insert_sealed_page(&self, page_id: u32, page: Arc<SlottedPage>) -> Result<()> {
         let mut cache = self.cache.lock();
+        cache.put(page_id, page);
+        self.evict_over_budget(&mut cache, Some(page_id))
+    }
 
-        if cache.len() >= self.max_resident_pages {
-            // Evict LRU page and spill to disk
-            if let Some((evicted_id, evicted_page)) = cache.pop_lru() {
+    /// Spills least recently used pages until the cached and active pages fit the byte
+    /// budget. `keep` (the page just cached) is never evicted, even when it alone exceeds
+    /// the budget, so a reader of an oversized row does not reload it on every access.
+    /// A page is spilled before it leaves the cache, so a failed spill loses nothing.
+    /// Returns the spill error when a spill failed while still over budget: that page stays
+    /// cached, moved to most recently used so later rounds evict already-spilled pages first.
+    fn evict_over_budget(&self, cache: &mut ResidentCache, keep: Option<u32>) -> Result<()> {
+        let active_bytes = self.active_bytes.load(Ordering::Acquire);
+        while cache.bytes + active_bytes > self.max_resident_bytes {
+            let Some((lru_id, lru_page)) = cache
+                .pages
+                .peek_lru()
+                .map(|(id, page)| (*id, Arc::clone(page)))
+            else {
+                break;
+            };
+            if Some(lru_id) == keep {
+                break;
+            }
+            {
                 let mut spiller = self.spiller.lock();
-                if !spiller.is_page_spilled(evicted_id) {
-                    spiller.spill_page(&evicted_page)?;
+                if !spiller.is_page_spilled(lru_id)
+                    && let Err(error) = spiller.spill_page(&lru_page)
+                {
+                    tracing::warn!(
+                        "Keeping result page {lru_id} in memory; spilling it failed: {error:#}"
+                    );
+                    cache.pages.promote(&lru_id);
+                    return Err(error);
                 }
             }
+            cache.pages.pop_lru();
+            cache.bytes -= lru_page.heap_bytes();
         }
-
-        cache.put(page_id, page);
         Ok(())
     }
 
@@ -155,7 +231,7 @@ impl QueryResultPager {
         // 2. Check LRU Cache
         {
             let mut cache = self.cache.lock();
-            if let Some(page) = cache.get(&page_id) {
+            if let Some(page) = cache.pages.get(&page_id) {
                 return Ok(Arc::clone(page));
             }
         }
@@ -168,18 +244,13 @@ impl QueryResultPager {
 
         let arc_page = Arc::new(page);
 
-        // Put back into LRU cache
+        // Put back into the LRU cache, then restore the byte budget. A failed spill is
+        // logged; the reader still gets its page.
         {
             let mut cache = self.cache.lock();
-            if cache.len() >= self.max_resident_pages
-                && let Some((evicted_id, evicted_page)) = cache.pop_lru()
-            {
-                let mut spiller = self.spiller.lock();
-                if !spiller.is_page_spilled(evicted_id) {
-                    spiller.spill_page(&evicted_page)?;
-                }
-            }
             cache.put(page_id, Arc::clone(&arc_page));
+            // The failure is already logged inside `evict_over_budget`
+            let _ = self.evict_over_budget(&mut cache, Some(page_id));
         }
 
         Ok(arc_page)
@@ -225,7 +296,201 @@ impl QueryResultPager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slotted_page::PAGE_SIZE;
     use crate::types::DataType;
+
+    /// Larger than one 64 KiB page, so each such row gets a page of its own
+    const BIG: usize = 100 * 1024;
+
+    fn big_row(i: u8) -> Vec<u8> {
+        vec![i; BIG]
+    }
+
+    /// Here a cached oversized page (~130 KiB) plus the active page fit the 256 KiB
+    /// budget, so the allowance is never needed and the bound must hold strictly
+    fn assert_within_budget(pager: &QueryResultPager, budget: usize, context: &str) {
+        let cached = pager.cache.lock().pages.len();
+        let resident = pager.resident_bytes();
+        assert!(
+            resident <= budget,
+            "{context}: {resident} resident bytes in {cached} cached pages, budget {budget}"
+        );
+    }
+
+    #[test]
+    fn newest_page_stays_cached_when_it_alone_exceeds_the_budget() {
+        // A reloaded one-row page of 100 KiB holds about 100 KiB, more than the whole
+        // 64 KiB budget on its own
+        let budget = PAGE_SIZE;
+        let pager = QueryResultPager::new(vec![ColumnMeta::new("blob", DataType::Bytea)])
+            .unwrap()
+            .with_max_resident_bytes(budget);
+        for i in 0..3u8 {
+            pager.append_row([Some(big_row(i))]).unwrap();
+        }
+        assert!(pager.spiller.lock().is_page_spilled(0));
+        assert_eq!(pager.cache.lock().pages.len(), 0);
+
+        let first = pager.get_page(0).unwrap();
+        assert!(
+            first.heap_bytes() > budget,
+            "the page alone exceeds the budget"
+        );
+        assert!(
+            pager.resident_bytes() > budget,
+            "the allowance applies here"
+        );
+        assert_eq!(pager.cache.lock().pages.len(), 1);
+        let second = pager.get_page(0).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "the oversized page must stay cached, not be reloaded on each access"
+        );
+        assert_eq!(pager.get_cell(0, 0).unwrap(), big_row(0));
+    }
+
+    #[test]
+    fn failed_spill_stops_the_stream_and_keeps_stored_rows_readable() {
+        let budget = 2 * PAGE_SIZE;
+        let pager = QueryResultPager::new(vec![ColumnMeta::new("blob", DataType::Bytea)])
+            .unwrap()
+            .with_max_resident_bytes(budget);
+        pager.spiller.lock().fail_writes_for_test().unwrap();
+        pager.append_row([Some(big_row(0))]).unwrap();
+        // Row 1 is stored before its page grows; the failed spill is only logged
+        pager.append_row([Some(big_row(1))]).unwrap();
+        // Row 2 needs a rollover while memory cannot be freed: refused before storing
+        let error = pager.append_row([Some(big_row(2))]).unwrap_err();
+        assert!(
+            error.to_string().contains("Cannot spill result pages"),
+            "{error:#}"
+        );
+        assert!(error.chain().nth(1).is_some(), "{error:#}");
+        assert_eq!(pager.total_rows(), 2);
+        assert_eq!(pager.spiller.lock().spilled_page_count(), 0);
+        // Stored rows stay readable, and the refusal left the pager consistent
+        assert_eq!(pager.get_cell(0, 0).unwrap(), big_row(0));
+        assert_eq!(pager.get_cell(1, 0).unwrap(), big_row(1));
+        assert_eq!(pager.get_cell(2, 0), None);
+        // A retry stores at most one more row (into the empty active page) before the
+        // next rollover refuses again, so memory stays bounded
+        pager.append_row([Some(big_row(3))]).unwrap();
+        assert!(pager.append_row([Some(big_row(4))]).is_err());
+        assert_eq!(pager.total_rows(), 3);
+        assert_eq!(pager.get_cell(2, 0).unwrap(), big_row(3));
+    }
+
+    #[test]
+    fn failed_spill_does_not_block_evicting_spilled_pages_on_reload() {
+        let budget = 4 * PAGE_SIZE;
+        let pager = QueryResultPager::new(vec![ColumnMeta::new("blob", DataType::Bytea)])
+            .unwrap()
+            .with_max_resident_bytes(budget);
+        for i in 0..6u8 {
+            pager.append_row([Some(big_row(i))]).unwrap();
+        }
+        // Writes fail from now on: page 5, sealed next, can never be spilled
+        pager.spiller.lock().fail_writes_for_test().unwrap();
+        pager.append_row([Some(big_row(6))]).unwrap();
+        // Scrolling back over spilled rows must still evict the clean reloaded pages
+        // instead of stopping at the page that cannot be spilled
+        for round in 0..3 {
+            for i in 0..5u8 {
+                assert_eq!(pager.get_cell(u64::from(i), 0).unwrap(), big_row(i));
+                let cached = pager.cache.lock().pages.len();
+                assert!(cached <= 2, "round {round}, row {i}: {cached} cached pages");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_rows_stay_within_the_resident_byte_budget() {
+        let budget = 4 * PAGE_SIZE;
+        let pager = QueryResultPager::new(vec![
+            ColumnMeta::new("blob", DataType::Bytea),
+            ColumnMeta::new("id", DataType::Int8),
+        ])
+        .unwrap()
+        .with_max_resident_bytes(budget);
+        for i in 0..12u8 {
+            pager
+                .append_row([Some(big_row(i)), Some(i.to_string().into_bytes())])
+                .unwrap();
+            assert_within_budget(&pager, budget, &format!("after appending row {i}"));
+        }
+        // 11 sealed one-row pages; at most the newest stays cached next to the active page
+        assert!(pager.spiller.lock().spilled_page_count() >= 9);
+
+        // Byte-for-byte readback across spilled, reloaded and active pages
+        for i in 0..12u8 {
+            assert_eq!(pager.get_cell(u64::from(i), 0).unwrap(), big_row(i));
+            assert_eq!(
+                pager.get_cell(u64::from(i), 1).unwrap(),
+                i.to_string().into_bytes()
+            );
+            assert_within_budget(&pager, budget, &format!("after reading row {i}"));
+        }
+    }
+
+    #[test]
+    fn active_page_counts_toward_the_budget() {
+        let budget = 3 * PAGE_SIZE;
+        let pager = QueryResultPager::new(vec![
+            ColumnMeta::new("id", DataType::Int8),
+            ColumnMeta::new("name", DataType::Text),
+        ])
+        .unwrap()
+        .with_max_resident_bytes(budget);
+        for i in 0..5_000u64 {
+            pager
+                .append_row([
+                    Some(i.to_string().into_bytes()),
+                    Some(format!("user_{i:06}").into_bytes()),
+                ])
+                .unwrap();
+            // Small pages never need the one-page allowance
+            assert!(pager.resident_bytes() <= budget, "row {i}");
+        }
+        assert_eq!(pager.get_cell(0, 1).unwrap(), b"user_000000");
+        assert_eq!(pager.get_cell(4_999, 1).unwrap(), b"user_004999");
+        assert!(pager.resident_bytes() <= budget);
+    }
+
+    #[test]
+    fn page_count_budget_converts_to_bytes() {
+        let columns = || vec![ColumnMeta::new("id", DataType::Int8)];
+        let pager = QueryResultPager::new(columns()).unwrap();
+        assert_eq!(pager.max_resident_bytes, DEFAULT_MAX_RESIDENT_BYTES);
+        assert_eq!(DEFAULT_MAX_RESIDENT_BYTES, 64 * 1024 * 1024);
+        let pager = QueryResultPager::new(columns())
+            .unwrap()
+            .with_max_resident_pages(3);
+        assert_eq!(pager.max_resident_bytes, 3 * PAGE_SIZE);
+        // The old two-page minimum still applies
+        let pager = QueryResultPager::new(columns())
+            .unwrap()
+            .with_max_resident_pages(1);
+        assert_eq!(pager.max_resident_bytes, 2 * PAGE_SIZE);
+        // A huge page count saturates instead of overflowing
+        let pager = QueryResultPager::new(columns())
+            .unwrap()
+            .with_max_resident_pages(usize::MAX);
+        assert_eq!(pager.max_resident_bytes, usize::MAX);
+    }
+
+    #[test]
+    fn resident_cache_put_replacing_a_page_keeps_its_bytes_once() {
+        let mut cache = ResidentCache {
+            pages: LruCache::unbounded(),
+            bytes: 0,
+        };
+        cache.put(0, Arc::new(SlottedPage::with_capacity(0, 1)));
+        let second = Arc::new(SlottedPage::with_capacity(0, 1));
+        let expected = second.heap_bytes();
+        cache.put(0, second);
+        assert_eq!(cache.pages.len(), 1);
+        assert_eq!(cache.bytes, expected);
+    }
 
     #[test]
     fn test_active_page_reads_share_one_allocation() {
@@ -255,7 +520,7 @@ mod tests {
             ColumnMeta::new("name", DataType::Text),
         ];
 
-        // Use a tiny cache size of 3 pages to force aggressive disk spilling
+        // Use a tiny budget of 3 pages (active page included) to force aggressive disk spilling
         let pager = QueryResultPager::new(cols)
             .unwrap()
             .with_max_resident_pages(3);

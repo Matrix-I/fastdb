@@ -491,3 +491,45 @@ fn clearing_saved_edits_invalidates_captured_row_positions() {
     assert_eq!(grid.row_count(), 0);
     assert!(!grid.step_staged_edits(false));
 }
+
+#[test]
+fn resolve_cell_reads_fetched_staged_and_new_values() {
+    use super::resolve_cell;
+    use crate::Changeset;
+    use mem_engine::{ColumnMeta, DataType, QueryResultPager};
+
+    let pager = QueryResultPager::new(vec![
+        ColumnMeta::new("a", DataType::Text),
+        ColumnMeta::new("b", DataType::Text),
+    ])
+    .unwrap()
+    .with_max_resident_pages(2);
+    pager.append_row([Some(&b"\xff ok"[..]), None]).unwrap();
+    pager.append_row([Some(&b""[..]), Some(&b"x"[..])]).unwrap();
+    // 300 KiB of later rows seal about five pages, so page 0 is read back from spill
+    let filler = vec![b'y'; 1024];
+    for _ in 0..300 {
+        pager.append_row([Some(filler.as_slice()), None]).unwrap();
+    }
+    let mut changeset = Changeset::new();
+    // Staged SQL NULL over fetched row 1, column b ("x")
+    changeset.set_cell(1, 1, Some(b"x".to_vec()), None);
+    // A new row at grid position 0 shifts fetched row f to grid row f + 1
+    changeset.insert_row_at(0, vec![Some("new".into()), None]);
+
+    assert_eq!(resolve_cell(&pager, &changeset, 0, 0), Some("new".into()));
+    assert_eq!(resolve_cell(&pager, &changeset, 0, 1), None);
+    assert_eq!(
+        resolve_cell(&pager, &changeset, 1, 0),
+        Some("\u{FFFD} ok".into())
+    );
+    assert_eq!(resolve_cell(&pager, &changeset, 1, 1), None);
+    assert_eq!(resolve_cell(&pager, &changeset, 2, 0), Some(String::new()));
+    assert_eq!(resolve_cell(&pager, &changeset, 2, 1), None);
+    assert_eq!(
+        resolve_cell(&pager, &changeset, 301, 0),
+        Some("y".repeat(1024))
+    );
+    // Past the last fetched row
+    assert_eq!(resolve_cell(&pager, &changeset, 303, 0), None);
+}

@@ -32,8 +32,9 @@ pub fn export_to_csv_rows<W: Write>(
             if c > 0 {
                 writer.write_all(b",")?;
             }
-            if let Some(cell) = pager.get_cell(r, c) {
-                write_csv_field(writer, &cell)?;
+            // Borrow the page's bytes instead of copying each cell
+            if let Some(written) = pager.with_cell(r, c, |cell| write_csv_field(writer, cell)) {
+                written?;
             }
         }
         writer.write_all(b"\n")?;
@@ -114,11 +115,16 @@ pub fn export_to_sql_inserts_for_target<W: Write>(
             if c > 0 {
                 writer.write_all(b", ")?;
             }
-            if let Some(cell) = pager.get_cell(r, c) {
-                let s = String::from_utf8_lossy(&cell);
-                write!(writer, "{}", dialect.literal(Some(&s)))?;
-            } else {
-                writer.write_all(b"NULL")?;
+            let literal = pager.with_cell(r, c, |cell| {
+                write!(
+                    writer,
+                    "{}",
+                    dialect.literal(Some(&String::from_utf8_lossy(cell)))
+                )
+            });
+            match literal {
+                Some(written) => written?,
+                None => writer.write_all(b"NULL")?,
             }
         }
 
@@ -270,5 +276,45 @@ mod tests {
         let output = String::from_utf8(buf).unwrap();
         assert!(output.contains("INSERT INTO \"books\" (\"id\", \"title\") VALUES"));
         assert!(output.contains("('1', 'O''Reilly');"));
+    }
+
+    #[test]
+    fn export_keeps_invalid_utf8_null_empty_and_spilled_cells() {
+        let pager = QueryResultPager::new(vec![ColumnMeta::new("v", DataType::Bytea)])
+            .unwrap()
+            .with_max_resident_pages(2);
+        pager.append_row([Some(&b"\xff\xfe"[..])]).unwrap();
+        pager.append_row([None::<&[u8]>]).unwrap();
+        pager.append_row([Some(&b""[..])]).unwrap();
+        // 300 KiB of later rows seal about five pages, so page 0 is spilled and read back
+        let filler = vec![b'x'; 1024];
+        for _ in 0..300 {
+            pager.append_row([Some(filler.as_slice())]).unwrap();
+        }
+
+        // CSV writes the raw bytes; NULL and empty both become an empty field
+        let mut csv = Vec::new();
+        assert_eq!(export_to_csv_rows(&pager, &mut csv, 3).unwrap(), 3);
+        assert_eq!(csv, b"v\n\xff\xfe\n\n\n");
+
+        // SQL turns invalid UTF-8 into U+FFFD and keeps NULL apart from ''
+        let dialect = SqlDialect(DbDriverKind::Postgres);
+        let mut sql = Vec::new();
+        let target = dialect.quote_ident("t");
+        assert_eq!(
+            export_to_sql_inserts_for_target(&target, dialect, &pager, &mut sql, 1, 3).unwrap(),
+            3
+        );
+        assert_eq!(
+            String::from_utf8(sql).unwrap(),
+            "INSERT INTO \"t\" (\"v\") VALUES\n  ('\u{FFFD}\u{FFFD}');\n\
+             INSERT INTO \"t\" (\"v\") VALUES\n  (NULL);\n\
+             INSERT INTO \"t\" (\"v\") VALUES\n  ('');\n"
+        );
+
+        // The whole export still ends with the last row (on the active page)
+        let mut tail = Vec::new();
+        export_to_csv_rows(&pager, &mut tail, pager.total_rows()).unwrap();
+        assert!(tail.ends_with(&[filler.as_slice(), &b"\n"[..]].concat()));
     }
 }
