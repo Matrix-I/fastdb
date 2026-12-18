@@ -428,4 +428,5 @@ Release build, same example, 2026-12-19, three runs each, in milliseconds:
 | 2,000 tables × 5 columns | 7.4, 7.3, 8.7 | 7.5, 7.1, 7.8 | 0.0, 0.0, 0.0 |
 | 10,000 tables × 10 columns | 77.7, 82.0, 79.5 | 76.5, 76.8, 76.9 | 0.3, 0.3, 0.3 |
 
-`install` time includes freeing the previous database after the unlock. The UI thread still clones the session's table list to hand it to the background build (not measured). Until the first build installs, a new connection's autocomplete is empty for about the build time.
+`install` time includes freeing the previous database after the unlock. The UI thread clones the session's table list into the build ticket: 0.18 ms for 10,000 tables (release build, best of 50, a struct of three `String`s and an `Option<u64>`), so `ConnectionSession.tables` stays a plain `Vec`. Until the first build installs, a new connection's autocomplete is empty for about the build time.
+- A build overtaken by a newer refresh, a disconnect or a reconnect is not cancelled: it runs to the end and its result is dropped by the generation check. No wrong result, only wasted background CPU; cancellation was left out on purpose.
