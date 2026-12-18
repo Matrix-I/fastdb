@@ -2,6 +2,7 @@ use anyhow::Result;
 use gpui::*;
 use tracing::info;
 
+mod app_menu;
 mod assets;
 mod benchmark;
 mod native_backup;
@@ -191,6 +192,7 @@ fn main() -> Result<()> {
         cx.on_action(zoom_in);
         cx.on_action(zoom_out);
         cx.on_action(reset_zoom);
+        app_menu::register_menu_commands(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("ctrl-q", Quit, None),
@@ -207,31 +209,7 @@ fn main() -> Result<()> {
             KeyBinding::new("cmd-0", ResetZoom, None),
             KeyBinding::new("ctrl-0", ResetZoom, None),
         ]);
-        cx.set_menus(vec![
-            Menu {
-                name: "FastDB".into(),
-                items: vec![
-                    MenuItem::action("About FastDB", About),
-                    MenuItem::separator(),
-                    MenuItem::action("Check for Updates...", CheckForUpdates),
-                    MenuItem::separator(),
-                    MenuItem::os_submenu("Services", SystemMenuType::Services),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit FastDB", Quit),
-                ],
-            },
-            Menu {
-                name: "View".into(),
-                items: vec![
-                    MenuItem::action("Toggle Theme", ToggleTheme),
-                    MenuItem::action("Toggle Sidebar", ToggleSidebar),
-                    MenuItem::separator(),
-                    MenuItem::action("Zoom In (Editor)", ZoomIn),
-                    MenuItem::action("Zoom Out (Editor)", ZoomOut),
-                    MenuItem::action("Reset Zoom (Editor)", ResetZoom),
-                ],
-            },
-        ]);
+        cx.set_menus(app_menu::app_menus());
 
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
