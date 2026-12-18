@@ -13,6 +13,7 @@
 
 ## Decision Log
 - Defer the spill-file bound (user, 2026-12-18) → not posted: no ticket; recorded in the architecture plan's follow-ups bullet (Task 11) and the PR description.
+- Fail instead of writing NULL when a spilled page cannot be read back (whole-branch review, rounds 1-2, 2026-12-18; under the user's goal to fix every issue that needs no GUI) → `try_with_row` returns the read error; every export loop, the database-to-database transfer, the fetch-next copy and the grid-edit WHERE builder use it, and `with_row`/`get_cell` stay infallible for display. Recorded in the PR description.
 
 ## Scope Map
 Invariant: a row stored through any ingest path reads back with the same cells (SQL NULL distinct from empty bytes, bytes unchanged) on every page, active, cached or spilled, and every export writes the same bytes as before.
@@ -56,16 +57,16 @@ none: no persisted change. Spill files use `serialize_to_bytes`, which this plan
 
 ## Technical Defaults
 - Additive APIs instead of changing `append_row`'s signature — `append_row` has over a hundred call sites (tests, examples, `tab_state.rs`); a new slice entry point removes the hot-path collects without touching them.
-- `with_row` always calls its callback; an out-of-range or unreadable row shows every cell as `None` — exactly what the per-cell `with_cell`/`get_cell` loops write today (NULL), so no export output changes. Reporting unreadable pages is a separate defect (Risks).
+- `with_row` always calls its callback; an out-of-range or unreadable row shows every cell as `None`, for display callers (grid selection). Code that writes rows somewhere uses `try_with_row`, which returns the read error instead (Decision Log).
 - Allocation counting with a hand-written `GlobalAlloc` in an example — no dependency, and the export example already set the example pattern.
 - Measurements are taken in release mode, three runs each, reporting every run.
 
 ## Risks & Rollback
 - Capacity drift in `try_append_cells` would shift `heap_bytes` and eviction timing → Global Constraint on growth order; existing P2-05 tests in `pager.rs` keep running → revert the task's commit.
 - A borrowed cell outliving its page is a compile error (`RowCells<'a>` borrows the `Arc` held by `with_row`), not a runtime risk.
-- Pre-existing (not fixed here, report to the user): every export loop writes NULL for a row whose spilled page fails to read (`get_page(..).ok()?` in `get_cell`/`with_cell`, `pager.rs:280,290`), so a disk read error produces a silently wrong file. `with_row` keeps this behavior; fixing it changes export error behavior and belongs to `bugfix-strict`.
-- `with_row` holds a page `Arc` (not a lock) while its callback writes. When a full export (Task 7) reads the active page while the driver appends, `Arc::make_mut` copies that page (~64 KiB). This already happens with `with_cell`; one window per row replaces one per cell. Data stays correct.
-- `with_row`'s unreadable-page branch is not forced by a test (it needs a spill read fault); its output equals the tested out-of-range branch.
+- Pre-existing, fixed in the review rounds: every export loop, the database-to-database transfer, the fetch-next copy and the grid-edit WHERE builder wrote or matched NULL for a row whose spilled page failed to read (`get_page(..).ok()?` in `get_cell`/`with_cell`). They now use `try_with_row` and fail; tests break the spill file through mem-engine's `test-util` feature (dev-dependencies only).
+- `with_row` holds a page `Arc` (not a lock) while its callback writes. When a full export (Task 7) reads the active page while the driver appends, `Arc::make_mut` copies that page (~64 KiB). Before, the window covered one cell copy; it now covers the writer's IO for the row, so a copy is more likely under concurrent ingest (follow-up: measure or encode into a reused buffer). Data stays correct.
+- Unreadable-page branches of `with_row` and `try_with_row` are forced by tests that truncate the spill file (mem-engine `test-util` feature).
 - Rollback: each task is its own commit; reverting Tasks 4-9 individually leaves the additive APIs unused but harmless.
 
 ### Task 1: Measure ingest allocations before the change
@@ -1093,7 +1094,7 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 
 - [x] In the architecture plan, tick P2-01 and append: "Done in [pager row buffers](2026-12-18-pager-row-buffers.md): `append_cells`/`try_append_cells` write borrowed rows without temporary buffers; measurements in that plan. Driver cell decoding still allocates per cell (follow-up)."
 - [x] Replace the follow-ups bullet text after its bold label with: "Done for the grid selection text, the full-export path, JSON and Markdown/HTML exports, and row-wise page access in every export loop (`with_row`) in [pager row buffers](2026-12-18-pager-row-buffers.md). Deferred by the user (2026-12-18): bound the spill file's growth on disk." Tick it.
-- [x] No `docs/guide/` change: no user-visible behavior changes (state this in the final report).
+- [x] `docs/guide/navigator-and-tables.md` (export): an unreadable spilled page now fails the export (added in the review rounds); no other user-visible change.
 - [x] Run `cargo fmt --all --check`; expect no diff.
 - [x] Run `cargo clippy --workspace --all-targets -- -D warnings`; expect no warnings.
 - [x] Run `cargo test --workspace`; expect PASS. Live-provider tests skip without `FASTDB_TEST_*` (report them as skipped, not passed).
