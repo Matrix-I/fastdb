@@ -144,6 +144,151 @@ fn postgres_object_discovery_and_source_preserve_native_identity() {
     });
 }
 
+/// Runs `operation` while another session drops `{schema}.doomed(integer)`.
+/// The operation takes its REPEATABLE READ snapshot, then waits for the
+/// dropper's lock on `pg_proc`; the drop commits while it waits, so the
+/// snapshot still holds the `pg_proc` row while `pg_get_*` functions read the
+/// latest catalog, where the routine is gone. `survivor(integer)` is created
+/// after `doomed` and stays. The operation receives both routine OIDs.
+async fn race_routine_drop<T>(
+    tag: &str,
+    operation: impl AsyncFnOnce(&PostgresDriver, &str, u32, u32) -> anyhow::Result<T>,
+) -> Option<anyhow::Result<T>> {
+    use futures::FutureExt;
+    let mut config = config()?;
+    let schema = format!("fastdb_dropped_routine_{tag}_{}", std::process::id());
+    config.application_name = Some(schema.clone());
+    let mut fixture = tokio_postgres::Config::new();
+    fixture
+        .host(&config.host)
+        .port(config.port)
+        .user(&config.user)
+        .dbname(&config.database);
+    if let Some(password) = &config.password {
+        fixture.password(password);
+    }
+    let (mut client, connection) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.connect(tokio_postgres::NoTls),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let connection = tokio::spawn(connection);
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = '5s'; CREATE SCHEMA {schema}; \
+             CREATE FUNCTION {schema}.doomed(integer) RETURNS integer \
+             LANGUAGE sql AS 'SELECT 1'; \
+             CREATE FUNCTION {schema}.survivor(integer) RETURNS integer \
+             LANGUAGE sql AS 'SELECT 1'"
+        ))
+        .await
+        .unwrap();
+    let driver = PostgresDriver::new(config);
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let oid = async |name: &str| -> anyhow::Result<u32> {
+            let signature = format!("{schema}.{name}(integer)");
+            let row = client
+                .query_one("SELECT to_regprocedure($1)::oid", &[&signature])
+                .await?;
+            Ok(row.get(0))
+        };
+        let doomed = oid("doomed").await?;
+        let survivor = oid("survivor").await?;
+        let dropper = client.transaction().await?;
+        dropper
+            .batch_execute(&format!(
+                "LOCK TABLE pg_catalog.pg_proc IN ACCESS EXCLUSIVE MODE; \
+                 DROP FUNCTION {schema}.doomed(integer)"
+            ))
+            .await?;
+        let work = operation(&driver, &schema, doomed, survivor);
+        let release = async {
+            wait_for_search_lock(&dropper, &schema, true).await?;
+            dropper.commit().await?;
+            anyhow::Ok(())
+        };
+        let (work, release) = tokio::join!(work, release);
+        release?;
+        anyhow::Ok(work)
+    })
+    .catch_unwind()
+    .await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(client);
+    connection.await.unwrap().unwrap();
+    match outcome {
+        Ok(work) => Some(work.unwrap()),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// A routine dropped after the listing's snapshot is skipped, and the page
+/// still returns the routines around it.
+#[test]
+fn postgres_routine_listing_survives_a_concurrently_dropped_routine() {
+    use db_wire::objects::ObjectKind;
+    db_wire::get_runtime().block_on(async {
+        let Some(outcome) =
+            race_routine_drop("listing", async |driver, schema, doomed, survivor| {
+                let page = driver
+                    .list_objects(ObjectKind::Routine, doomed.min(survivor) - 1)
+                    .await?
+                    .unwrap();
+                Ok((page, schema.to_owned(), doomed, survivor))
+            })
+            .await
+        else {
+            return;
+        };
+        let (page, schema, doomed, survivor) = outcome.unwrap();
+        assert!(
+            page.objects.iter().all(|object| object.id != doomed),
+            "{:?}",
+            page.objects
+        );
+        assert!(
+            page.objects.iter().any(|object| object.id == survivor
+                && object.schema == schema
+                && object.name == "survivor"
+                && object.qualifier == "integer"),
+            "{:?}",
+            page.objects
+        );
+    });
+}
+
+/// Opening the source of a routine dropped after the snapshot reports the
+/// vanished object instead of panicking.
+#[test]
+fn postgres_routine_source_reports_a_concurrently_dropped_routine() {
+    use db_wire::objects::{ObjectKind, ObjectSummary};
+    db_wire::get_runtime().block_on(async {
+        let Some(outcome) = race_routine_drop("source", async |driver, schema, doomed, _| {
+            let object = ObjectSummary {
+                id: doomed,
+                schema: schema.into(),
+                name: "doomed".into(),
+                qualifier: "integer".into(),
+            };
+            Ok(driver.object_source(ObjectKind::Routine, &object).await)
+        })
+        .await
+        else {
+            return;
+        };
+        let error = outcome.unwrap().unwrap_err();
+        assert!(
+            error.to_string().contains("Object no longer exists"),
+            "{error:#}"
+        );
+    });
+}
+
 #[test]
 fn postgres_definition_search_preserves_schema_literals_and_overload_identity() {
     use db_wire::objects::{DEFINITION_SEARCH_LIMIT, DefinitionKind};
