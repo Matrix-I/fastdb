@@ -407,7 +407,7 @@ Release builds, same Mac, 2026-12-19: `cargo run --release -p sql-intel --exampl
 
 The per-row path re-measured after the change: 25.7, 25.0, 25.0 (2,000 × 5) and 241.7, 283.8, 262.1 (10,000 × 10), so the bulk load is about 3.7× faster at both sizes. Lookup latency (investigation, unchanged): p99 ≤ 0.17 ms at 10,000 × 10.
 
-Lookup latency (investigation, 2026-12-18; temporary release example over `SchemaCache`, `SqlCompleter::complete` timed for table-prefix, `schema.`, alias-column and all-table column prefixes, 1,000 calls each; example removed afterwards):
+Lookup latency (investigation, 2026-12-18; temporary probe of `get_completions`, 500 calls per query (table-prefix, alias-column and all-table column prefixes); probe removed afterwards):
 - 2,000 × 5: worst p99 0.050 ms (a column search across all tables).
 - 10,000 × 10: worst p99 0.168 ms, max 0.218 ms; table-prefix p99 0.038 ms; alias column p99 0.006 ms.
 - Lock wait: refresh and lookup both run on the UI thread, so they cannot overlap; `replace_all` holds the lock for the whole reload (~72 ms at 10,000 × 10), still on the UI thread.
