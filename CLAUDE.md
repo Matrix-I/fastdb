@@ -43,7 +43,7 @@ CI configuration lives in `ci/` and `.github/workflows/`. Live provider tests (`
 
 ## User preferences
 
-- Do not use Computer Use or request Computer Use permissions. The user verifies the GUI manually. Complete automated checks and report manual GUI acceptance as pending.
+- Computer Use is allowed for GUI checks and comparisons against other apps (for example DBeaver). Use the background `app_*` tools and request access only for the apps the task needs (FastDB, plus the reference app when comparing). Never enter credentials or touch real connection data, and release the apps when done. Still report acceptance steps you could not observe as pending.
 - Clean up temporary debug/build artifacts after verification to avoid SSD growth. Keep the current runnable binary and reusable build dependencies.
 
 ## Implementing
