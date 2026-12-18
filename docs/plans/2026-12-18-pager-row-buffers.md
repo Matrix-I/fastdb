@@ -13,7 +13,7 @@
 
 ## Decision Log
 - Defer the spill-file bound (user, 2026-12-18) → not posted: no ticket; recorded in the architecture plan's follow-ups bullet (Task 11) and the PR description.
-- Fail instead of writing NULL when a spilled page cannot be read back (whole-branch review, rounds 1-2, 2026-12-18; under the user's goal to fix every issue that needs no GUI) → `try_with_row` returns the read error; every export loop, the database-to-database transfer, the fetch-next copy and the grid-edit WHERE builder use it, and `with_row`/`get_cell` stay infallible for display. Recorded in the PR description.
+- Fail instead of writing NULL when a spilled page cannot be read back (whole-branch review, rounds 1-2, 2026-12-18; under the user's goal to fix every issue that needs no GUI) → `try_with_row` returns the read error; every export loop, the database-to-database transfer, the fetch-next copy, the grid-edit WHERE builder and the grid clipboard copy use it, and `with_row`/`get_cell` stay infallible for display. Recorded in the PR description.
 
 ## Scope Map
 Invariant: a row stored through any ingest path reads back with the same cells (SQL NULL distinct from empty bytes, bytes unchanged) on every page, active, cached or spilled, and every export writes the same bytes as before.
@@ -29,7 +29,7 @@ Invariant: a row stored through any ingest path reads back with the same cells (
 | `app/src/workspace/export/markup.rs:41-62` (owned `get_cell` copies, per-cell lookups) | in (Task 9) |
 | Driver cell decoding (`postgres/mod.rs:883-886`, `mysql/mod.rs:410-413`, `sqlite/mod.rs:169-181`, `odbc.rs:433-458`) allocates a fresh `Vec<u8>` per cell | out (follow-up: reuse each `RowSink` cell buffer in the drivers; four drivers, each with its own decode path, outside the P2-01 files) |
 | `ui-grid/src/selection.rs:56-147` `to_tsv` / `to_csv` / `to_sql_insert` (no caller outside its own test; the app copies through `grid_clipboard.rs` and `resolve_cell`, on `with_cell` since #44) | in (Task 10) |
-| `app/src/workspace/tab_state.rs:674-676` fetch-next copy (`get_cell` + `append_row`) | out (unchanged: keeps calling the generic `append_row`, which now collects once instead of three times; listed as out in the #44 plan) |
+| `app/src/workspace/tab_state.rs:674-676` fetch-next copy (`get_cell` + `append_row`) | in (review round 2: `try_with_row` + `append_cells`, fails on an unreadable page) |
 | `mem-engine/src/spiller.rs` spill file growth on disk | out (user deferred it, 2026-12-18: today the file holds one LZ4 copy of each sealed page, is deleted on drop (`spiller.rs` `Drop`) and at startup (`app/src/main.rs:167-170`), and has no size limit) |
 | `QueryResultPager::get_cell` / `with_cell` callers (grid, search, edit, plan views) | out (unchanged: both functions keep their code) |
 
@@ -43,6 +43,11 @@ Invariant: a row stored through any ingest path reads back with the same cells (
 | `drain_rows` (private) | `run_full_export` | same bytes | unchanged (Task 7 test) |
 | `GridSelection::to_tsv` / `to_csv` / `to_sql_insert` | own test only | same text | unchanged (Task 10 test) |
 | `write_json`, `Markup::write` (private to `app` export) | `write_export` | same bytes | unchanged (Tasks 8, 9 tests) |
+| `QueryResultPager::try_with_row` (new, review round 1) | every export loop, `transfer/import.rs` `drain_stream_rows`, `tab_state.rs` fetch-next copy, `sql.rs` `where_clause`, `grid_clipboard.rs` copy | an unreadable spilled page is an error, not NULL cells | changed (failing-page tests per caller, through mem-engine's `test-util` feature) |
+| `db-wire/src/sql.rs` `where_clause` (grid-edit UPDATE/DELETE) | `plan_sql` | an unreadable row fails statement generation instead of emitting `col IS NULL` predicates | changed (`sql.rs` test) |
+| `transfer/import.rs` `drain_stream_rows` (DB-to-DB transfer) | transfer runner | an unreadable source page fails the transfer; atomic transfers commit nothing | changed (`import.rs` test) |
+| `app/src/workspace/grid_clipboard.rs` selection copy | Copy TSV / CSV / SQL INSERT | an unreadable fetched row fails the copy; the clipboard is unchanged | changed (review fix 3, user-approved extra round) |
+| mem-engine feature `test-util` | `[dev-dependencies]` of db-wire and fastdb-app | exposes `break_spill_file_for_test`; normal builds do not enable it | new |
 
 ## Existing Data & States
 none: no persisted change. Spill files use `serialize_to_bytes`, which this plan does not touch, and the row encoding inside the payload stays byte-identical (Task 2 golden test).
@@ -1093,8 +1098,8 @@ fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
 `RED: n/a — no executable behavior, checked by the full suite and a diff review.`
 
 - [x] In the architecture plan, tick P2-01 and append: "Done in [pager row buffers](2026-12-18-pager-row-buffers.md): `append_cells`/`try_append_cells` write borrowed rows without temporary buffers; measurements in that plan. Driver cell decoding still allocates per cell (follow-up)."
-- [x] Replace the follow-ups bullet text after its bold label with: "Done for the grid selection text, the full-export path, JSON and Markdown/HTML exports, and row-wise page access in every export loop (`with_row`) in [pager row buffers](2026-12-18-pager-row-buffers.md). Deferred by the user (2026-12-18): bound the spill file's growth on disk." Tick it.
-- [x] `docs/guide/navigator-and-tables.md` (export): an unreadable spilled page now fails the export (added in the review rounds); no other user-visible change.
+- [x] Replace the follow-ups bullet text after its bold label with: "Done for the grid selection text, the full-export path, JSON and Markdown/HTML exports, and row-wise page access in every export loop (`with_row`; exports use `try_with_row` and fail on an unreadable spilled page) in [pager row buffers](2026-12-18-pager-row-buffers.md). Deferred by the user (2026-12-18): bound the spill file's growth on disk." and tick it.
+- [x] `docs/guide/navigator-and-tables.md`: an "Unreadable spilled rows" bullet (added in the review rounds) covers exports, Transfer to table, fetch-more, grid Save and selection copy; no other user-visible change.
 - [x] Run `cargo fmt --all --check`; expect no diff.
 - [x] Run `cargo clippy --workspace --all-targets -- -D warnings`; expect no warnings.
 - [x] Run `cargo test --workspace`; expect PASS. Live-provider tests skip without `FASTDB_TEST_*` (report them as skipped, not passed).
