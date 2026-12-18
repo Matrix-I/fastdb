@@ -545,30 +545,18 @@ impl Workspace {
         }
     }
     fn apply_schema_metadata_for(&mut self, connection_id: &str, metadata: SchemaMetadata) {
-        let _ = self.connections.session(connection_id).schema_cache.clear();
-        for t in &metadata.tables {
-            let _ = self
-                .connections
-                .session(connection_id)
-                .schema_cache
-                .add_table(&t.schema, &t.name, &t.table_type);
+        if let Err(error) = load_schema_cache(
+            &self.connections.session(connection_id).schema_cache,
+            &metadata.tables,
+            &metadata.columns,
+        ) {
+            tracing::warn!(
+                "Keeping the previous autocomplete schema; reloading it failed: {error:#}"
+            );
         }
 
         let mut col_map = HashMap::new();
         for (schema, table, cols) in metadata.columns {
-            for c in &cols {
-                let _ = self
-                    .connections
-                    .session(connection_id)
-                    .schema_cache
-                    .add_column(
-                        &schema,
-                        &table,
-                        &c.name,
-                        c.data_type.display_name(),
-                        c.is_primary_key,
-                    );
-            }
             col_map.insert((schema, table), cols);
         }
         self.connections.session_mut(connection_id).table_columns = Arc::new(col_map);
@@ -899,6 +887,30 @@ fn disconnect_tabs_for_connection(tabs: &mut [TabState], conn_id: &str) {
     }
 }
 
+/// Replaces the autocomplete cache with these tables and columns in one transaction
+fn load_schema_cache(
+    cache: &sql_intel::SchemaCache,
+    tables: &[db_wire::TableSummary],
+    columns: &[(String, String, Vec<ColumnMeta>)],
+) -> anyhow::Result<()> {
+    cache.replace_all(
+        tables.iter().map(|t| sql_intel::CachedTable {
+            schema: &t.schema,
+            table: &t.name,
+            table_type: &t.table_type,
+        }),
+        columns.iter().flat_map(|(schema, table, cols)| {
+            cols.iter().map(move |c| sql_intel::CachedColumn {
+                schema,
+                table,
+                column: &c.name,
+                data_type: c.data_type.display_name(),
+                is_pk: c.is_primary_key,
+            })
+        }),
+    )
+}
+
 #[cfg(test)]
 mod metadata_tests {
     use super::fetch_schema_metadata;
@@ -987,5 +999,39 @@ mod metadata_tests {
             "dirty matching tab keeps its guard banner"
         );
         assert!(tabs[2].current_result.last_error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod schema_cache_load_tests {
+    // Explicit imports: a glob would also bring the gpui `test` macro in scope, which
+    // shadows the built-in `#[test]` and recurses
+    use super::{ColumnMeta, load_schema_cache};
+
+    #[test]
+    fn loads_every_table_and_column_and_replaces_the_previous_schema() {
+        let cache = sql_intel::SchemaCache::new().unwrap();
+        cache.add_table("public", "stale", "BASE TABLE").unwrap();
+        let tables = vec![db_wire::TableSummary {
+            schema: "sales".into(),
+            name: "orders".into(),
+            table_type: "BASE TABLE".into(),
+            estimated_rows: None,
+        }];
+        let mut id = ColumnMeta::new("id", db_wire::DataType::Int4);
+        id.is_primary_key = true;
+        let columns = vec![(
+            "sales".to_string(),
+            "orders".to_string(),
+            vec![id, ColumnMeta::new("total", db_wire::DataType::Numeric)],
+        )];
+
+        load_schema_cache(&cache, &tables, &columns).unwrap();
+
+        assert_eq!(cache.search_tables("").unwrap(), vec!["orders"]);
+        assert_eq!(
+            cache.search_columns("orders", "").unwrap(),
+            vec!["id", "total"]
+        );
     }
 }
