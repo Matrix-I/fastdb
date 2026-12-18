@@ -152,8 +152,10 @@ impl Workspace {
             .get(self.active_tab)
             .and_then(|t| t.current_result.grid.editing_cell.as_ref())
             .is_some_and(|e| (e.row, e.col) != (row, col))
+            && !self.commit_cell_edit()
         {
-            self.commit_cell_edit();
+            cx.notify();
+            return;
         }
         self.navigator_filter.field_focused = false;
         self.navigator_filter.menu_open = false;

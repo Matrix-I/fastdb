@@ -474,7 +474,9 @@ impl Workspace {
     /// Gives the keyboard to the active script tab's editor (`true`) or to its result grid
     pub(super) fn focus_script_editor(&mut self, focused: bool) {
         if focused {
-            self.commit_cell_edit();
+            if !self.commit_cell_edit() {
+                return;
+            }
             self.blur_fetch_size();
             self.input.is_filter_focused = false;
             self.input.cursor_visible = true;

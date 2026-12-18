@@ -230,8 +230,9 @@ impl Workspace {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if cell.is_some() {
-            self.commit_cell_edit();
+        if cell.is_some() && !self.commit_cell_edit() {
+            cx.notify();
+            return;
         }
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
