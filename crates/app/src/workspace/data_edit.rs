@@ -23,6 +23,70 @@ fn validate_duplicate_range(first: u64, last: u64, columns: usize) -> Result<(),
     Ok(())
 }
 
+/// Original bytes of a fetched cell. Unlike `QueryResultPager::get_cell`, a page that cannot
+/// be read back is an error: an edit must never take an unreadable original for NULL or "".
+fn read_original_cell(
+    pager: &db_wire::QueryResultPager,
+    row: u64,
+    col: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    pager
+        .try_with_row(row, |cells| cells.cell(col).map(<[u8]>::to_vec))
+        .map_err(|error| format!("Cannot read original cell: {error:#}"))
+}
+
+/// Text the cell editor opens with: the staged value if any, else the original. Fails when
+/// the original sits on a page that cannot be read, so the editor does not open on "".
+fn editor_seed(grid: &VirtualDataGrid, row: u64, col: usize) -> Result<String, String> {
+    let Some(pager) = grid.pager.as_ref() else {
+        return Ok(String::new());
+    };
+    if let RowRef::Fetched(fetched) = grid.changeset.resolve_row(row)
+        && grid.changeset.edited_value(fetched, col).is_none()
+    {
+        let original = read_original_cell(pager, fetched, col)?;
+        return Ok(original
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default());
+    }
+    Ok(grid.cell_value(row, col).unwrap_or_default())
+}
+
+/// Stages the editor's text for its cell as one undo step. Nothing is staged when the
+/// original of a fetched cell cannot be read, since it is recorded for the Save `WHERE`.
+fn stage_cell_text(
+    grid: &mut VirtualDataGrid,
+    pager: &db_wire::QueryResultPager,
+    edit: CellEdit,
+) -> Result<(), String> {
+    let unchanged_text = grid.cell_value(edit.row, edit.col).as_deref() == Some(edit.text.as_str());
+    match grid.changeset.resolve_row(edit.row) {
+        RowRef::New(i) => grid.stage(|changeset| {
+            if let Some(row) = changeset.inserted_rows.get_mut(i)
+                && let Some(cell) = row.values.get_mut(edit.col)
+            {
+                row.explicit_nulls.remove(&edit.col);
+                *cell = Some(edit.text);
+            }
+        }),
+        RowRef::Fetched(row) => {
+            let original = read_original_cell(pager, row, edit.col)?;
+            let unchanged = original
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b) == edit.text.as_str())
+                .unwrap_or(false);
+            grid.stage(|changeset| {
+                if unchanged {
+                    changeset.revert_cell(row, edit.col);
+                } else if !unchanged_text {
+                    changeset.set_cell(row, edit.col, original, Some(edit.text));
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Drops the "Save or Cancel ..." departure-guard banner once nothing is staged,
 /// so it does not outlive the draft it was warning about.
 pub(super) fn clear_pending_edit_guard_error(tab: &mut TabState) {
@@ -149,11 +213,13 @@ impl Workspace {
         {
             tab.leave_record_view();
         }
-        let text = tab
-            .current_result
-            .grid
-            .cell_value(row, col)
-            .unwrap_or_default();
+        let text = match editor_seed(&tab.current_result.grid, row, col) {
+            Ok(text) => text,
+            Err(message) => {
+                tab.current_result.last_error = Some(message);
+                return;
+            }
+        };
         tab.current_result.grid.selection = ui_grid::GridSelection::single(row, col);
         tab.current_result.grid.editing_cell = Some(CellEdit {
             row,
@@ -193,12 +259,6 @@ impl Workspace {
         let Some(pager) = tab.current_result.grid.pager.clone() else {
             return;
         };
-        let unchanged_text = tab
-            .current_result
-            .grid
-            .cell_value(edit.row, edit.col)
-            .as_deref()
-            == Some(edit.text.as_str());
         let record_view = tab
             .record_view
             .as_mut()
@@ -206,36 +266,13 @@ impl Workspace {
         let record_value = record_view
             .as_ref()
             .map(|_| super::record_view::preview(edit.text.as_bytes()));
-        tab.current_result
-            .grid
-            .stage(|changeset| match changeset.resolve_row(edit.row) {
-                RowRef::New(i) => {
-                    if let Some(row) = changeset.inserted_rows.get_mut(i)
-                        && let Some(cell) = row.values.get_mut(edit.col)
-                    {
-                        row.explicit_nulls.remove(&edit.col);
-                        *cell = Some(edit.text);
-                    }
-                }
-                RowRef::Fetched(row) => {
-                    let original = pager.get_cell(row, edit.col);
-                    let unchanged = original
-                        .as_deref()
-                        .map(|b| String::from_utf8_lossy(b) == edit.text.as_str())
-                        .unwrap_or(false);
-                    if unchanged {
-                        changeset.revert_cell(row, edit.col);
-                    } else if !unchanged_text {
-                        changeset.set_cell(row, edit.col, original, Some(edit.text));
-                    }
-                }
-            });
+        let col = edit.col;
+        if let Err(message) = stage_cell_text(&mut tab.current_result.grid, &pager, edit) {
+            tab.current_result.last_error = Some(message);
+            return;
+        }
         if let Some((view, value)) = record_view.zip(record_value) {
-            view.update_compact_cell(
-                edit.col,
-                value,
-                tab.current_result.grid.changeset_revision(),
-            );
+            view.update_compact_cell(col, value, tab.current_result.grid.changeset_revision());
         }
     }
 
@@ -871,7 +908,10 @@ impl Workspace {
 
 #[cfg(test)]
 mod value_tests {
-    use super::{clear_pending_edit_guard_error, duplicate_cell, validate_duplicate_range};
+    use super::{
+        CellEdit, clear_pending_edit_guard_error, duplicate_cell, editor_seed, stage_cell_text,
+        validate_duplicate_range,
+    };
     use crate::workspace::TabState;
     use db_wire::{DatabaseDriver, DbDriverKind, SqliteDriver};
     use ui_core::theme::Theme;
@@ -1001,5 +1041,99 @@ mod value_tests {
         tab.step_pending_edits(false);
         assert!(!tab.current_result.grid.changeset.is_dirty());
         assert_eq!(tab.current_result.last_error, None);
+    }
+
+    /// Builds a result whose page 0 is spilled and then made unreadable.
+    fn grid_with_unreadable_first_page() -> VirtualDataGrid {
+        use db_wire::{ColumnMeta, DataType, QueryResultPager};
+        let pager = std::sync::Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("val", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        for row in 0..400u32 {
+            pager
+                .append_row([Some(format!("r{row:04}{}", "x".repeat(1000)).into_bytes())])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        assert!(pager.try_with_row(0, |_| ()).is_err());
+        VirtualDataGrid::new(Some(pager), Theme::dark())
+    }
+
+    #[test]
+    fn editing_a_cell_on_an_unreadable_page_must_not_seed_or_stage_an_empty_original() {
+        let mut grid = grid_with_unreadable_first_page();
+        let pager = grid.pager.clone().unwrap();
+        let seed = editor_seed(&grid, 0, 0).expect_err("the editor must not open on \"\"");
+        assert!(seed.starts_with("Cannot read original cell"), "{seed}");
+        // Enter on an editor that was opened with the display text of the cell
+        let edit = CellEdit {
+            row: 0,
+            col: 0,
+            text: String::new(),
+            caret: 0,
+            anchor: None,
+        };
+        let error = stage_cell_text(&mut grid, &pager, edit).expect_err("nothing may be staged");
+        assert!(error.starts_with("Cannot read original cell"), "{error}");
+        assert!(
+            !grid.changeset.is_dirty(),
+            "a no-op edit staged an overwrite with a NULL original"
+        );
+    }
+
+    #[test]
+    fn staged_edits_and_inserted_rows_do_not_need_the_unreadable_page() {
+        let mut grid = grid_with_unreadable_first_page();
+        let pager = grid.pager.clone().unwrap();
+        grid.stage(|changes| {
+            changes.set_cell(0, 0, Some(b"orig".to_vec()), Some("staged".into()));
+            changes.insert_row_at(400, vec![None]);
+        });
+        let new_row = grid.row_count() - 1;
+        // The staged value is the seed; no page read happens for it or for the new row
+        assert_eq!(editor_seed(&grid, 0, 0).as_deref(), Ok("staged"));
+        assert_eq!(editor_seed(&grid, new_row, 0).as_deref(), Ok(""));
+        let edit = CellEdit {
+            row: new_row,
+            col: 0,
+            text: "typed".into(),
+            caret: 0,
+            anchor: None,
+        };
+        stage_cell_text(&mut grid, &pager, edit).unwrap();
+        assert_eq!(grid.cell_value(new_row, 0).as_deref(), Some("typed"));
+    }
+
+    #[test]
+    fn editing_a_readable_cell_seeds_and_stages_as_before() {
+        let mut grid = grid_with_readable_pager();
+        let pager = grid.pager.clone().unwrap();
+        assert_eq!(editor_seed(&grid, 1, 0).as_deref(), Ok("b"));
+        let edit = |text: &str| CellEdit {
+            row: 1,
+            col: 0,
+            text: text.into(),
+            caret: 0,
+            anchor: None,
+        };
+        stage_cell_text(&mut grid, &pager, edit("b")).unwrap();
+        assert!(!grid.changeset.is_dirty());
+        stage_cell_text(&mut grid, &pager, edit("changed")).unwrap();
+        assert_eq!(grid.cell_value(1, 0).as_deref(), Some("changed"));
+        stage_cell_text(&mut grid, &pager, edit("b")).unwrap();
+        assert!(!grid.changeset.is_dirty());
+    }
+
+    fn grid_with_readable_pager() -> VirtualDataGrid {
+        use db_wire::{ColumnMeta, DataType, QueryResultPager};
+        let pager = std::sync::Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("val", DataType::Text)]).unwrap(),
+        );
+        for value in ["a", "b"] {
+            pager.append_row([Some(value.as_bytes().to_vec())]).unwrap();
+        }
+        VirtualDataGrid::new(Some(pager), Theme::dark())
     }
 }
