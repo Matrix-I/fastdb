@@ -90,6 +90,7 @@
 | In-place grid cell edit (`grid.editing_cell` on the Data sub-tab, as `keyboard.rs:469-474` routes it) | Edit commands act in the cell. Every other command does nothing (without this, Cmd+Enter commits the cell, `keyboard.rs:697`) | Task 1 route tests; `menu_blocked` predicate; E2E step 13 |
 | Column-editor tab open (`tab.column_editor`): `handle_column_key` returns `true` for every key (`column_editor.rs:415-437`) and runs before Cmd+] and Cmd+Enter (`keyboard.rs:349-357`) | New SQL Script, Execute SQL Statement/Script and Format SQL replay into the column editor and do nothing, exactly like the real keys (intended: the same key path) | Task 1 route tests (Keystroke routes); E2E step 15 |
 | Typing in the result filter bar (filter suggestions open) or Value-panel format menu open | Not blocking: all menu commands act as their keys do (SQL Editor > Execute re-runs with the filter, like Enter in the bar) | `menu_blocked` predicate excludes them; E2E step 14 |
+| SQL editor completion popup open (`ui-editor/src/editor_view.rs:35`, `show_completions`) | Not blocking: the popup ignores Cmd keys (`editor_view.rs:284`), so menu commands act as their keys do (recorded after the execution review, round 1, finding 7) | none: same key path; GUI acceptance |
 | Persisted files (`connections.json`, preferences, session) | No format change | none: nothing persisted is added or read |
 
 ## Global Constraints
@@ -1354,3 +1355,4 @@ impl Workspace {
   - m2 → the Help/Edit text is softened.
   - m3 → the visibility note is shortened.
 - Round 3 (reviewer, opus): Approved; its three Minor findings were applied (stale default references, `menu_command.rs` docs, column-editor Existing Data row).
+- Execution review (code-review-strict, reviewer opus), round 1: Needs fixes, 0 Critical, 1 Important, 7 Minor. The user approved fixing all of them. I1 (GPUI wiring could drift): `TabState::cell_edit_holds_keyboard` is now shared by `keyboard.rs` and `menu_blocked`, with a test, and the `workspace_commands!` macro now generates `command_for` and `register_menu_commands` from one table (3e3132b). m2–m5 (guide and ROADMAP wording, plus the non-run `last_error` shown as Error) are in 0c70dcf. m6 (long connection name truncates) and m8 (test placement) are in 3e3132b. m7 (completion popup) is now an Existing Data row.
