@@ -135,7 +135,7 @@
 - Consumes: `Workspace::handle_key_down(&mut self, &KeyDownEvent, &mut Context<Self>)` (`keyboard.rs:90`), `Workspace::open_new_connection_dialog(&mut self)` (`connections.rs:671`), `Workspace::cancel_running_query(&mut self, &mut Context<Self>)` (`query.rs:455`), `ui_editor::text_edit::TextCommand::from_key(&Keystroke, bool) -> Option<TextCommand>`
 - Produces: `pub enum MenuCommand { AddConnection, NewSqlScript, CloseTab, Cut, Copy, Paste, SelectAll, RunStatement, RunScript, FormatSql, CancelQuery }` (derives `Debug, Clone, Copy, PartialEq, Eq`); `pub(super) enum MenuRoute { Keystroke(&'static str), OpenConnectionDialog, CancelQuery, Ignore }`; `impl MenuCommand { #[cfg(test)] pub const ALL: [MenuCommand; 11]; pub(super) fn route(self, blocked: bool) -> MenuRoute }`; `impl Workspace { pub fn run_menu_command(&mut self, command: MenuCommand, cx: &mut Context<Self>); fn menu_blocked(&self, cx: &App) -> bool }`
 
-- [ ] **RED: write the failing tests.** Create `crates/app/src/workspace/menu_command.rs` with only this test module, and add `mod menu_command;` to `crates/app/src/workspace/mod.rs` after `mod keyboard;` (line 44):
+- [x] **RED: write the failing tests.** Create `crates/app/src/workspace/menu_command.rs` with only this test module, and add `mod menu_command;` to `crates/app/src/workspace/mod.rs` after `mod keyboard;` (line 44):
 
 ```rust
 #[cfg(test)]
@@ -231,8 +231,8 @@ mod tests {
 }
 ```
 
-- [ ] **Run, expect FAIL:** `cargo test -p fastdb-app menu_command` fails to compile with `cannot find type MenuCommand` / `MenuRoute` in `super` (the types do not exist yet).
-- [ ] **GREEN: implement.** Put this above the test module in `crates/app/src/workspace/menu_command.rs`:
+- [x] **Run, expect FAIL:** `cargo test -p fastdb-app menu_command` fails to compile with `cannot find type MenuCommand` / `MenuRoute` in `super` (the types do not exist yet).
+- [x] **GREEN: implement.** Put this above the test module in `crates/app/src/workspace/menu_command.rs`:
 
 ```rust
 //! Application-menu commands. A command that already has a keyboard shortcut replays that
@@ -379,8 +379,8 @@ impl Workspace {
 
 Add `pub use menu_command::MenuCommand;` to the re-export block in `crates/app/src/workspace/mod.rs` (after `pub use filter_suggest::FilterSuggest;`, line 109).
 
-- [ ] **Run, expect PASS:** `cargo test -p fastdb-app menu_command`: 6 tests pass. `cargo build -p fastdb-app` warns that `run_menu_command` and `menu_blocked` are never used (`ALL` is `#[cfg(test)]`, as the project does for test-only items at `workspace/mod.rs:117-118`). That warning is expected until Task 2 wires them, so run the clippy `-D warnings` gate at the end of Task 2, not here. Run `cargo fmt --all`.
-- [ ] **Ready to commit:** `crates/app/src/workspace/menu_command.rs crates/app/src/workspace/mod.rs` — "feat(app): route menu commands through the workspace key router"
+- [x] **Run, expect PASS:** `cargo test -p fastdb-app menu_command`: 6 tests pass. `cargo build -p fastdb-app` warns that `run_menu_command` and `menu_blocked` are never used (`ALL` is `#[cfg(test)]`, as the project does for test-only items at `workspace/mod.rs:117-118`). That warning is expected until Task 2 wires them, so run the clippy `-D warnings` gate at the end of Task 2, not here. Run `cargo fmt --all`.
+- [x] **Ready to commit:** `crates/app/src/workspace/menu_command.rs crates/app/src/workspace/mod.rs` — "feat(app): route menu commands through the workspace key router" — committed 24fe4e7
 
 ### Task 2: Build the application menu bar
 **Type:** feature · **Test level:** unit (menu structure, action→command mapping), end-to-end (handler registration; Task 5)
@@ -393,7 +393,7 @@ Add `pub use menu_command::MenuCommand;` to the re-export block in `crates/app/s
 - Consumes: `MenuCommand` (incl. the test-only `MenuCommand::ALL`), `Workspace::run_menu_command` (Task 1); existing actions `About, CheckForUpdates, Quit, ToggleTheme, ToggleSidebar, ZoomIn, ZoomOut, ResetZoom, RunQuery, CancelQuery, CloseTab` (`actions.rs`)
 - Produces: actions `AddConnection, NewSqlScript, CutSelection, CopySelection, PasteClipboard, SelectAllText, RunScript, FormatSql`; `pub fn app_menus() -> Vec<Menu>`; `fn command_for(action: &dyn Action) -> Option<MenuCommand>`; `pub fn register_menu_commands(cx: &mut App)`
 
-- [ ] **RED: write the failing tests.** Create `crates/app/src/app_menu.rs` with only this test module, and add `mod app_menu;` to `crates/app/src/main.rs` before `mod assets;` (line 5):
+- [x] **RED: write the failing tests.** Create `crates/app/src/app_menu.rs` with only this test module, and add `mod app_menu;` to `crates/app/src/main.rs` before `mod assets;` (line 5):
 
 ```rust
 #[cfg(test)]
@@ -534,8 +534,8 @@ mod tests {
 }
 ```
 
-- [ ] **Run, expect FAIL:** `cargo test -p fastdb-app app_menu` fails to compile: `cannot find function app_menus` / `command_for` and the unresolved imports `AddConnection`, `NewSqlScript`, `CutSelection`, `CopySelection`, `PasteClipboard`, `SelectAllText`, `RunScript`, `FormatSql` in `ui_core::actions`.
-- [ ] **GREEN: implement.** In `crates/ui-core/src/actions.rs`, extend the list so it reads:
+- [x] **Run, expect FAIL:** `cargo test -p fastdb-app app_menu` fails to compile: `cannot find function app_menus` / `command_for` and the unresolved imports `AddConnection`, `NewSqlScript`, `CutSelection`, `CopySelection`, `PasteClipboard`, `SelectAllText`, `RunScript`, `FormatSql` in `ui_core::actions`.
+- [x] **GREEN: implement.** In `crates/ui-core/src/actions.rs`, extend the list so it reads:
 
 ```rust
 use gpui::actions;
@@ -724,9 +724,9 @@ In `crates/app/src/main.rs`, insert `app_menu::register_menu_commands(cx);` righ
 ```
 
 Leave the existing `bind_keys` list (lines 194-209) and the free-function handlers unchanged.
-- [ ] **Run, expect PASS:** `cargo test -p fastdb-app app_menu`: 5 tests pass. `cargo test -p fastdb-app menu_command`: still 6 pass. `cargo test -p ui-core` passes. `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` is clean: the Task 1 dead-code warnings are gone, and `ALL` is compiled only for tests.
-- [ ] **Wiring check (cannot be unit-tested):** the mapping is tested (`command_for`), but whether each `on_command::<A>` line is registered on the `App` needs a live GPUI `App`. The crate does not enable GPUI's `test-support` feature, and enabling it is a dependency change that needs the user's approval. Task 5 E2E steps 2–8 click every entry.
-- [ ] **Ready to commit:** `crates/ui-core/src/actions.rs crates/app/src/app_menu.rs crates/app/src/main.rs` — "feat(app): add File, Edit, SQL Editor, Window and Help menus"
+- [x] **Run, expect PASS:** `cargo test -p fastdb-app app_menu`: 5 tests pass. `cargo test -p fastdb-app menu_command`: still 6 pass. `cargo test -p ui-core` passes. `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` is clean: the Task 1 dead-code warnings are gone, and `ALL` is compiled only for tests.
+- [x] **Wiring check (cannot be unit-tested):** the mapping is tested (`command_for`), but whether each `on_command::<A>` line is registered on the `App` needs a live GPUI `App`. The crate does not enable GPUI's `test-support` feature, and enabling it is a dependency change that needs the user's approval. Task 5 E2E steps 2–8 click every entry.
+- [x] **Ready to commit:** `crates/ui-core/src/actions.rs crates/app/src/app_menu.rs crates/app/src/main.rs` — "feat(app): add File, Edit, SQL Editor, Window and Help menus" — committed aa5a555
 
 ### Task 3: Compute the status bar text
 **Type:** feature · **Test level:** unit
@@ -739,7 +739,7 @@ Leave the existing `bind_keys` list (lines 194-209) and the free-function handle
 - Consumes: `TabState::loaded_rows(&self) -> u64` (`tab_state.rs:497`), `ResultState::{last_error, execution_time_ms, affected_rows}` (`tab_state.rs:81-83`), `FetchState::has_more` (`tab_state.rs:124`), `group_thousands(u64) -> String` (`tab_state.rs:205`), `transaction_mode_label(bool) -> &'static str` (`transaction_menu.rs:32`), `OperationKind` (`operations.rs:5`)
 - Produces: `pub(super) const STATUS_BAR_HEIGHT: f32`; `pub(super) enum RowCount { Returned { rows: u64, more: bool }, Affected(u64), Unknown }`; `pub(super) enum ResultSummary { Idle, Running { rows: u64 }, Done { rows: RowCount, elapsed_ms: u64 }, Failed(String) }`; `pub(super) fn owns_result_run(active: Option<(u64, OperationKind)>, tab_id: u64) -> bool`; `pub(super) fn tab_result_summary(tab: &TabState, running: bool) -> ResultSummary`; `pub(super) struct StatusBarText { pub connection: String, pub transaction: Option<String>, pub result: String, pub result_is_error: bool }`; `pub(super) fn status_bar_text(connection: &str, manual_transactions: Option<bool>, result: &ResultSummary) -> StatusBarText`
 
-- [ ] **RED: write the failing tests.** Create `crates/app/src/workspace/status_bar.rs` with only this test module, and add `mod status_bar;` to `crates/app/src/workspace/mod.rs` after `mod staged_cell;`:
+- [x] **RED: write the failing tests.** Create `crates/app/src/workspace/status_bar.rs` with only this test module, and add `mod status_bar;` to `crates/app/src/workspace/mod.rs` after `mod staged_cell;`:
 
 ```rust
 #[cfg(test)]
@@ -992,8 +992,8 @@ mod tests {
 }
 ```
 
-- [ ] **Run, expect FAIL:** `cargo test -p fastdb-app status_bar` fails to compile: `cannot find type ResultSummary` / `RowCount` and the functions `status_bar_text` / `tab_result_summary` / `owns_result_run` in `super`.
-- [ ] **GREEN: implement.** In `crates/app/src/workspace/transaction_menu.rs:32` change `fn transaction_mode_label(manual: bool) -> &'static str {` to `pub(super) fn transaction_mode_label(manual: bool) -> &'static str {`. Put this above the test module in `crates/app/src/workspace/status_bar.rs`:
+- [x] **Run, expect FAIL:** `cargo test -p fastdb-app status_bar` fails to compile: `cannot find type ResultSummary` / `RowCount` and the functions `status_bar_text` / `tab_result_summary` / `owns_result_run` in `super`.
+- [x] **GREEN: implement.** In `crates/app/src/workspace/transaction_menu.rs:32` change `fn transaction_mode_label(manual: bool) -> &'static str {` to `pub(super) fn transaction_mode_label(manual: bool) -> &'static str {`. Put this above the test module in `crates/app/src/workspace/status_bar.rs`:
 
 ```rust
 //! Bottom status bar: active connection, transaction mode and the active tab's last
@@ -1121,8 +1121,8 @@ fn elapsed_text(elapsed_ms: u64) -> String {
 
 The test path `crate::workspace::operations::OperationKind` resolves because `tests` is a descendant of `workspace` and `OperationKind` is `pub(super)` (`operations.rs:5`).
 
-- [ ] **Run, expect PASS:** `cargo test -p fastdb-app status_bar`: 12 tests pass. `cargo test -p fastdb-app transaction_menu` still passes. `cargo build -p fastdb-app` warns that the new status bar items are unused outside tests. That warning is expected until Task 4, so run the clippy `-D warnings` gate at the end of Task 4. Run `cargo fmt --all`.
-- [ ] **Ready to commit:** `crates/app/src/workspace/status_bar.rs crates/app/src/workspace/mod.rs crates/app/src/workspace/transaction_menu.rs` — "feat(app): summarize connection, transaction mode and last result for a status bar"
+- [x] **Run, expect PASS:** `cargo test -p fastdb-app status_bar`: 12 tests pass. `cargo test -p fastdb-app transaction_menu` still passes. `cargo build -p fastdb-app` warns that the new status bar items are unused outside tests. That warning is expected until Task 4, so run the clippy `-D warnings` gate at the end of Task 4. Run `cargo fmt --all`.
+- [x] **Ready to commit:** `crates/app/src/workspace/status_bar.rs crates/app/src/workspace/mod.rs crates/app/src/workspace/transaction_menu.rs` — "feat(app): summarize connection, transaction mode and last result for a status bar" — committed d4e4e17
 
 ### Task 4: Show the status bar under the workspace
 **Type:** feature · **Test level:** unit (grid height), end-to-end (pane wiring; Task 5)
@@ -1137,7 +1137,7 @@ The test path `crate::workspace::operations::OperationKind` resolves because `te
 - Consumes: Task 3 functions (`owns_result_run`, `tab_result_summary`, `status_bar_text`, `STATUS_BAR_HEIGHT`); `Workspace::header_connection_name(&self) -> String` (`top_bar.rs:233`); `Operations::active(&self) -> Option<&Operation>` (`operations.rs:31`) with `Operation { tab_id, kind, .. }`
 - Produces: `impl Workspace { fn status_bar_state(&self) -> StatusBarText; pub(super) fn render_status_bar(&self) -> gpui::Stateful<gpui::Div> }`; `Panes::status_bar(&self) -> AnyView`; `Panes::notify_status_bar(&self, cx: &mut App)`; `pub(super) fn grid_viewport_height(window_height: f32) -> f32` in `data_panel.rs`
 
-- [ ] **RED: write the failing test.** In `crates/app/src/workspace/data_panel.rs`, add to the existing `mod tests` (line 611):
+- [x] **RED: write the failing test.** In `crates/app/src/workspace/data_panel.rs`, add to the existing `mod tests` (line 611):
 
 ```rust
     #[test]
@@ -1148,8 +1148,8 @@ The test path `crate::workspace::operations::OperationKind` resolves because `te
     }
 ```
 
-- [ ] **Run, expect FAIL:** `cargo test -p fastdb-app grid_viewport_leaves_room` fails to compile: `cannot find function grid_viewport_height in super`.
-- [ ] **GREEN: implement.**
+- [x] **Run, expect FAIL:** `cargo test -p fastdb-app grid_viewport_leaves_room` fails to compile: `cannot find function grid_viewport_height in super`.
+- [x] **GREEN: implement.**
   1. `crates/app/src/workspace/data_panel.rs`: add near `auto_fetch_allowed` (line 591):
 
 ```rust
@@ -1269,9 +1269,9 @@ impl Workspace {
     }
 ```
 
-- [ ] **Run, expect PASS:** `cargo test -p fastdb-app grid_viewport_leaves_room` passes; `cargo test -p fastdb-app` passes (the full app crate, including Tasks 1–3); `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` is clean (the Task 3 dead-code warnings are gone).
-- [ ] **Wiring check (cannot be unit-tested):** constructing panes and notifying entities needs a live GPUI `App` (see Task 2). The decisions the pane makes are pure functions tested in Task 3. Task 5 E2E steps 9–10 check placement and refresh after workspace notifications and streamed results.
-- [ ] **Ready to commit:** `crates/app/src/workspace/status_bar.rs crates/app/src/workspace/panes.rs crates/app/src/workspace/mod.rs crates/app/src/workspace/top_bar.rs crates/app/src/workspace/data_panel.rs` — "feat(app): show a status bar with connection, transaction mode and last result"
+- [x] **Run, expect PASS:** `cargo test -p fastdb-app grid_viewport_leaves_room` passes; `cargo test -p fastdb-app` passes (the full app crate, including Tasks 1–3); `cargo fmt --all`; `cargo clippy --workspace --all-targets -- -D warnings` is clean (the Task 3 dead-code warnings are gone).
+- [x] **Wiring check (cannot be unit-tested):** constructing panes and notifying entities needs a live GPUI `App` (see Task 2). The decisions the pane makes are pure functions tested in Task 3. Task 5 E2E steps 9–10 check placement and refresh after workspace notifications and streamed results.
+- [x] **Ready to commit:** `crates/app/src/workspace/status_bar.rs crates/app/src/workspace/panes.rs crates/app/src/workspace/mod.rs crates/app/src/workspace/top_bar.rs crates/app/src/workspace/data_panel.rs` — "feat(app): show a status bar with connection, transaction mode and last result" — committed 0d44679
 
 ### Task 5: Verification & Docs
 **Type:** docs · **Test level:** full suite + end-to-end (GUI)
@@ -1282,8 +1282,8 @@ impl Workspace {
 - Modify `docs/guide/not-built-yet.md` ("Theme and preferences" bullet; new acceptance bullet next to "Workspace header acceptance")
 - Modify `README.md:47-54` (documentation index row)
 
-- [ ] **RED: n/a.** No executable behavior. Checked by a stated diff review: every menu label and status text in the docs matches `app_menus()` and the Task 3 test strings, and every relative link resolves to an existing file (`ls` each target).
-- [ ] **Docs.**
+- [x] **RED: n/a.** No executable behavior. Checked by a stated diff review: every menu label and status text in the docs matches `app_menus()` and the Task 3 test strings, and every relative link resolves to an existing file (`ls` each target).
+- [x] **Docs.**
   - Create `docs/guide/menus-and-status-bar.md` with:
     - a "Menu bar" section: the six menus and their entries exactly as in `app_menus()`.
       - Each File/SQL Editor entry with a shortcut does what that shortcut does. Edit entries act in the focused field.
