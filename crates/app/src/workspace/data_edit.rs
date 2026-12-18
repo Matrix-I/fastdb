@@ -41,15 +41,9 @@ fn editor_seed(grid: &VirtualDataGrid, row: u64, col: usize) -> Result<String, S
     let Some(pager) = grid.pager.as_ref() else {
         return Ok(String::new());
     };
-    if let RowRef::Fetched(fetched) = grid.changeset.resolve_row(row)
-        && grid.changeset.edited_value(fetched, col).is_none()
-    {
-        let original = read_original_cell(pager, fetched, col)?;
-        return Ok(original
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default());
-    }
-    Ok(grid.cell_value(row, col).unwrap_or_default())
+    ui_grid::try_resolve_cell(pager, &grid.changeset, row, col)
+        .map(Option::unwrap_or_default)
+        .map_err(|error| format!("Cannot read original cell: {error}"))
 }
 
 /// Stages the editor's text for its cell as one undo step. Nothing is staged when the

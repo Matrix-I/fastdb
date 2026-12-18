@@ -471,11 +471,12 @@ impl Workspace {
         .size_full()
     }
 
-    /// Gives the keyboard to the active script tab's editor (`true`) or to its result grid
-    pub(super) fn focus_script_editor(&mut self, focused: bool) {
+    /// Gives the keyboard to the active script tab's editor (`true`) or to its result grid.
+    /// Returns whether focus moved: false when an open cell edit could not be committed.
+    pub(super) fn focus_script_editor(&mut self, focused: bool) -> bool {
         if focused {
             if !self.commit_cell_edit() {
-                return;
+                return false;
             }
             self.blur_fetch_size();
             self.input.is_filter_focused = false;
@@ -487,6 +488,7 @@ impl Workspace {
                 tab.editor.hide_completions();
             }
         }
+        true
     }
 
     /// Click handler for the characters of a script tab's editor
@@ -501,8 +503,9 @@ impl Workspace {
                 {
                     return;
                 }
-                this.focus_script_editor(true);
-                if let Some(tab) = this.tabs.get_mut(tab_idx) {
+                if this.focus_script_editor(true)
+                    && let Some(tab) = this.tabs.get_mut(tab_idx)
+                {
                     tab.editor.pick(line, col, kind);
                 }
                 window.focus(&this.focus_handle);
