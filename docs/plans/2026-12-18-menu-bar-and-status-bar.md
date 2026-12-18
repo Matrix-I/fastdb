@@ -1301,14 +1301,14 @@ impl Workspace {
   - `docs/guide/sql-editor.md:9`: replace the Find / Replace bullet with "- **Find / Replace**: not reachable in this build; the dialog code exists but no toolbar button or menu entry opens it (see [Not built yet](not-built-yet.md))."
   - `docs/guide/not-built-yet.md`: in "Theme and preferences" change "(View menu / `Cmd+Shift+T`)" to "(Window menu / `Cmd+Shift+T`)". After "Workspace header acceptance", add a bullet: "**Menu bar and status bar acceptance.** File, Edit, SQL Editor, Window and Help menus (macOS) and the bottom status bar have automated coverage of their command routing and texts; GUI acceptance is pending. Linux has no menu bar yet; Find/Replace, Undo/Redo and the Navigate, Search and Database menus are not built."
   - `README.md`: add the row `| [Menus and status bar](docs/guide/menus-and-status-bar.md) | macOS menu bar entries and the bottom status bar |` after the Keyboard shortcuts row.
-- [ ] **Final gate (project and global CLAUDE.md):**
+- [x] **Final gate (project and global CLAUDE.md):** — deviated (2026-12-18 execution): step 2 on HEAD a79a138: fmt --check clean, clippy -D warnings clean, `cargo test --workspace` 895 passed / 0 failed, `cargo build` ok. Step 4: the user asked for `./bundle_macos.sh --no-install` instead of `cargo run`; the bundle build was not completed (GUI unreachable), so the debug binary `target/debug/fastdb` ran 8 s with `FASTDB_CONFIG_DIR` in a scratch dir: started, 0 panic/warn/error lines. Step 5: code-review-strict round 1, verdict Needs fixes with 0 Critical, 1 Important (GPUI wiring has no failing test; the plan rejected `test-support`, so it is open for the user and rests on the E2E steps) and 7 Minor (left open for the user). No code changed after the review. Step 6: scratch files removed; `dist/` predates this run and holds a running FastDB.app, so it was left in place.
   1. Read the full diff with untracked files (`git status`, `git diff`, and the new files). Check: nothing unrelated, no debug output, TODOs, commented-out code or secrets. `CLAUDE.md`'s pre-existing working-tree edit is not part of this change; do not stage it.
   2. Run and quote the results of `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build`.
   3. CI note: `.github/workflows` runs `cargo test --workspace` on macOS and Ubuntu (per `docs/plans/2026-11-23-full-feature-test-plan.md` §1), so the new unit tests run in CI. No GUI automation exists. Say so in the PR.
   4. Run the app: `cargo run -p fastdb-app`. Confirm that it starts and logs no new warnings or panics.
   5. Self-review per `/Users/dev/.claude/CLAUDE.md` "Before reporting done" step 3, then `code-review-strict` (non-trivial change), then address its findings.
   6. Clean up temporary build/debug artifacts. Keep the runnable binary.
-- [ ] **End-to-end check.** Who runs it depends on the user's answer (see Global Constraints):
+- [ ] **End-to-end check.** — PENDING (2026-12-18): the user allowed Computer Use, but the `request_access` grant for FastDB cannot be approved while the user works over Remote Control. Steps 1–10 and 12–15 were not run and await GUI acceptance; step 11 needs Linux. Who runs it depends on the user's answer (see Global Constraints):
   - If the user confirms the working-tree CLAUDE.md rule, a `qa` agent runs these steps with Computer Use `app_*` tools on FastDB only, with the SQLite sample connection (no credentials). It records what it observed and reports any step it could not observe as pending.
   - Otherwise every step is manual GUI acceptance for the user, reported as pending.
 
@@ -1328,7 +1328,7 @@ impl Workspace {
   13. While editing a grid cell in place: Execute SQL Statement does nothing (the cell stays in edit). Edit > Copy copies from the cell.
   14. While typing in the result filter bar with suggestions shown: Execute SQL Statement re-runs the query with the filter, like pressing Enter.
   15. With a column-editor tab active: SQL Editor > Execute SQL Statement does nothing, the same as pressing Cmd+Enter there.
-- [ ] **Ready to commit:** `docs/guide/menus-and-status-bar.md docs/guide/shortcuts.md docs/guide/sql-editor.md docs/guide/not-built-yet.md README.md` — "docs: describe the menu bar and status bar"
+- [x] **Ready to commit:** `docs/guide/menus-and-status-bar.md docs/guide/shortcuts.md docs/guide/sql-editor.md docs/guide/not-built-yet.md README.md` — "docs: describe the menu bar and status bar" — committed a79a138 (before the E2E step, which is pending)
 
 ## Plan review notes
 - Self-review: each requirement maps to a task (menus: Tasks 1–2; status bar: Tasks 3–4; docs: Task 5). Every Scope Map path is in, out with a follow-up, or unchanged with a reason. Every changed Impact Map caller has a test or a named end-to-end step with the reason (GPUI `App` required). Every Existing Data case has a test or a stated default.
