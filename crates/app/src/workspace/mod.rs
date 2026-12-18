@@ -606,6 +606,8 @@ impl Render for Workspace {
             body = body.child(panes.navigator(self.layout.navigator_width));
         }
         root = root.child(body.child(panes.table_view()));
+        // 3. Status bar: connection, transaction mode and the last result
+        root = root.child(panes.status_bar());
 
         if let Some(menu) = self.menus.nav_context_menu.clone() {
             root = root.child(self.render_nav_context_menu(menu, cx));
@@ -732,6 +734,8 @@ impl Workspace {
     fn notify_result(&self, cx: &mut Context<Self>) {
         if let Some(panes) = &self.panes {
             panes.notify_table(cx);
+            // Streamed rows and run outcomes change the status bar's result summary
+            panes.notify_status_bar(cx);
         } else {
             cx.notify();
         }

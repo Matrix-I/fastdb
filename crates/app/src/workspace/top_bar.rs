@@ -230,7 +230,7 @@ impl Workspace {
             })
     }
 
-    fn header_connection_name(&self) -> String {
+    pub(super) fn header_connection_name(&self) -> String {
         let connection_id = self
             .tabs
             .get(self.active_tab)

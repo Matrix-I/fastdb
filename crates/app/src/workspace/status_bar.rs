@@ -1,6 +1,7 @@
 //! Bottom status bar: active connection, transaction mode and the active tab's last
 //! result, in the place DBeaver shows its status line
 use super::*;
+use gpui::prelude::FluentBuilder;
 
 pub(super) const STATUS_BAR_HEIGHT: f32 = 22.0;
 const MILLIS_PER_SECOND: u64 = 1_000;
@@ -117,6 +118,54 @@ fn elapsed_text(elapsed_ms: u64) -> String {
         format!("{elapsed_ms} ms")
     } else {
         format!("{:.3} s", elapsed_ms as f64 / MILLIS_PER_SECOND as f64)
+    }
+}
+
+impl Workspace {
+    fn status_bar_state(&self) -> StatusBarText {
+        let tab = self.tabs.get(self.active_tab);
+        let active = self.operations.active().map(|op| (op.tab_id, op.kind));
+        let result = tab.map_or(ResultSummary::Idle, |tab| {
+            tab_result_summary(tab, owns_result_run(active, tab.id))
+        });
+        status_bar_text(
+            &self.header_connection_name(),
+            tab.map(|tab| tab.manual_transactions),
+            &result,
+        )
+    }
+
+    /// One-line bar under the workspace body
+    pub(super) fn render_status_bar(&self) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        let text = self.status_bar_state();
+        let error_color = theme.text_error;
+        div()
+            .id("workspace-status-bar")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .h(px(STATUS_BAR_HEIGHT))
+            .px_2()
+            .bg(theme.bg_surface)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(px(11.0))
+            .text_color(theme.text_muted)
+            .child(div().flex_none().child(text.connection))
+            .children(text.transaction.map(|label| div().flex_none().child(label)))
+            .child(
+                div()
+                    .ml_auto()
+                    .min_w_0()
+                    .truncate()
+                    .when(text.result_is_error, |result| {
+                        result.text_color(error_color)
+                    })
+                    .child(text.result),
+            )
     }
 }
 

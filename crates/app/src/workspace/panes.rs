@@ -3,8 +3,9 @@
 //!
 //! Each pane renders a part of the [`Workspace`] and re-renders whenever the workspace
 //! notifies. The grid scrolls by notifying only the table pane: its ancestors are drawn
-//! again, but the navigator and top bar panes are not dirty and come from the last frame.
+//! again, but the navigator, top bar and status bar panes are not dirty and come from the last frame.
 
+use super::status_bar::STATUS_BAR_HEIGHT;
 use super::top_bar::TOP_BAR_HEIGHT;
 use super::*;
 
@@ -13,6 +14,7 @@ enum PaneKind {
     TopBar,
     Navigator,
     TableView,
+    StatusBar,
 }
 
 pub struct Pane {
@@ -29,6 +31,7 @@ impl Render for Pane {
                 PaneKind::TopBar => workspace.render_top_bar(window, cx).into_any_element(),
                 PaneKind::Navigator => workspace.render_navigator(cx).into_any_element(),
                 PaneKind::TableView => workspace.render_table_view(window, cx).into_any_element(),
+                PaneKind::StatusBar => workspace.render_status_bar().into_any_element(),
             })
             .unwrap_or_else(|_| div().into_any_element())
     }
@@ -40,6 +43,7 @@ pub struct Panes {
     top_bar: Entity<Pane>,
     navigator: Entity<Pane>,
     table_view: Entity<Pane>,
+    status_bar: Entity<Pane>,
 }
 
 impl Panes {
@@ -57,6 +61,7 @@ impl Panes {
             top_bar: pane(PaneKind::TopBar),
             navigator: pane(PaneKind::Navigator),
             table_view: pane(PaneKind::TableView),
+            status_bar: pane(PaneKind::StatusBar),
         }
     }
 
@@ -66,6 +71,15 @@ impl Panes {
                 .flex_none()
                 .w_full()
                 .h(px(TOP_BAR_HEIGHT)),
+        )
+    }
+
+    pub fn status_bar(&self) -> AnyView {
+        AnyView::from(self.status_bar.clone()).cached(
+            StyleRefinement::default()
+                .flex_none()
+                .w_full()
+                .h(px(STATUS_BAR_HEIGHT)),
         )
     }
 
@@ -90,5 +104,9 @@ impl Panes {
 impl Panes {
     pub(super) fn notify_table(&self, cx: &mut App) {
         self.table_view.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(super) fn notify_status_bar(&self, cx: &mut App) {
+        self.status_bar.update(cx, |_, cx| cx.notify());
     }
 }

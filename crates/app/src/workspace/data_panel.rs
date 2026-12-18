@@ -163,7 +163,7 @@ impl Workspace {
                             let sidebar_w = self.layout.navigator_width;
                             let panels_w = if show_right_panels { self.layout.value_panel_width } else { 0.0 };
                             let available_viewport_w = (f32::from(window.viewport_size().width) - sidebar_w - CENTER_CHROME_WIDTH - panels_w).max(200.0);
-                            let available_viewport_h = (f32::from(window.viewport_size().height) - 180.0).max(200.0);
+                            let available_viewport_h = grid_viewport_height(f32::from(window.viewport_size().height));
                             let is_running_query = self.operations.is_running();
                             let search_open = self.result_search.is_some();
                             let tab = &mut self.tabs[active_tab_idx];
@@ -588,6 +588,16 @@ fn sanitize_text_cell(s: &str) -> String {
         .collect()
 }
 
+/// Estimated height of the window chrome above the grid (top bar, tabs, filter, footer)
+const GRID_CHROME_HEIGHT: f32 = 180.0;
+const MIN_GRID_VIEWPORT: f32 = 200.0;
+
+/// Height the result grid may use in a window of `window_height`
+pub(super) fn grid_viewport_height(window_height: f32) -> f32 {
+    (window_height - GRID_CHROME_HEIGHT - super::status_bar::STATUS_BAR_HEIGHT)
+        .max(MIN_GRID_VIEWPORT)
+}
+
 pub(super) fn auto_fetch_allowed(
     has_more: bool,
     running: bool,
@@ -611,6 +621,13 @@ fn is_scrolled_to_bottom(grid: &VirtualDataGrid) -> bool {
 mod tests {
     // Not a glob: `super::*` brings in `gpui::test`, which shadows the built-in `#[test]`.
     use super::format_text_presentation;
+
+    #[test]
+    fn grid_viewport_leaves_room_for_the_status_bar() {
+        // 800 px window: 180 px of chrome above the grid and the 22 px status bar below it
+        assert_eq!(super::grid_viewport_height(800.0), 598.0);
+        assert_eq!(super::grid_viewport_height(300.0), 200.0);
+    }
     use db_wire::{ColumnMeta, DataType, QueryResultPager};
     use ui_grid::Changeset;
 
