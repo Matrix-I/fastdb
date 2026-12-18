@@ -581,9 +581,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |this, _cx| {
-                if ticket.is_current(this.connections.sessions.get(&owner)) {
-                    install_schema_cache(&ticket.cache, built);
-                }
+                finish_schema_build(&this.connections, &owner, &ticket, built);
             });
         })
         .detach();
@@ -971,6 +969,22 @@ fn build_schema_cache(
     )
 }
 
+/// Completes a background build on the UI thread: installs it only while the ticket
+/// is still current, and returns whether it was installed (a failed build keeps the
+/// previous cache and returns true, since the ticket was not overtaken)
+fn finish_schema_build(
+    connections: &ConnectionManager,
+    owner: &str,
+    ticket: &SchemaBuildTicket,
+    built: anyhow::Result<sql_intel::DetachedSchema>,
+) -> bool {
+    if !ticket.is_current(connections.sessions.get(owner)) {
+        return false;
+    }
+    install_schema_cache(&ticket.cache, built);
+    true
+}
+
 /// Swaps a built schema into the shared cache; a failed build keeps the previous one
 fn install_schema_cache(
     cache: &sql_intel::SchemaCache,
@@ -1096,7 +1110,7 @@ mod schema_cache_load_tests {
     // shadows the built-in `#[test]` and recurses
     use super::{
         ColumnMeta, SchemaMetadata, apply_metadata_to_session, build_schema_cache,
-        install_schema_cache, schema_build_is_current,
+        finish_schema_build, install_schema_cache, schema_build_is_current,
     };
     use crate::workspace::connection_state::ConnectionSession;
     use std::collections::HashMap;
@@ -1199,6 +1213,39 @@ mod schema_cache_load_tests {
             states: Arc::default(),
             foreign_keys: Vec::new(),
         }
+    }
+
+    #[test]
+    fn finishing_a_build_installs_only_for_a_current_ticket() {
+        let mut manager =
+            crate::workspace::connection_state::ConnectionManager::new(Vec::new(), None);
+        manager.sessions.insert("c".into(), connected());
+        let stale = apply_metadata_to_session(&mut manager, "c", metadata("orders"));
+        let current = apply_metadata_to_session(&mut manager, "c", metadata("invoices"));
+        let cache = manager.session("c").schema_cache.clone();
+        cache.add_table("public", "before", "BASE TABLE").unwrap();
+
+        // An overtaken build leaves the cache untouched
+        assert!(!finish_schema_build(&manager, "c", &stale, stale.build()));
+        assert_eq!(cache.search_tables("").unwrap(), vec!["before"]);
+
+        // A failed build of the current ticket keeps the previous cache
+        assert!(finish_schema_build(
+            &manager,
+            "c",
+            &current,
+            Err(anyhow::anyhow!("build failed"))
+        ));
+        assert_eq!(cache.search_tables("").unwrap(), vec!["before"]);
+
+        // The current ticket replaces it
+        assert!(finish_schema_build(
+            &manager,
+            "c",
+            &current,
+            current.build()
+        ));
+        assert_eq!(cache.search_tables("").unwrap(), vec!["invoices"]);
     }
 
     #[test]
