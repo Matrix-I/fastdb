@@ -52,7 +52,7 @@ Invariant: after a schema load, completion offers exactly the loaded tables and 
 
 `RED: n/a — measurement only, checked by running the example.`
 
-- [ ] Create `crates/sql-intel/examples/schema_cache_load.rs`:
+- [x] Create `crates/sql-intel/examples/schema_cache_load.rs`:
 
 ```rust
 //! Autocomplete schema-cache reload time at the PostgreSQL benchmark fixture's size
@@ -119,9 +119,9 @@ fn main() -> Result<()> {
 }
 ```
 
-- [ ] Run `cargo run --release -p sql-intel --example schema_cache_load` once (three reloads per size). Record the output in the report (`Before`). Expected: two lines with figures close to the investigation's (about 27 ms and about 270 ms).
-- [ ] Run `cargo fmt --all`.
-- [ ] Ready to commit: `crates/sql-intel/examples/schema_cache_load.rs` — "test(sql-intel): measure schema cache reload time"
+- [x] Run `cargo run --release -p sql-intel --example schema_cache_load` once (three reloads per size). Record the output in the report (`Before`). Expected: two lines with figures close to the investigation's (about 27 ms and about 270 ms).
+- [x] Run `cargo fmt --all`.
+- [x] Ready to commit: `crates/sql-intel/examples/schema_cache_load.rs` — "test(sql-intel): measure schema cache reload time"
 
 ### Task 2: Replace the cached schema in one transaction
 **Type:** feature · **Test level:** unit (real in-memory SQLite)
@@ -140,7 +140,7 @@ impl SchemaCache {
 }
 ```
 
-- [ ] Add to the `schema_cache.rs` tests module:
+- [x] Add to the `schema_cache.rs` tests module:
 
 ```rust
     fn table<'a>(table: &'a str) -> CachedTable<'a> {
@@ -199,8 +199,8 @@ impl SchemaCache {
     }
 ```
 
-- [ ] Run `cargo test -p sql-intel replace_all`; expect a compile FAILURE (`CachedTable`, `CachedColumn` and `replace_all` are not defined).
-- [ ] Add before `impl SchemaCache`:
+- [x] Run `cargo test -p sql-intel replace_all`; expect a compile FAILURE (`CachedTable`, `CachedColumn` and `replace_all` are not defined).
+- [x] Add before `impl SchemaCache`:
 
 ```rust
 /// One table for `SchemaCache::replace_all`
@@ -220,7 +220,7 @@ pub struct CachedColumn<'a> {
 }
 ```
 
-- [ ] Add after `clear`:
+- [x] Add after `clear`:
 
 ```rust
     /// Replaces every cached table and column in one transaction under one lock: much
@@ -259,8 +259,8 @@ pub struct CachedColumn<'a> {
     }
 ```
 
-- [ ] Run `cargo test -p sql-intel`; expect PASS (including `a_failed_replace_all_keeps_the_previous_schema`: the `DELETE FROM columns` inside the transaction fails on the dropped table, the transaction rolls back, and `kept` remains).
-- [ ] In the example, add after `per_row`:
+- [x] Run `cargo test -p sql-intel`; expect PASS (including `a_failed_replace_all_keeps_the_previous_schema`: the `DELETE FROM columns` inside the transaction fails on the dropped table, the transaction rolls back, and `kept` remains).
+- [x] In the example, add after `per_row`:
 
 ```rust
 /// The reload after P3-02: one transaction
@@ -289,17 +289,17 @@ fn bulk(cache: &SchemaCache, schema: &Schema) -> Result<()> {
         println!("{tables} x {cols} bulk ms: {}", ms.join(", "));
 ```
 
-- [ ] Run the example once; record the output in the report (`After`). Expected: the `bulk` lines are lower than the `per-row` lines of the same run. If they are not, stop and report.
-- [ ] `cargo clippy -p sql-intel --all-targets -- -D warnings` passes.
-- [ ] Run `cargo fmt --all`.
-- [ ] Ready to commit: `crates/sql-intel/src/schema_cache.rs`, `crates/sql-intel/examples/schema_cache_load.rs` — "perf(sql-intel): reload the schema cache in one transaction"
+- [x] Run the example once; record the output in the report (`After`). Expected: the `bulk` lines are lower than the `per-row` lines of the same run. If they are not, stop and report.
+- [x] `cargo clippy -p sql-intel --all-targets -- -D warnings` passes.
+- [x] Run `cargo fmt --all`.
+- [x] Ready to commit: `crates/sql-intel/src/schema_cache.rs`, `crates/sql-intel/examples/schema_cache_load.rs` — "perf(sql-intel): reload the schema cache in one transaction"
 
 ### Task 3: Load connection metadata through `replace_all`
 **Type:** feature · **Test level:** unit (real in-memory SQLite)
 **Files:** `crates/app/src/workspace/connections.rs:547-571` and a new tests module at the end of that file (or its existing tests module, if it has one)
 **Interfaces:** Consumes `SchemaCache::replace_all`, `CachedTable`, `CachedColumn` (Task 2). Produces `fn load_schema_cache(cache: &sql_intel::SchemaCache, tables: &[db_wire::TableSummary], columns: &[(String, String, Vec<ColumnMeta>)]) -> anyhow::Result<()>` (module-private).
 
-- [ ] Add the test (module `schema_cache_load_tests` at the end of `connections.rs`, with `use super::*;`):
+- [x] Add the test (module `schema_cache_load_tests` at the end of `connections.rs`, with `use super::*;`):
 
 ```rust
 #[cfg(test)]
@@ -333,8 +333,8 @@ mod schema_cache_load_tests {
 ```
 
   If `db_wire::DataType` or `ColumnMeta::is_primary_key` are not reachable under those paths, use the paths `connections.rs` already uses for `ColumnMeta`, and the field `apply_schema_metadata_for` reads (`c.is_primary_key`, line 569). Do not change the assertions.
-- [ ] Run `cargo test -p fastdb-app schema_cache_load`; expect a compile FAILURE (`load_schema_cache` is not defined).
-- [ ] Add above `impl` blocks in `connections.rs` (module level):
+- [x] Run `cargo test -p fastdb-app schema_cache_load`; expect a compile FAILURE (`load_schema_cache` is not defined).
+- [x] Add above `impl` blocks in `connections.rs` (module level):
 
 ```rust
 /// Replaces the autocomplete cache with these tables and columns in one transaction
@@ -362,7 +362,7 @@ fn load_schema_cache(
 }
 ```
 
-- [ ] In `apply_schema_metadata_for`, replace lines 548-573 (from `let _ = self.connections.session(connection_id).schema_cache.clear();` through the end of the `for (schema, table, cols) in metadata.columns` loop) with:
+- [x] In `apply_schema_metadata_for`, replace lines 548-573 (from `let _ = self.connections.session(connection_id).schema_cache.clear();` through the end of the `for (schema, table, cols) in metadata.columns` loop) with:
 
 ```rust
         if let Err(error) = load_schema_cache(
@@ -380,9 +380,9 @@ fn load_schema_cache(
 ```
 
   Keep the following line (`self.connections.session_mut(connection_id).table_columns = Arc::new(col_map);`) and everything after it unchanged. If `metadata.tables` is used later in the function, borrow it as above. Do not move it before its last use.
-- [ ] Run `cargo test -p fastdb-app`; expect PASS.
-- [ ] Run `cargo fmt --all`.
-- [ ] Ready to commit: `crates/app/src/workspace/connections.rs` — "perf(app): load connection schemas into the autocomplete cache in one transaction"
+- [x] Run `cargo test -p fastdb-app`; expect PASS.
+- [x] Run `cargo fmt --all`.
+- [x] Ready to commit: `crates/app/src/workspace/connections.rs` — "perf(app): load connection schemas into the autocomplete cache in one transaction"
 
 ### Task 4: Verification and docs
 **Type:** docs · **Test level:** full suite
@@ -390,12 +390,19 @@ fn load_schema_cache(
 
 `RED: n/a — no executable behavior, checked by the full suite and a diff review.`
 
-- [ ] Tick P3-02 and append: "Measured in [schema cache bulk load](2026-12-18-schema-cache-bulk-load.md): lookup p99 ≤ 0.17 ms at 10,000 tables × 10 columns, so no trie. The reload, not the lookup, was the cost; it now runs in one transaction (numbers in that plan). Follow-up: at 10,000 × 10 the bulk reload still takes several frames on the UI thread; move it off the UI thread if large schemas matter."
-- [ ] No `docs/guide/` change: completion behavior is unchanged.
-- [ ] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; expect all clean (live-provider tests skip without `FASTDB_TEST_*`).
-- [ ] Copy the Before/After measurements from the reports into this plan's Measurements section.
-- [ ] End to end: the GPUI call site (`apply_schema_metadata_for`) and the UI freeze were not observed. The project allows Computer Use, but this session has no computer-use tools loaded (no `mcp__computer-use__*` or `app_*` tools); the user excluded GUI work (goal: "fix all issues that do not need computer use"). `load_schema_cache` is tested against a real in-memory SQLite cache. Report the desktop check as not verified.
-- [ ] Ready to commit: the architecture plan and this plan — "docs: record p3-02 schema cache measurements"
+- [x] Tick P3-02 and append: "Measured in [schema cache bulk load](2026-12-18-schema-cache-bulk-load.md): lookup p99 ≤ 0.17 ms at 10,000 tables × 10 columns, so no trie. The reload, not the lookup, was the cost; it now runs in one transaction (numbers in that plan). Follow-up: at 10,000 × 10 the bulk reload still takes several frames on the UI thread; move it off the UI thread if large schemas matter."
+- [x] No `docs/guide/` change: completion behavior is unchanged.
+- [x] `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; expect all clean (live-provider tests skip without `FASTDB_TEST_*`).
+- [x] Copy the Before/After measurements from the reports into this plan's Measurements section.
+- [x] End to end: the GPUI call site (`apply_schema_metadata_for`) and the UI freeze were not observed. The project allows Computer Use, but this session has no computer-use tools loaded (no `mcp__computer-use__*` or `app_*` tools); the user excluded GUI work (goal: "fix all issues that do not need computer use"). `load_schema_cache` is tested against a real in-memory SQLite cache. Report the desktop check as not verified.
+- [x] Ready to commit: the architecture plan and this plan — "docs: record p3-02 schema cache measurements"
 
 ## Measurements
-(Filled in during execution.)
+Release builds, same Mac, 2026-12-19: `cargo run --release -p sql-intel --example schema_cache_load`, three runs each, in milliseconds.
+
+| Schema size | Before: per-row autocommit inserts | After: `replace_all` (one transaction) |
+| --- | --- | --- |
+| 2,000 tables × 5 columns | 54.2, 29.8, 24.5 | 6.7, 6.6, 6.5 |
+| 10,000 tables × 10 columns | 239.9, 259.0, 255.2 | 71.1, 72.5, 73.9 |
+
+The per-row path re-measured after the change: 25.7, 25.0, 25.0 (2,000 × 5) and 241.7, 283.8, 262.1 (10,000 × 10), so the bulk load is about 3.7× faster at both sizes. Lookup latency (investigation, unchanged): p99 ≤ 0.17 ms at 10,000 × 10.
