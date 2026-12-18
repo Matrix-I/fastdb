@@ -106,8 +106,8 @@ impl Workspace {
                     24.0,
                     view_mode == DataViewMode::Text,
                     Box::new(move |this, _| {
-                        if compact_record {
-                            this.commit_cell_edit();
+                        if compact_record && !this.commit_cell_edit() {
+                            return;
                         }
                         if let Some(t) = this.tabs.get_mut(this.active_tab) {
                             if t.record_view.as_ref().is_some_and(|view| view.compact) {
@@ -126,8 +126,8 @@ impl Workspace {
                     37.0,
                     record_mode,
                     Box::new(move |this, cx| {
-                        if compact_record {
-                            this.commit_cell_edit();
+                        if compact_record && !this.commit_cell_edit() {
+                            return;
                         }
                         if let Some(t) = this.tabs.get_mut(this.active_tab) {
                             if t.record_view.is_some() {

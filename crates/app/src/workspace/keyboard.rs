@@ -694,7 +694,10 @@ impl Workspace {
         let keystroke = &event.keystroke;
         let cmd = keystroke.modifiers.platform || keystroke.modifiers.control;
         match keystroke.key.as_str() {
-            "enter" | "return" => self.commit_cell_edit(),
+            "enter" | "return" => {
+                // On failure the editor stays open and the error is shown
+                let _ = self.commit_cell_edit();
+            }
             "escape" => self.cancel_cell_edit(),
             "tab" => {
                 let next = self.tabs.get(self.active_tab).and_then(|t| {
@@ -718,7 +721,9 @@ impl Workspace {
                     }?;
                     Some((edit.row, col))
                 });
-                self.commit_cell_edit();
+                if !self.commit_cell_edit() {
+                    return;
+                }
                 if let Some((row, col)) = next {
                     self.begin_cell_edit(row, col);
                 }
