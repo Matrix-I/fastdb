@@ -63,7 +63,7 @@ subprocess runs; it ends with that process and does not change saved power setti
 or unlock a locked session. Staging/copy time is excluded; executable bytes are
 unchanged. The temporary SQLite database
 is in memory and generates rows on demand; results use the production driver,
-pager, default 1,024-page cache, LZ4 spill and actual workspace/grid. macOS spill
+pager, default 64 MiB resident page budget, LZ4 spill and actual workspace/grid. macOS spill
 files use the temporary directory; Linux keeps production `/var/tmp/fastdb` disk
 spill behavior. Normal spill-file destruction cleans up the run's files.
 

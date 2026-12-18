@@ -14,7 +14,7 @@ flowchart TD
     end
 
     subgraph Engine["mem-engine"]
-        Pager["QueryResultPager<br/>LRU cache, 1,024 × 64 KB pages"]
+        Pager["QueryResultPager<br/>LRU cache, 64 MiB page budget"]
         Spiller["DiskSpiller<br/>LZ4 + temp file"]
     end
 
@@ -54,6 +54,6 @@ flowchart TD
 ## Memory engine
 
 - Rows are stored in 64 KB slotted pages, with a null bitmap and a cell offset table per row for O(1) cell access.
-- An LRU cache keeps up to 1,024 pages (~64 MB) in memory. Evicted pages are LZ4-compressed into a temporary spill file and paged back in on demand.
+- An LRU cache keeps cached and active pages within a 64 MiB byte budget (1,024 × 64 KiB pages). A row larger than 64 KiB gets a page of its own; the most recently loaded page may stay even when it alone exceeds the budget. Evicted pages are LZ4-compressed into a temporary spill file and paged back in on demand.
 - The page currently being filled is shared copy-on-write, so reading it does not copy 64 KB per cell.
 - Spill files go to `/var/tmp/fastdb` on Linux, to avoid a RAM-backed `/tmp`, and to `$TMPDIR/fastdb` on macOS.
