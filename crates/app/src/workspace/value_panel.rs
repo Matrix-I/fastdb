@@ -408,10 +408,7 @@ impl Workspace {
                             copy_text,
                             |d, text| {
                                 d.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.clipboard_request_id += 1;
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        (*text).clone(),
-                                    ))
+                                    this.copy_text_to_clipboard((*text).clone(), cx);
                                 }))
                             },
                         )),

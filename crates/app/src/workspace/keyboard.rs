@@ -581,7 +581,7 @@ impl Workspace {
                     && event.keystroke.key.eq_ignore_ascii_case("c")
                     && let Some(text) = tab.record_text()
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.copy_text_to_clipboard(text, cx);
                 }
             } else if opens_record_view(tab, event) {
                 let tab_id = tab.id;
@@ -678,7 +678,8 @@ impl Workspace {
                             .get(&(schema, table))
                     })
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(model.ddl.clone()));
+                    let ddl = model.ddl.clone();
+                    self.copy_text_to_clipboard(ddl, cx);
                 }
             }
         } else if key.key == "escape" {
