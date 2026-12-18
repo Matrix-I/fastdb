@@ -945,8 +945,8 @@ impl Workspace {
                         .cursor_pointer()
                         .text_color(theme.text_accent)
                         .child("Copy details")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_text_to_clipboard(copy.clone(), cx);
                         })),
                 );
         }

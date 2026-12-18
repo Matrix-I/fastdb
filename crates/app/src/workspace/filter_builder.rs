@@ -626,11 +626,11 @@ impl Workspace {
         body = body.child(preview_view);
         if let Ok(sql) = preview {
             let sql = sql.clone();
-            body = body.child(
-                tool("Copy full SQL").on_click(cx.listener(move |_, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string((*sql).clone()));
-                })),
-            );
+            body = body.child(tool("Copy full SQL").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.copy_text_to_clipboard((*sql).clone(), cx);
+                },
+            )));
         }
         let can_apply = preview.is_ok() && !self.operations.is_running();
         let buttons = div()

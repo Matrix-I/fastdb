@@ -301,10 +301,8 @@ impl Workspace {
                         .child(row.name.clone())
                         .child(row.kind.clone())
                         .child(
-                            tool("Copy source").on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    definition.clone(),
-                                ));
+                            tool("Copy source").on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text_to_clipboard(definition.clone(), cx);
                             })),
                         );
                     if let Some((schema, table)) = &row.relation {

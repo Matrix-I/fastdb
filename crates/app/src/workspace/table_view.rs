@@ -446,8 +446,7 @@ impl Workspace {
                                                     .text_color(theme.text_primary)
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.clipboard_request_id += 1;
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(sql_clone.clone()));
+                                                        this.copy_text_to_clipboard(sql_clone.clone(), cx);
                                                     }))
                                                     .child("📋 Copy")
                                             )

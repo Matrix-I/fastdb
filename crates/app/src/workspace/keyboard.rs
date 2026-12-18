@@ -84,21 +84,49 @@ impl DialogKeys {
     }
 }
 
+/// Copy or cut shortcut; the key compares case-insensitively like the handlers do.
+fn is_copy_or_cut_key(keystroke: &Keystroke) -> bool {
+    (keystroke.modifiers.platform || keystroke.modifiers.control)
+        && (keystroke.key.eq_ignore_ascii_case("c") || keystroke.key.eq_ignore_ascii_case("x"))
+}
+
 impl Workspace {
     /// Handles every key press for the window: app shortcuts, the connection form,
     /// the filter bar and the SQL editor
     pub(super) fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && matches!(event.keystroke.key.as_str(), "c" | "x")
-        {
+        let copy_key = is_copy_or_cut_key(&event.keystroke);
+        if copy_key {
             // A newer clipboard action supersedes any background grid copy.
             self.clipboard_request_id += 1;
         }
+        // Only read the system clipboard when a failure notice could be retired.
+        let stale_failure = copy_key
+            .then(|| {
+                let footer = self.tabs.get(self.active_tab)?.export.message.clone();
+                grid_clipboard::is_copy_failure(&footer).then(|| {
+                    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+                    (footer, clipboard)
+                })
+            })
+            .flatten();
         let before = self
             .tabs
             .get(self.active_tab)
             .map(|t| (t.id, t.editor.buffer.revision()));
         self.handle_workspace_key_down(event, cx);
+        if let Some((footer_before, clipboard_before)) = stale_failure {
+            let clipboard_after = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(tab) = self.tabs.get_mut(self.active_tab)
+                && grid_clipboard::retire_stale_copy_failure(
+                    &mut tab.export.message,
+                    &footer_before,
+                    clipboard_before.as_deref(),
+                    clipboard_after.as_deref(),
+                )
+            {
+                cx.notify();
+            }
+        }
         if let Some((id, revision)) = before
             && let Some(tab) = self.tabs.iter().find(|t| t.id == id)
             && tab.is_script()
@@ -581,7 +609,7 @@ impl Workspace {
                     && event.keystroke.key.eq_ignore_ascii_case("c")
                     && let Some(text) = tab.record_text()
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.copy_text_to_clipboard(text, cx);
                 }
             } else if opens_record_view(tab, event) {
                 let tab_id = tab.id;
@@ -678,7 +706,8 @@ impl Workspace {
                             .get(&(schema, table))
                     })
                 {
-                    cx.write_to_clipboard(ClipboardItem::new_string(model.ddl.clone()));
+                    let ddl = model.ddl.clone();
+                    self.copy_text_to_clipboard(ddl, cx);
                 }
             }
         } else if key.key == "escape" {
@@ -765,6 +794,19 @@ mod tests {
     use ui_grid::{GridSelection, VirtualDataGrid};
 
     use super::{DataViewMode, TabState, TableSubTab, closes_record_view, opens_record_view};
+
+    #[test]
+    fn copy_or_cut_key_ignores_key_case_and_needs_a_command_modifier() {
+        use super::is_copy_or_cut_key;
+        let key = |text: &str| Keystroke::parse(text).unwrap();
+        assert!(is_copy_or_cut_key(&key("cmd-c")));
+        assert!(is_copy_or_cut_key(&key("ctrl-x")));
+        let mut upper = key("cmd-c");
+        upper.key = "C".into();
+        assert!(is_copy_or_cut_key(&upper));
+        assert!(!is_copy_or_cut_key(&key("c")));
+        assert!(!is_copy_or_cut_key(&key("cmd-v")));
+    }
 
     #[test]
     fn keyboard_dialog_priority_matches_existing_branch_order() {
