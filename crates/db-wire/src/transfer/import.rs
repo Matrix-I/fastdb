@@ -209,17 +209,18 @@ async fn drain_stream_rows(
                 break;
             }
             *record_num += 1;
-            let mut fields = Vec::with_capacity(num_cols);
-            for column in 0..num_cols {
-                let val = match pager.get_cell(*read_rows, column) {
-                    None => Value::Null,
-                    Some(bytes) => match String::from_utf8(bytes) {
-                        Ok(s) => Value::Text(s),
-                        Err(e) => Value::Binary(e.into_bytes()),
-                    },
-                };
-                fields.push(val);
-            }
+            // An unreadable spilled page fails the transfer instead of sending NULLs
+            let fields = pager.try_with_row(*read_rows, |row| {
+                (0..num_cols)
+                    .map(|column| match row.cell(column) {
+                        None => Value::Null,
+                        Some(bytes) => match std::str::from_utf8(bytes) {
+                            Ok(s) => Value::Text(s.to_owned()),
+                            Err(_) => Value::Binary(bytes.to_vec()),
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            })?;
             *read_rows += 1;
             if sender
                 .send_async(Ok(Some(InputRecord {
@@ -584,4 +585,62 @@ async fn commit(
     outcome.progress.committed_batches += pending.1;
     control.progress.send_replace(outcome.progress);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ColumnMeta, SqliteDriver,
+        transfer::{
+            export::tests::BrokenSpillSource,
+            mapping::{ColumnMapping, Conversion},
+        },
+    };
+
+    #[test]
+    fn transfer_fails_on_an_unreadable_spilled_source_page_and_writes_nothing() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let settings = ImportSettings {
+                schema: "main".into(),
+                table: "items".into(),
+                expected_object_id: None,
+                csv: Default::default(),
+                mapping: Mapping::new(
+                    1,
+                    vec![ColumnMapping {
+                        source: 0,
+                        target: ColumnMeta::new("val", DataType::Text),
+                        conversion: Conversion::Text,
+                    }],
+                )
+                .unwrap(),
+                commit: CommitPolicy::Atomic,
+                skip_invalid_values: false,
+            };
+
+            let outcome = run_table_transfer(
+                BrokenSpillSource::new(),
+                "SELECT val FROM items".into(),
+                dest.clone(),
+                settings,
+                Arc::default(),
+            )
+            .await;
+
+            assert!(outcome.error.is_some(), "{outcome:?}");
+            let reader_error = outcome.cleanup_error.as_ref().expect("source reader error");
+            assert!(
+                format!("{reader_error:#}").contains("row 0"),
+                "{reader_error:#}"
+            );
+            assert_eq!(outcome.progress.committed, 0);
+            let (_, rows, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
+            assert_eq!(rows, 0, "no unreadable row reaches the destination");
+        });
+    }
 }

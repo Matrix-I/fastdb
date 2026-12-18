@@ -25,18 +25,20 @@ pub fn export_to_csv_rows<W: Write>(
     }
     writer.write_all(b"\n")?;
 
-    // 2. Stream Rows
+    // 2. Stream Rows: one page lookup per row; cells are borrowed from the page
     let total_rows = rows.min(pager.total_rows());
     for r in 0..total_rows {
-        for c in 0..num_cols {
-            if c > 0 {
-                writer.write_all(b",")?;
+        pager.try_with_row(r, |row| -> Result<()> {
+            for c in 0..num_cols {
+                if c > 0 {
+                    writer.write_all(b",")?;
+                }
+                if let Some(cell) = row.cell(c) {
+                    write_csv_field(writer, cell)?;
+                }
             }
-            // Borrow the page's bytes instead of copying each cell
-            if let Some(written) = pager.with_cell(r, c, |cell| write_csv_field(writer, cell)) {
-                written?;
-            }
-        }
+            Ok(())
+        })??;
         writer.write_all(b"\n")?;
     }
 
@@ -111,22 +113,22 @@ pub fn export_to_sql_inserts_for_target<W: Write>(
         }
 
         writer.write_all(b"  (")?;
-        for c in 0..num_cols {
-            if c > 0 {
-                writer.write_all(b", ")?;
+        pager.try_with_row(r, |row| -> Result<()> {
+            for c in 0..num_cols {
+                if c > 0 {
+                    writer.write_all(b", ")?;
+                }
+                match row.cell(c) {
+                    Some(cell) => write!(
+                        writer,
+                        "{}",
+                        dialect.literal(Some(&String::from_utf8_lossy(cell)))
+                    )?,
+                    None => writer.write_all(b"NULL")?,
+                }
             }
-            let literal = pager.with_cell(r, c, |cell| {
-                write!(
-                    writer,
-                    "{}",
-                    dialect.literal(Some(&String::from_utf8_lossy(cell)))
-                )
-            });
-            match literal {
-                Some(written) => written?,
-                None => writer.write_all(b"NULL")?,
-            }
-        }
+            Ok(())
+        })??;
 
         current_batch += 1;
         if current_batch >= batch_size || r + 1 == total_rows {
@@ -316,5 +318,50 @@ mod tests {
         let mut tail = Vec::new();
         export_to_csv_rows(&pager, &mut tail, pager.total_rows()).unwrap();
         assert!(tail.ends_with(&[filler.as_slice(), &b"\n"[..]].concat()));
+    }
+
+    /// A pager whose page 0 was spilled and whose spill file is then truncated, so
+    /// reading row 0 back fails
+    fn pager_with_broken_spilled_page() -> QueryResultPager {
+        let pager = QueryResultPager::new(vec![ColumnMeta::new("v", DataType::Text)])
+            .unwrap()
+            .with_max_resident_pages(2);
+        let filler = vec![b'x'; 1024];
+        for _ in 0..300 {
+            pager.append_row([Some(filler.as_slice())]).unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        pager
+    }
+
+    #[test]
+    fn csv_export_fails_on_an_unreadable_spilled_page() {
+        let pager = pager_with_broken_spilled_page();
+        let mut csv = Vec::new();
+        let err = export_to_csv_rows(&pager, &mut csv, pager.total_rows()).unwrap_err();
+        assert!(format!("{err:#}").contains("row 0"), "{err:#}");
+        // Only the header was written; no row became an empty (NULL) field
+        assert_eq!(csv, b"v\n");
+    }
+
+    #[test]
+    fn sql_export_fails_on_an_unreadable_spilled_page() {
+        let pager = pager_with_broken_spilled_page();
+        let dialect = SqlDialect(DbDriverKind::Postgres);
+        let mut sql = Vec::new();
+        let err = export_to_sql_inserts_for_target(
+            &dialect.quote_ident("t"),
+            dialect,
+            &pager,
+            &mut sql,
+            1,
+            pager.total_rows(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("row 0"), "{err:#}");
+        assert!(
+            !String::from_utf8_lossy(&sql).contains("NULL"),
+            "no unreadable cell is written as NULL"
+        );
     }
 }

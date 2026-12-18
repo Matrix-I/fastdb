@@ -639,6 +639,54 @@ mod tests {
         );
     }
 
+    /// Text without ASCII punctuation, so Markdown leaves it as is: 400 rows of
+    /// about 1 KiB seal several pages and spill the first under a 2-page budget
+    fn spilled_mixed_pager() -> QueryResultPager {
+        let pager = QueryResultPager::new(vec![
+            ColumnMeta::new("text", DataType::Text),
+            ColumnMeta::new("null", DataType::Text),
+            ColumnMeta::new("empty", DataType::Text),
+            ColumnMeta::new("bad", DataType::Text),
+        ])
+        .unwrap()
+        .with_max_resident_pages(2);
+        for row in 0..400u64 {
+            pager
+                .append_row([
+                    Some(mixed_text(row).into_bytes()),
+                    None,
+                    Some(Vec::new()),
+                    Some(b"\xffa".to_vec()),
+                ])
+                .unwrap();
+        }
+        pager
+    }
+
+    fn mixed_text(row: u64) -> String {
+        format!("r{row:04}{}", "x".repeat(1000))
+    }
+
+    #[test]
+    fn json_export_keeps_null_empty_and_invalid_utf8_across_pages() {
+        let pager = spilled_mixed_pager();
+        let mut out = Vec::new();
+        assert_eq!(
+            super::json::write_json(&pager, &mut out, 400, DbDriverKind::Sqlite).unwrap(),
+            400
+        );
+        let mut expected = String::from("[");
+        for row in 0..400u64 {
+            expected.push_str(if row == 0 { "\n  {" } else { ",\n  {" });
+            expected.push_str(&format!(
+                r#""text":"{}","null":null,"empty":"","bad":"\\xff61"}}"#,
+                mixed_text(row)
+            ));
+        }
+        expected.push_str("\n]\n");
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
     #[test]
     fn json_export_preserves_native_values_and_rejects_duplicate_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -818,5 +866,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn markdown_export_keeps_null_empty_and_invalid_utf8_across_pages() {
+        let pager = spilled_mixed_pager();
+        let mut out = Vec::new();
+        assert_eq!(
+            super::markup::Markup::Markdown
+                .write(&pager, &mut out, 400, DbDriverKind::Sqlite)
+                .unwrap(),
+            400
+        );
+        // Invalid UTF-8 becomes hex text \xff61, whose backslash is escaped as &#92;
+        let mut expected =
+            String::from("| text | null | empty | bad |\n| --- | --- | --- | --- |\n");
+        for row in 0..400u64 {
+            expected.push_str(&format!(
+                "| {} | *NULL* |  | &#92;xff61 |\n",
+                mixed_text(row)
+            ));
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    #[test]
+    fn every_export_format_fails_on_an_unreadable_spilled_page_and_keeps_the_destination() {
+        let dialect = SqlDialect(DbDriverKind::Sqlite);
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Json,
+            ExportFormat::Html,
+            ExportFormat::Markdown,
+            ExportFormat::Sql,
+        ] {
+            let pager = spilled_mixed_pager();
+            pager.break_spill_file_for_test().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let name = format.extension();
+            let path = dir.path().join(format!("result.{name}"));
+            std::fs::write(&path, "previous").unwrap();
+
+            let Err(err) = write_export(&path, format, &pager, 400, dialect, "\"t\"") else {
+                panic!("{name}: export of an unreadable page succeeded");
+            };
+            assert!(format!("{err:#}").contains("row 0"), "{name}: {err:#}");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "previous",
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read_dir(dir.path()).unwrap().count(),
+                1,
+                "{name} leaves no temporary file"
+            );
+        }
     }
 }

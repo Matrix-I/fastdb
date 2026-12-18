@@ -716,6 +716,80 @@ fn full_export_streams_all_rows_to_csv_and_sql() {
 }
 
 #[test]
+fn full_export_keeps_null_empty_and_binary_cells_across_pages() {
+    db_wire::get_runtime().block_on(async {
+        let driver = Arc::new(SqliteDriver::new_memory());
+        driver
+            .execute_schema_ddl("CREATE TABLE t (id INTEGER, txt TEXT, bin BLOB)")
+            .await
+            .unwrap();
+        driver
+            .execute_schema_ddl("INSERT INTO t VALUES (1, NULL, X'FF61'), (2, '', NULL)")
+            .await
+            .unwrap();
+        // 300 rows of 1 KB text seal several 64 KiB pages
+        let filler = "x".repeat(1000);
+        for id in 3..=302 {
+            driver
+                .execute_schema_ddl(&format!("INSERT INTO t VALUES ({id}, '{filler}', NULL)"))
+                .await
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let export = |format, path: std::path::PathBuf| {
+            let driver = driver.clone();
+            async move {
+                let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                let (progress_tx, _) = tokio::sync::watch::channel(0);
+                let settings = db_wire::transfer::export::FullExportSettings {
+                    format,
+                    csv_options: db_wire::transfer::csv::CsvOptions::default(),
+                    target_table: "t".into(),
+                    dialect: db_wire::sql::SqlDialect(db_wire::DbDriverKind::Sqlite),
+                };
+                let count = db_wire::transfer::export::run_full_export(
+                    driver,
+                    "SELECT id, txt, bin FROM t ORDER BY id".into(),
+                    &path,
+                    settings,
+                    cancel_rx,
+                    progress_tx,
+                )
+                .await
+                .unwrap();
+                assert_eq!(count, 302);
+                std::fs::read_to_string(&path).unwrap()
+            }
+        };
+
+        // CSV: NULL is the \N token, empty text an empty field, invalid UTF-8 hex text
+        let csv = export(
+            db_wire::transfer::export::FullExportFormat::Csv,
+            dir.path().join("t.csv"),
+        )
+        .await;
+        let lines: Vec<_> = csv.lines().collect();
+        assert_eq!(lines.len(), 303);
+        assert_eq!(lines[0], "id,txt,bin");
+        assert_eq!(lines[1], r"1,\N,\xff61");
+        assert_eq!(lines[2], r"2,,\N");
+        assert_eq!(lines[302], format!(r"302,{filler},\N"));
+
+        // SQL: NULL keyword, '' for empty text, a binary literal for invalid UTF-8
+        let sql = export(
+            db_wire::transfer::export::FullExportFormat::Sql,
+            dir.path().join("t.sql"),
+        )
+        .await;
+        let insert = "INSERT INTO t (\"id\", \"txt\", \"bin\") VALUES (\n";
+        assert!(sql.contains(&format!("{insert}'1', NULL, X'ff61');\n")));
+        assert!(sql.contains(&format!("{insert}'2', '', NULL);\n")));
+        assert!(sql.ends_with(&format!("{insert}'302', '{filler}', NULL);\n")));
+        assert_eq!(sql.matches(insert).count(), 302);
+    });
+}
+
+#[test]
 fn full_export_reports_progress_and_cancel_keeps_previous_file() {
     db_wire::get_runtime().block_on(async {
         let driver = Arc::new(SqliteDriver::new_memory());

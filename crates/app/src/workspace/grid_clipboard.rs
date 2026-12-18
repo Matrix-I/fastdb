@@ -1,7 +1,7 @@
 use super::*;
 use db_wire::{export::write_csv_field, sql::SqlDialect};
 use std::io::{self, Write};
-use ui_grid::{Changeset, GridSelection, resolve_cell};
+use ui_grid::{Changeset, GridSelection, RowRef};
 
 const CLIPBOARD_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -66,6 +66,34 @@ impl SelectionSnapshot {
         })
     }
 
+    /// Cell texts of one grid row, staged edits and inserted rows included. As in
+    /// `resolve_cell`, a staged edit wins over the stored cell and `None` is SQL NULL; unlike
+    /// it, a fetched row on an unreadable page is an error.
+    fn row_values(&self, row: u64, columns: &[usize]) -> anyhow::Result<Vec<Option<String>>> {
+        match self.changeset.resolve_row(row) {
+            RowRef::New(index) => Ok(columns
+                .iter()
+                .map(|&col| {
+                    self.changeset
+                        .inserted_rows
+                        .get(index)
+                        .and_then(|r| r.values.get(col).cloned().flatten())
+                })
+                .collect()),
+            RowRef::Fetched(fetched) => Ok(self.pager.try_with_row(fetched, |cells| {
+                columns
+                    .iter()
+                    .map(|&col| match self.changeset.edited_value(fetched, col) {
+                        Some(edited) => edited.map(str::to_string),
+                        None => cells
+                            .cell(col)
+                            .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+                    })
+                    .collect()
+            })?),
+        }
+    }
+
     fn serialize(
         &self,
         format: CopyFormat,
@@ -95,6 +123,9 @@ impl SelectionSnapshot {
             } else {
                 std::borrow::Cow::Borrowed(self.columns.as_slice())
             };
+            // Resolve the row before writing any of it, so an unreadable page fails the
+            // copy instead of putting NULLs on the clipboard.
+            let values = self.row_values(row, &columns)?;
             if columns.is_empty() {
                 writeln!(output, "{}", dialect.default_insert(target)?)?;
                 continue;
@@ -113,7 +144,7 @@ impl SelectionSnapshot {
                 }
                 output.write_all(b") VALUES (")?;
             }
-            for (index, &col) in columns.iter().enumerate() {
+            for (index, value) in values.iter().enumerate() {
                 if index > 0 {
                     output.write_all(match format {
                         CopyFormat::Tsv => b"\t",
@@ -121,7 +152,6 @@ impl SelectionSnapshot {
                         CopyFormat::Sql => b", ",
                     })?;
                 }
-                let value = resolve_cell(&self.pager, &self.changeset, row, col);
                 match format {
                     CopyFormat::Tsv => {
                         output.write_all(value.as_deref().unwrap_or_default().as_bytes())?
@@ -663,6 +693,40 @@ mod tests {
         writer.write_all(b"abc").unwrap();
         assert!(writer.write_all(b"d").is_err());
         assert_eq!(writer.bytes, b"abc");
+    }
+
+    #[test]
+    fn copy_fails_on_an_unreadable_spilled_page_instead_of_copying_nulls() {
+        let pager = Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("text", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        // About 1 KiB per row seals several 64 KiB pages, so page 0 spills.
+        for row in 0..400u64 {
+            pager
+                .append_row([Some(format!("r{row:04}{}", "x".repeat(1000)))])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        let mut grid = VirtualDataGrid::new(Some(pager), Theme::dark());
+        grid.selection
+            .set_range(GridCoord { row: 0, col: 0 }, GridCoord { row: 1, col: 0 });
+        let snapshot = SelectionSnapshot::capture(&grid).unwrap();
+        for format in [CopyFormat::Tsv, CopyFormat::Csv, CopyFormat::Sql] {
+            let error = snapshot
+                .serialize(
+                    format,
+                    SqlDialect(DbDriverKind::Postgres),
+                    "\"t\"",
+                    CLIPBOARD_LIMIT,
+                )
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("row 0"),
+                "{format:?}: {error:#}"
+            );
+        }
     }
 
     #[test]
