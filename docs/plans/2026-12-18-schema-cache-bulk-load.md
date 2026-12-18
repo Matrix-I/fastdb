@@ -406,3 +406,14 @@ Release builds, same Mac, 2026-12-19: `cargo run --release -p sql-intel --exampl
 | 10,000 tables × 10 columns | 239.9, 259.0, 255.2 | 71.1, 72.5, 73.9 |
 
 The per-row path re-measured after the change: 25.7, 25.0, 25.0 (2,000 × 5) and 241.7, 283.8, 262.1 (10,000 × 10), so the bulk load is about 3.7× faster at both sizes. Lookup latency (investigation, unchanged): p99 ≤ 0.17 ms at 10,000 × 10.
+
+Lookup latency (investigation, 2026-12-18; temporary release example over `SchemaCache`, `SqlCompleter::complete` timed for table-prefix, `schema.`, alias-column and all-table column prefixes, 1,000 calls each; example removed afterwards):
+- 2,000 × 5: worst p99 0.050 ms (a column search across all tables).
+- 10,000 × 10: worst p99 0.168 ms, max 0.218 ms; table-prefix p99 0.038 ms; alias column p99 0.006 ms.
+- Lock wait: refresh and lookup both run on the UI thread, so they cannot overlap; `replace_all` holds the lock for the whole reload (~72 ms at 10,000 × 10), still on the UI thread.
+
+## Deviations
+- Tasks 1 and 2 share one commit: the example measures the per-row path and `replace_all` side by side, so it changed in both tasks.
+- The `schema_cache_load_tests` module imports `super::{ColumnMeta, load_schema_cache}` instead of `super::*`: the glob import hit "recursion limit reached while expanding #[test]" in `connections.rs` (cause not investigated; gpui's `test` macro suspected).
+- `replace_all` uses SQLite's default DEFERRED transaction: the only connection sits behind the cache's `Mutex`, so no other reader or writer can observe it mid-reload.
+- Known gap (review, Minor): if `replace_all` fails, `apply_schema_metadata_for` logs a warning and keeps the previous autocomplete schema while the navigator shows the new metadata, until the next successful refresh. An in-memory insert failing is close to unreachable.
