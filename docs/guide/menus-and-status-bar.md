@@ -14,8 +14,9 @@ shortcuts work on both platforms (see [Keyboard shortcuts](shortcuts.md)).
 | Window | Toggle Navigator, Toggle Theme, Zoom In (Editor), Zoom Out (Editor), Reset Zoom (Editor) |
 | Help | Check for Updates..., About FastDB |
 
-- Each File and SQL Editor entry does what its shortcut does. Edit entries act
-  in the focused field.
+- Each File and SQL Editor entry that has a shortcut does what the shortcut
+  does. Add Connection and Cancel Query have none. Edit entries act in the
+  focused field.
 - While a dialog or popup is open, or the navigator search field or an in-place
   cell edit has the keyboard, only Edit entries act. File and SQL Editor entries
   do nothing.
@@ -28,8 +29,9 @@ shortcuts work on both platforms (see [Keyboard shortcuts](shortcuts.md)).
 
 A one-line bar under the workspace shows, from left to right:
 
-- **Connection**: the active tab's connection name, or "No connection" when
-  there is none.
+- **Connection**: the active tab's connection name; with no tab, or a tab without a
+  connection, the navigator's active connection. "No connection" when there is
+  none.
 - **Transaction**: "Transaction: Auto" or "Transaction: Manual" for the active
   tab.
 - **Last result** (right-aligned) for the active tab:
@@ -39,7 +41,10 @@ A one-line bar under the workspace shows, from left to right:
   - "N rows affected in X ms" for a statement without a result set. When the
     provider reports no count, it reads "Done in X ms".
   - "Error: <first line>" in the theme's error color. Cancelled and timed-out
-    runs show here too.
+    runs show here too. This is the tab's latest error, so it also shows
+    messages that are not from a run (for example "Save or Cancel result edits
+    before switching results" or a failed session setting). It stays until the
+    next run or a successful save.
 
 After **Fetch next**, the time is that of the last chunk. An editable-result
 load shows 0 ms.
