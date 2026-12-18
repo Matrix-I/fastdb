@@ -220,7 +220,7 @@ graph TD
 
 ### Phase 3 · Architecture and updater verification
 
-- [ ] **P3-01 · VERIFY FIRST · Script parser consolidation.** Identify a failing case within the documented execution policy or agree on a dialect change. Preserve transaction preflight, persistent-session rules and rejection of an invalid script before its first write. Evaluate Tree-sitter against those cases before retiring the lexer.
+- [x] **P3-01 · VERIFY FIRST · Script parser consolidation.** Identify a failing case within the documented execution policy or agree on a dialect change. Preserve transaction preflight, persistent-session rules and rejection of an invalid script before its first write. Evaluate Tree-sitter against those cases before retiring the lexer. Investigated 2026-12-18: 25 edge cases across six dialects split correctly; no failing case within the documented policy, so the lexer stays. PostgreSQL `E''` strings are now accepted ([plan](2026-12-18-pg-e-strings-in-scripts.md)).
 - [ ] **P3-02 · VERIFY FIRST · Autocomplete cache.** Measure lookup latency and lock wait with representative schema sizes during refresh. Consider a trie only if lookup or contention misses an agreed latency target.
 - [ ] **P3-03 · VERIFY FIRST · Keyboard action routing.** Identify a concrete routing failure or an agreed keybinding requirement. Trace focus and shortcut precedence before migrating handlers.
 - [ ] **P3-04 · VERIFY FIRST · Workspace decomposition.** Identify a state invariant that current ownership makes difficult to enforce. For the startup I/O concern, measure time to first frame with representative saved connections. Use those findings to scope the refactor.

@@ -59,7 +59,7 @@ Execution starts by committing this plan file on its own (`docs: add postgresql 
 **Files:** `crates/sql-intel/src/script.rs:352-358`, `:422-426`, `:538-539` and its `mod tests` (line 637); `crates/app/src/workspace/query_plan.rs` `mod tests` (line 350); `docs/guide/sql-editor.md:32`; `docs/plans/2026-11-03-codebase-architecture-improvements.md:223`
 **Interfaces:** No signature changes. `split_script_policy(sql: &str, postgres: bool)` (parameter renamed).
 
-- [ ] Add to `mod tests` in `script.rs` (line 637; not `transaction_tests`):
+- [x] Add to `mod tests` in `script.rs` (line 637; not `transaction_tests`):
 
 ```rust
     #[test]
@@ -113,7 +113,7 @@ Execution starts by committing this plan file on its own (`docs: add postgresql 
     }
 ```
 
-- [ ] Add to `mod tests` in `crates/app/src/workspace/query_plan.rs` (line 350), and add `plan_statement` to its `use super::{…}` list:
+- [x] Add to `mod tests` in `crates/app/src/workspace/query_plan.rs` (line 350), and add `plan_statement` to its `use super::{…}` list:
 
 ```rust
     #[test]
@@ -126,8 +126,8 @@ Execution starts by committing this plan file on its own (`docs: add postgresql 
 ```
 
   If the returned statement differs only by a trailing `;` or by whitespace from what `split_for_provider` yields for `SELECT 1` in the existing tests, match that form. Do not loosen the comparison to `is_ok()`.
-- [ ] Run `cargo test -p sql-intel e_strings`. Expected: `postgres_scripts_accept_backslash_escapes_in_e_strings` FAILS with `Script splitting/formatting does not support backslashes in string literals…`; `backslashes_outside_postgres_e_strings_stay_rejected` passes.
-- [ ] In `split_script_policy` (line 538), rename the parameter and scan E strings on the PostgreSQL paths:
+- [x] Run `cargo test -p sql-intel e_strings`. Expected: `postgres_scripts_accept_backslash_escapes_in_e_strings` FAILS with `Script splitting/formatting does not support backslashes in string literals…`; `backslashes_outside_postgres_e_strings_stay_rejected` passes.
+- [x] In `split_script_policy` (line 538), rename the parameter and scan E strings on the PostgreSQL paths:
 
 ```rust
 /// `postgres` marks the PostgreSQL session paths: they allow transaction control and
@@ -137,13 +137,13 @@ fn split_script_policy(sql: &str, postgres: bool) -> Result<Vec<String>, String>
 ```
 
   and replace the one later use of `transactions` in that function (`(!transactions && matches!(…))`) with `postgres`.
-- [ ] In `split_script_with_transactions` (line 356) and `split_session_script` (line 425), replace `let scanned = tokens(statement)?;` with `let scanned = tokens_policy(statement, true)?;`.
-- [ ] Run `cargo test -p fastdb-app postgres_explain_accepts`; expect PASS after the change (it fails before: run it once before the change and record the failure as RED).
-- [ ] Run `cargo test -p sql-intel`; expect PASS, with every existing test unchanged (including `all_boundaries_are_rejected_before_any_script_execution`, which still rejects `'a\b'`).
-- [ ] In `docs/guide/sql-editor.md:32`, replace the last sentence of the **Vendor batch syntax** bullet with: "GO repetition counts, MySQL executable comments and mode-dependent backslash quoting are rejected; PostgreSQL `E'…'` strings may use backslash escapes."
-- [ ] In the architecture plan, tick P3-01 and append: "Investigated 2026-12-18: 25 edge cases across six dialects split correctly; no failing case within the documented policy, so the lexer stays. PostgreSQL `E''` strings are now accepted ([plan](2026-12-18-pg-e-strings-in-scripts.md))."
-- [ ] Run `cargo fmt --all`.
-- [ ] Ready to commit (code): `crates/sql-intel/src/script.rs`, `crates/app/src/workspace/query_plan.rs` — "feat(sql-intel): accept postgresql e strings with backslash escapes in scripts"; then (docs) `docs/guide/sql-editor.md`, the architecture plan and this plan — "docs: document postgresql e strings in scripts"
+- [x] In `split_script_with_transactions` (line 356) and `split_session_script` (line 425), replace `let scanned = tokens(statement)?;` with `let scanned = tokens_policy(statement, true)?;`.
+- [x] Run `cargo test -p fastdb-app postgres_explain_accepts`; expect PASS after the change (it fails before: run it once before the change and record the failure as RED).
+- [x] Run `cargo test -p sql-intel`; expect PASS, with every existing test unchanged (including `all_boundaries_are_rejected_before_any_script_execution`, which still rejects `'a\b'`).
+- [x] In `docs/guide/sql-editor.md:32`, replace the last sentence of the **Vendor batch syntax** bullet with: "GO repetition counts, MySQL executable comments and mode-dependent backslash quoting are rejected; PostgreSQL `E'…'` strings may use backslash escapes."
+- [x] In the architecture plan, tick P3-01 and append: "Investigated 2026-12-18: 25 edge cases across six dialects split correctly; no failing case within the documented policy, so the lexer stays. PostgreSQL `E''` strings are now accepted ([plan](2026-12-18-pg-e-strings-in-scripts.md))."
+- [x] Run `cargo fmt --all`.
+- [x] Ready to commit (code): `crates/sql-intel/src/script.rs`, `crates/app/src/workspace/query_plan.rs` — "feat(sql-intel): accept postgresql e strings with backslash escapes in scripts"; then (docs) `docs/guide/sql-editor.md`, the architecture plan and this plan — "docs: document postgresql e strings in scripts"
 
 ### Task 2: Verification
 **Type:** docs · **Test level:** full suite
