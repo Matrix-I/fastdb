@@ -548,4 +548,51 @@ mod tests {
             );
         }
     }
+
+    /// Rows of 1 KiB text, a NULL and an empty cell: 400 rows fill about six pages
+    const MIXED_ROWS: u64 = 400;
+
+    fn mixed_text(row: u64) -> Vec<u8> {
+        format!("{row:06}-{}", "x".repeat(1000)).into_bytes()
+    }
+
+    fn mixed_pager() -> QueryResultPager {
+        QueryResultPager::new(vec![
+            ColumnMeta::new("text", DataType::Text),
+            ColumnMeta::new("null", DataType::Text),
+            ColumnMeta::new("empty", DataType::Text),
+        ])
+        .unwrap()
+        .with_max_resident_pages(2)
+    }
+
+    /// Rows around the first rollover, the first (spilled) row and the last (active) row
+    fn mixed_probe_rows(pager: &QueryResultPager) -> [u64; 4] {
+        let rollover = pager.page_row_starts.read()[1];
+        [0, rollover - 1, rollover, MIXED_ROWS - 1]
+    }
+
+    fn assert_mixed_rows(pager: &QueryResultPager) {
+        assert_eq!(pager.total_rows(), MIXED_ROWS);
+        assert!(
+            pager.spiller.lock().is_page_spilled(0),
+            "page 0 must be read back from disk"
+        );
+        for row in mixed_probe_rows(pager) {
+            assert_eq!(pager.get_cell(row, 0), Some(mixed_text(row)), "row {row}");
+            assert_eq!(pager.get_cell(row, 1), None, "row {row}");
+            assert_eq!(pager.get_cell(row, 2), Some(Vec::new()), "row {row}");
+        }
+    }
+
+    #[test]
+    fn null_and_empty_cells_survive_rollover_and_spill_through_append_row() {
+        let pager = mixed_pager();
+        for row in 0..MIXED_ROWS {
+            pager
+                .append_row([Some(mixed_text(row)), None, Some(Vec::new())])
+                .unwrap();
+        }
+        assert_mixed_rows(&pager);
+    }
 }
