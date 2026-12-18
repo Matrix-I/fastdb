@@ -149,29 +149,33 @@ impl RowChanges {
             } else {
                 key_cols
             };
-            Ok(cols
-                .iter()
-                .map(|&c| -> anyhow::Result<String> {
-                    Ok(match pager.get_cell(row, c) {
-                        Some(bytes) => {
-                            let literal = if pager.columns[c].data_type == crate::DataType::Bytea {
-                                crate::value::binary_literal(
-                                    &crate::value::source_binary(&bytes, dialect.0)?,
-                                    dialect.0,
-                                )
-                            } else {
-                                crate::filter::value_literal(
-                                    dialect.0,
-                                    std::str::from_utf8(&bytes)?,
-                                )
-                            };
-                            format!("{} = {}", col_name(c), literal)
-                        }
-                        None => format!("{} IS NULL", col_name(c)),
+            // An unreadable spilled page is an error: reading it as NULL would emit
+            // `IS NULL` predicates that target the wrong rows
+            let predicates = pager.try_with_row(row, |cells| {
+                cols.iter()
+                    .map(|&c| -> anyhow::Result<String> {
+                        Ok(match cells.cell(c) {
+                            Some(bytes) => {
+                                let literal =
+                                    if pager.columns[c].data_type == crate::DataType::Bytea {
+                                        crate::value::binary_literal(
+                                            &crate::value::source_binary(bytes, dialect.0)?,
+                                            dialect.0,
+                                        )
+                                    } else {
+                                        crate::filter::value_literal(
+                                            dialect.0,
+                                            std::str::from_utf8(bytes)?,
+                                        )
+                                    };
+                                format!("{} = {}", col_name(c), literal)
+                            }
+                            None => format!("{} IS NULL", col_name(c)),
+                        })
                     })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-                .join(" AND "))
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })??;
+            Ok(predicates.join(" AND "))
         };
 
         let mut statements = Vec::new();
@@ -501,5 +505,37 @@ mod tests {
                 .plan_sql("t", &users(), &[0], SqlDialect(DbDriverKind::Postgres))
                 .is_err()
         );
+    }
+    #[test]
+    fn unreadable_spilled_row_fails_instead_of_matching_null_keys() {
+        let pager = QueryResultPager::new(vec![
+            ColumnMeta::new("id", DataType::Int4),
+            ColumnMeta::new("username", DataType::Text),
+        ])
+        .unwrap()
+        .with_max_resident_pages(2);
+        // 300 KiB of rows seal about five pages, so page 0 is spilled
+        let filler = "x".repeat(1024);
+        for id in 0..300u32 {
+            pager
+                .append_row([
+                    Some(id.to_string().into_bytes()),
+                    Some(filler.clone().into_bytes()),
+                ])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        let dialect = SqlDialect(DbDriverKind::Postgres);
+
+        let mut update = RowChanges::default();
+        update.changes.insert((0, 1), Some("new".into()));
+        let err = update.plan_sql("t", &pager, &[0], dialect).unwrap_err();
+        assert!(format!("{err:#}").contains("row 0"), "{err:#}");
+
+        // Without a key every column identifies the row; DELETE must fail the same way
+        let mut delete = RowChanges::default();
+        delete.deleted_rows.insert(0);
+        let err = delete.plan_sql("t", &pager, &[], dialect).unwrap_err();
+        assert!(format!("{err:#}").contains("row 0"), "{err:#}");
     }
 }

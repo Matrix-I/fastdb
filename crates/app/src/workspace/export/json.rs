@@ -22,15 +22,18 @@ pub(super) fn write_json(
     let rows = rows.min(pager.total_rows());
     for row in 0..rows {
         writer.write_all(if row == 0 { b"\n  {" } else { b",\n  {" })?;
-        for (index, column) in pager.columns.iter().enumerate() {
-            if index > 0 {
-                writer.write_all(b",")?;
+        // One page lookup per row; cells are borrowed from the page
+        pager.try_with_row(row, |cells| -> anyhow::Result<()> {
+            for (index, column) in pager.columns.iter().enumerate() {
+                if index > 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *writer, &column.name)?;
+                writer.write_all(b":")?;
+                write_value(writer, cells.cell(index), column.data_type, provider)?;
             }
-            serde_json::to_writer(&mut *writer, &column.name)?;
-            writer.write_all(b":")?;
-            let bytes = pager.get_cell(row, index);
-            write_value(writer, bytes.as_deref(), column.data_type, provider)?;
-        }
+            Ok(())
+        })??;
         writer.write_all(b"}")?;
     }
     if rows > 0 {

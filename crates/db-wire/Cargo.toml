@@ -31,5 +31,9 @@ tempfile = "3.17"
 
 odbc-api = { version = "29", default-features = false, features = ["odbc_version_3_80", "vendored-unix-odbc", "wide"] }
 
+[dev-dependencies]
+# Fault hooks for tests of consumers that must fail on an unreadable spilled page
+mem-engine = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"

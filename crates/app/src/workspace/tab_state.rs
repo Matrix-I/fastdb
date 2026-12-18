@@ -671,8 +671,14 @@ impl TabState {
         let num_cols = source.num_cols() as usize;
         let available = source.total_rows();
         while append.copied < available {
-            let row = (0..num_cols).map(|c| source.get_cell(append.copied, c));
-            target.append_row(row).map_err(|e| format!("{e:#}"))?;
+            // An unreadable spilled source page fails the fetch instead of copying NULLs
+            source
+                .try_with_row(append.copied, |row| {
+                    let cells: Vec<Option<&[u8]>> = (0..num_cols).map(|c| row.cell(c)).collect();
+                    target.append_cells(&cells)
+                })
+                .and_then(|appended| appended)
+                .map_err(|e| format!("{e:#}"))?;
             append.copied += 1;
         }
         Ok(())
@@ -1120,6 +1126,35 @@ mod append_tests {
             QueryStatus::Failed(_)
         ));
         assert_eq!(old.total_rows(), 0);
+    }
+
+    #[test]
+    fn unreadable_spilled_fetch_page_fails_instead_of_appending_nulls() {
+        let cache = Arc::new(sql_intel::SchemaCache::new().unwrap());
+        let mut tab = TabState::table(1, "public", "t", ui_core::theme::Theme::dark(), cache);
+        let columns = || vec![ColumnMeta::new("val", DataType::Text)];
+        let old = Arc::new(QueryResultPager::new(columns()).unwrap());
+        tab.current_result.grid.set_pager(old.clone());
+        tab.begin_fetch(true, true);
+        // 300 rows of about 1 KiB seal several pages; page 0 spills under a 2-page budget
+        let next = Arc::new(
+            QueryResultPager::new(columns())
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        tab.apply_stream_event(StreamEvent::SchemaReady(next.clone()));
+        for row in 0..300u32 {
+            let text = format!("{row:06}-{}", "x".repeat(1024));
+            next.append_row([Some(text.into_bytes())]).unwrap();
+        }
+        next.break_spill_file_for_test().unwrap();
+
+        let status = tab.apply_stream_event(StreamEvent::PageAppended { total_rows: 300 });
+        let QueryStatus::Failed(error) = status else {
+            panic!("expected a failed fetch, got {status:?}");
+        };
+        assert!(error.contains("row 0"), "{error}");
+        assert_eq!(old.total_rows(), 0, "no unreadable row is appended as NULL");
     }
 }
 

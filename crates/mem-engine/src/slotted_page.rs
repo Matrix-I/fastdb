@@ -97,15 +97,22 @@ impl SlottedPage {
         I: IntoIterator<Item = Option<C>>,
         C: AsRef<[u8]>,
     {
-        let cell_vec: Vec<Option<C>> = cells.into_iter().collect();
+        let cells: Vec<Option<C>> = cells.into_iter().collect();
+        self.try_append_cells(&cells)
+    }
+
+    /// `try_append_row` for a borrowed row: writes the null bitmap, end offsets and cell
+    /// bytes straight into the payload. Missing columns are NULL; extra cells are ignored.
+    pub fn try_append_cells<C: AsRef<[u8]>>(&mut self, cells: &[Option<C>]) -> bool {
         let num_cols = self.num_cols as usize;
         let bitmap_len = num_cols.div_ceil(8);
         let offsets_len = num_cols * 4;
-
-        let mut data_len = 0;
-        for bytes in cell_vec.iter().take(num_cols).flatten() {
-            data_len += bytes.as_ref().len();
-        }
+        let data_len: usize = cells
+            .iter()
+            .take(num_cols)
+            .flatten()
+            .map(|bytes| bytes.as_ref().len())
+            .sum();
 
         let needed_bytes = bitmap_len + offsets_len + data_len;
         let total_est = self.payload.len() + needed_bytes + (self.row_offsets.len() + 1) * 4;
@@ -115,35 +122,29 @@ impl SlottedPage {
             return false;
         }
 
-        let row_start = self.payload.len() as u32;
-        self.row_offsets.push(row_start);
+        let row_start = self.payload.len();
+        self.row_offsets.push(row_start as u32);
 
-        // 1. Build Null Bitmap
-        let mut null_bitmap = vec![0u8; bitmap_len];
-        for i in 0..num_cols {
-            let is_null = !matches!(cell_vec.get(i), Some(Some(_)));
-            if is_null {
-                null_bitmap[i / 8] |= 1 << (i % 8);
-            }
-        }
-        self.payload.extend_from_slice(&null_bitmap);
+        // Grow in the same steps as separate bitmap, offset and data appends, so
+        // `heap_bytes` (the resident byte budget) sees the same capacity
+        let offsets_start = row_start + bitmap_len;
+        self.payload.resize(offsets_start, 0);
+        self.payload.resize(offsets_start + offsets_len, 0);
+        self.payload.reserve(data_len);
 
-        // 2. Build Cell Offsets & Data
         let mut curr_offset: u32 = 0;
-        let mut cell_offsets = Vec::with_capacity(offsets_len);
-        let mut data_bytes = Vec::with_capacity(data_len);
-
         for i in 0..num_cols {
-            if let Some(Some(bytes)) = cell_vec.get(i) {
-                let slice = bytes.as_ref();
-                curr_offset += slice.len() as u32;
-                data_bytes.extend_from_slice(slice);
+            match cells.get(i) {
+                Some(Some(bytes)) => {
+                    let slice = bytes.as_ref();
+                    curr_offset += slice.len() as u32;
+                    self.payload.extend_from_slice(slice);
+                }
+                _ => self.payload[row_start + i / 8] |= 1 << (i % 8),
             }
-            cell_offsets.extend_from_slice(&curr_offset.to_le_bytes());
+            let pos = offsets_start + i * 4;
+            self.payload[pos..pos + 4].copy_from_slice(&curr_offset.to_le_bytes());
         }
-
-        self.payload.extend_from_slice(&cell_offsets);
-        self.payload.extend_from_slice(&data_bytes);
         self.row_count += 1;
 
         true
@@ -275,5 +276,66 @@ mod tests {
         let big = vec![7u8; 100 * 1024];
         assert!(page.try_append_row([Some(big.as_slice())]));
         assert!(page.heap_bytes() >= big.len());
+    }
+
+    #[test]
+    fn row_bytes_encode_null_bitmap_end_offsets_and_data() {
+        let mut page = SlottedPage::with_capacity(0, 3);
+        assert!(page.try_append_row([Some(&b"ab"[..]), None, Some(&b""[..])]));
+        // Bitmap 0b010 (column 1 is NULL), cumulative end offsets 2, 2, 2, then "ab"
+        assert_eq!(
+            page.payload,
+            [0b010, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, b'a', b'b']
+        );
+        assert_eq!(page.row_offsets, [0]);
+        assert_eq!(page.get_cell(0, 2), Some(&b""[..]));
+        assert_eq!(page.get_cell(0, 1), None);
+    }
+
+    #[test]
+    fn appending_borrowed_cells_writes_the_same_row_bytes() {
+        let cells: [Option<&[u8]>; 3] = [Some(b"ab"), None, Some(b"")];
+        let mut page = SlottedPage::with_capacity(0, 3);
+        assert!(page.try_append_cells(&cells));
+        assert_eq!(
+            page.payload,
+            [0b010, 2, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, b'a', b'b']
+        );
+        let mut short = SlottedPage::with_capacity(0, 2);
+        assert!(short.try_append_cells(&[Some(b"x".as_slice())]));
+        assert_eq!(short.get_cell(0, 1), None);
+    }
+
+    #[test]
+    fn missing_columns_are_null_and_extra_cells_are_dropped() {
+        let mut page = SlottedPage::with_capacity(0, 2);
+        assert!(page.try_append_row([Some(&b"x"[..])]));
+        assert!(page.try_append_row([Some(&b"y"[..]), Some(&b"z"[..]), Some(&b"extra"[..])]));
+        assert_eq!(page.get_cell(0, 0), Some(&b"x"[..]));
+        assert_eq!(page.get_cell(0, 1), None);
+        assert_eq!(page.get_cell(1, 1), Some(&b"z"[..]));
+        // Each row: 1 bitmap byte + 2 x 4 offset bytes + its data
+        assert_eq!(page.payload.len(), (1 + 8 + 1) + (1 + 8 + 2));
+    }
+
+    #[test]
+    fn full_page_refuses_a_row_and_stays_unchanged() {
+        let mut page = SlottedPage::with_capacity(0, 1);
+        let half = vec![1u8; PAGE_SIZE / 2];
+        assert!(page.try_append_row([Some(half.as_slice())]));
+        let before = (
+            page.payload.clone(),
+            page.row_offsets.clone(),
+            page.row_count,
+        );
+        assert!(!page.try_append_row([Some(half.as_slice())]));
+        assert_eq!(
+            (
+                page.payload.clone(),
+                page.row_offsets.clone(),
+                page.row_count
+            ),
+            before
+        );
     }
 }

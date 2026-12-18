@@ -80,8 +80,7 @@ impl RowSink {
 
     /// Appends the buffered cells as a row, notifying on page rollover or every frame
     pub fn commit_row(&mut self) -> Result<()> {
-        let cell_slices: Vec<Option<&[u8]>> = self.cells.iter().map(|c| c.as_deref()).collect();
-        let (total_rows, rollover) = match self.pager.append_row(cell_slices) {
+        let (total_rows, rollover) = match self.pager.append_cells(&self.cells) {
             Ok(r) => r,
             Err(e) => return Err(report_error(&self.event_tx, format!("{e:#}"))),
         };
@@ -162,6 +161,35 @@ mod notice_tests {
 mod tests {
     use super::*;
     use mem_engine::DataType;
+
+    #[test]
+    fn committed_rows_keep_null_and_empty_cells_apart() {
+        let (tx, _rx) = flume::unbounded();
+        let mut sink = RowSink::start(
+            vec![
+                ColumnMeta::new("a", DataType::Text),
+                ColumnMeta::new("b", DataType::Text),
+            ],
+            tx,
+            Instant::now(),
+        )
+        .unwrap();
+        let pager = Arc::clone(&sink.pager);
+        let cells = sink.cells_mut();
+        cells[0] = None;
+        cells[1] = Some(Vec::new());
+        sink.commit_row().unwrap();
+        let cells = sink.cells_mut();
+        cells[0] = Some(b"x".to_vec());
+        cells[1] = None;
+        sink.commit_row().unwrap();
+
+        assert_eq!(pager.total_rows(), 2);
+        assert_eq!(pager.get_cell(0, 0), None);
+        assert_eq!(pager.get_cell(0, 1), Some(Vec::new()));
+        assert_eq!(pager.get_cell(1, 0), Some(b"x".to_vec()));
+        assert_eq!(pager.get_cell(1, 1), None);
+    }
 
     #[test]
     fn slow_consumer_coalesces_progress_without_losing_result_rows() {
