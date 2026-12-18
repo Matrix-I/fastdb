@@ -44,21 +44,29 @@ impl Markup {
                 Self::Html => b"<tr>",
                 Self::Markdown => b"|",
             })?;
-            for (index, column) in pager.columns.iter().enumerate() {
-                let text = pager
-                    .get_cell(row, index)
-                    .map(|bytes| {
-                        if column.data_type == DataType::Bytea {
-                            let bytes = value::source_binary(&bytes, provider)?;
-                            Ok::<_, anyhow::Error>(value::hex_text(&bytes))
-                        } else {
-                            Ok(String::from_utf8(bytes)
-                                .unwrap_or_else(|error| value::hex_text(error.as_bytes())))
-                        }
-                    })
-                    .transpose()?;
-                self.cell(writer, text.as_deref(), false)?;
-            }
+            // One page lookup per row; valid UTF-8 is borrowed from the page
+            pager.with_row(row, |cells| -> anyhow::Result<()> {
+                for (index, column) in pager.columns.iter().enumerate() {
+                    let text = cells
+                        .cell(index)
+                        .map(|bytes| {
+                            if column.data_type == DataType::Bytea {
+                                let bytes = value::source_binary(bytes, provider)?;
+                                Ok::<_, anyhow::Error>(std::borrow::Cow::Owned(value::hex_text(
+                                    &bytes,
+                                )))
+                            } else {
+                                Ok(match std::str::from_utf8(bytes) {
+                                    Ok(text) => std::borrow::Cow::Borrowed(text),
+                                    Err(_) => std::borrow::Cow::Owned(value::hex_text(bytes)),
+                                })
+                            }
+                        })
+                        .transpose()?;
+                    self.cell(writer, text.as_deref(), false)?;
+                }
+                Ok(())
+            })?;
             writer.write_all(match self {
                 Self::Html => b"</tr>\n",
                 Self::Markdown => b"\n",

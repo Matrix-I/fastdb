@@ -867,4 +867,26 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn markdown_export_keeps_null_empty_and_invalid_utf8_across_pages() {
+        let pager = spilled_mixed_pager();
+        let mut out = Vec::new();
+        assert_eq!(
+            super::markup::Markup::Markdown
+                .write(&pager, &mut out, 400, DbDriverKind::Sqlite)
+                .unwrap(),
+            400
+        );
+        // Invalid UTF-8 becomes hex text \xff61, whose backslash is escaped as &#92;
+        let mut expected =
+            String::from("| text | null | empty | bad |\n| --- | --- | --- | --- |\n");
+        for row in 0..400u64 {
+            expected.push_str(&format!(
+                "| {} | *NULL* |  | &#92;xff61 |\n",
+                mixed_text(row)
+            ));
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
 }
