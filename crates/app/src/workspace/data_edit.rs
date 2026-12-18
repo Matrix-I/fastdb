@@ -32,7 +32,7 @@ fn read_original_cell(
 ) -> Result<Option<Vec<u8>>, String> {
     pager
         .try_with_row(row, |cells| cells.cell(col).map(<[u8]>::to_vec))
-        .map_err(|error| format!("Cannot read original cell: {error:#}"))
+        .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error:#}"))
 }
 
 /// Text the cell editor opens with: the staged value if any, else the original. Fails when
@@ -43,7 +43,7 @@ fn editor_seed(grid: &VirtualDataGrid, row: u64, col: usize) -> Result<String, S
     };
     ui_grid::try_resolve_cell(pager, &grid.changeset, row, col)
         .map(Option::unwrap_or_default)
-        .map_err(|error| format!("Cannot read original cell: {error}"))
+        .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error}"))
 }
 
 /// Stages the editor's text for its cell as one undo step. Nothing is staged when the
@@ -95,6 +95,23 @@ fn commit_editor(
         return Err(message);
     }
     Ok(Some(edit))
+}
+
+/// Prefix of the banner shown when a cell's original value cannot be read back
+/// from a spilled page.
+const UNREADABLE_CELL_PREFIX: &str = "Cannot read original cell";
+
+/// Whether `message` is an unreadable-cell banner that a later successful edit
+/// step makes stale; any other message is unrelated and must stay.
+fn is_stale_cell_read_error(message: Option<&str>) -> bool {
+    message.is_some_and(|message| message.starts_with(UNREADABLE_CELL_PREFIX))
+}
+
+/// Drops a stale unreadable-cell banner after a successful begin, commit or cancel.
+pub(super) fn clear_stale_cell_read_error(tab: &mut TabState) {
+    if is_stale_cell_read_error(tab.current_result.last_error.as_deref()) {
+        tab.current_result.last_error = None;
+    }
 }
 
 /// Drops the "Save or Cancel ..." departure-guard banner once nothing is staged,
@@ -240,6 +257,7 @@ impl Workspace {
             caret: usize::MAX,
             anchor: Some(0),
         });
+        clear_stale_cell_read_error(tab);
         self.input.cell_edit_history.clear();
         self.input.is_filter_focused = false;
         self.blur_fetch_size();
@@ -280,6 +298,7 @@ impl Workspace {
                 return false;
             }
         };
+        clear_stale_cell_read_error(tab);
         if let Some(view) = tab
             .record_view
             .as_mut()
@@ -353,7 +372,7 @@ impl Workspace {
                     Ok(page) => page,
                     Err(error) => {
                         tab.current_result.last_error =
-                            Some(format!("Cannot read original cell: {error}"));
+                            Some(format!("{UNREADABLE_CELL_PREFIX}: {error}"));
                         cx.notify();
                         return;
                     }
@@ -937,8 +956,9 @@ impl Workspace {
 #[cfg(test)]
 mod value_tests {
     use super::{
-        CellEdit, clear_pending_edit_guard_error, commit_editor, duplicate_cell, editor_seed,
-        stage_cell_text, validate_duplicate_range,
+        CellEdit, UNREADABLE_CELL_PREFIX, clear_pending_edit_guard_error, commit_editor,
+        duplicate_cell, editor_seed, is_stale_cell_read_error, stage_cell_text,
+        validate_duplicate_range,
     };
     use crate::workspace::TabState;
     use db_wire::{DatabaseDriver, DbDriverKind, SqliteDriver};
@@ -1109,6 +1129,17 @@ mod value_tests {
             !grid.changeset.is_dirty(),
             "a no-op edit staged an overwrite with a NULL original"
         );
+    }
+
+    #[test]
+    fn stale_unreadable_cell_banner_is_cleared_but_other_messages_are_kept() {
+        let stale = format!("{UNREADABLE_CELL_PREFIX}: page lost");
+        assert!(is_stale_cell_read_error(Some(&stale)));
+        assert!(!is_stale_cell_read_error(Some("Connection lost")));
+        assert!(!is_stale_cell_read_error(Some(
+            "Save or Cancel row edits before continuing"
+        )));
+        assert!(!is_stale_cell_read_error(None));
     }
 
     #[test]
