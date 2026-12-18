@@ -64,10 +64,29 @@ pub(super) fn copy_outcome<E: std::fmt::Display>(result: Result<Option<String>, 
 
 impl CopyOutcome {
     pub(super) fn apply(self, footer_message: &mut Option<String>, cx: &mut App) {
+        if let Some(text) = self.update_footer(footer_message) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    /// Updates the footer for this outcome and returns the text to put on the clipboard.
+    fn update_footer(self, footer_message: &mut Option<String>) -> Option<String> {
         match self {
-            Self::Clipboard(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            Self::Failed(message) => *footer_message = Some(message),
-            Self::Nothing => {}
+            Self::Clipboard(text) => {
+                // A successful copy retires an earlier failure notice; other messages stay.
+                if footer_message
+                    .as_deref()
+                    .is_some_and(|message| message.starts_with(COPY_FAILED_PREFIX))
+                {
+                    *footer_message = None;
+                }
+                Some(text)
+            }
+            Self::Failed(message) => {
+                *footer_message = Some(message);
+                None
+            }
+            Self::Nothing => None,
         }
     }
 }
@@ -586,6 +605,30 @@ mod tests {
                 Some("Copy superseded by a newer request")
             );
         }
+    }
+
+    #[test]
+    fn copy_outcome_clears_a_stale_copy_failure_on_success() {
+        let mut footer = Some("Copy failed: page 0 unreadable".to_string());
+        let text = CopyOutcome::Clipboard("a".into()).update_footer(&mut footer);
+        assert_eq!(text.as_deref(), Some("a"));
+        assert_eq!(footer, None);
+    }
+
+    #[test]
+    fn copy_outcome_keeps_unrelated_footer_messages_on_success() {
+        let mut footer = Some("Exported 3 rows".to_string());
+        let text = CopyOutcome::Clipboard("a".into()).update_footer(&mut footer);
+        assert_eq!(text.as_deref(), Some("a"));
+        assert_eq!(footer.as_deref(), Some("Exported 3 rows"));
+    }
+
+    #[test]
+    fn copy_outcome_failure_sets_the_footer_and_returns_no_text() {
+        let mut footer = None;
+        let text = CopyOutcome::Failed("Copy failed: x".into()).update_footer(&mut footer);
+        assert_eq!(text, None);
+        assert_eq!(footer.as_deref(), Some("Copy failed: x"));
     }
 
     #[test]
