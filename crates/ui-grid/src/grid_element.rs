@@ -92,9 +92,9 @@ pub fn resolve_cell(
             .and_then(|r| r.values.get(col).cloned().flatten()),
         RowRef::Fetched(f) => match changeset.edited_value(f, col) {
             Some(v) => v.map(str::to_string),
-            None => pager
-                .get_cell(f, col)
-                .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            // GPUI needs an owned String; build it from the page's bytes without first
+            // copying them into a Vec
+            None => pager.with_cell(f, col, |b| String::from_utf8_lossy(b).into_owned()),
         },
     }
 }
