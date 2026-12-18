@@ -85,6 +85,16 @@ pub fn extract_parameters(sql: &str) -> Vec<SqlParameter> {
     scan_parameters(sql, AtSignMode::BindParameter)
 }
 
+/// True when the quote at `quote_at` directly follows a standalone `E`/`e` word, which makes
+/// it a PostgreSQL escape string. Mirrors `explicit_e` in `script.rs`: the `E` must not be the
+/// tail of a longer word (letters, digits, `_`, `$`, non-ASCII) and no space may separate it.
+fn follows_standalone_e(b: &[u8], quote_at: usize) -> bool {
+    let is_word_byte = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || c >= 128;
+    quote_at >= 1
+        && b[quote_at - 1].eq_ignore_ascii_case(&b'e')
+        && (quote_at == 1 || !is_word_byte(b[quote_at - 2]))
+}
+
 fn scan_parameters(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
     let mut params = Vec::new();
     let b = sql.as_bytes();
@@ -129,9 +139,13 @@ fn scan_parameters(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
 
         // Quoted string literal: `'...'`
         if b[i] == b'\'' {
+            let escape_string = follows_standalone_e(b, i);
             i += 1;
             while i < len {
-                if b[i] == b'\'' {
+                if escape_string && b[i] == b'\\' {
+                    // PostgreSQL E'...': a backslash consumes the next byte (`\'`, `\\`).
+                    i = (i + 2).min(len);
+                } else if b[i] == b'\'' {
                     i += 1;
                     if i < len && b[i] == b'\'' {
                         i += 1; // Escaped quote ''
@@ -570,5 +584,73 @@ mod tests {
             value: "10".into(),
         }];
         assert!(substitute_parameters(sql, &bindings).is_err());
+    }
+
+    fn spans(sql: &str) -> Vec<(String, usize, usize)> {
+        extract_parameters(sql)
+            .into_iter()
+            .map(|p| (p.name, p.start_byte, p.end_byte))
+            .collect()
+    }
+
+    #[test]
+    fn e_string_backslash_quote_does_not_expose_literal_text_as_parameter() {
+        assert!(spans(r"SELECT E'it\'s :name'").is_empty());
+        assert!(spans(r"SELECT e'it\'s :name'").is_empty());
+    }
+
+    #[test]
+    fn e_string_backslash_quote_does_not_hide_following_parameters() {
+        let sql = r"SELECT E'it\'s', :id";
+        let start = sql.find(":id").unwrap();
+        assert_eq!(spans(sql), vec![(":id".to_string(), start, start + 3)]);
+
+        let sql = r"SELECT E'a\'b' WHERE x = $1";
+        let start = sql.find("$1").unwrap();
+        assert_eq!(spans(sql), vec![("$1".to_string(), start, start + 2)]);
+    }
+
+    #[test]
+    fn e_string_double_backslash_and_doubled_quote_are_handled() {
+        let sql = r"SELECT E'a\\', E'b''c\'d', :p";
+        let start = sql.find(":p").unwrap();
+        assert_eq!(spans(sql), vec![(":p".to_string(), start, start + 2)]);
+    }
+
+    #[test]
+    fn substitution_leaves_e_string_literal_untouched() {
+        let sql = r"SELECT E'it\'s :name', :id";
+        let bindings = [ParamBinding {
+            name: ":id".into(),
+            param_type: ParamType::Integer,
+            value: "7".into(),
+        }];
+        assert_eq!(
+            substitute_parameters(sql, &bindings).unwrap(),
+            r"SELECT E'it\'s :name', 7"
+        );
+    }
+
+    #[test]
+    fn plain_string_backslash_is_not_an_escape() {
+        let sql = r"SELECT 'a\' , :p";
+        let start = sql.find(":p").unwrap();
+        assert_eq!(spans(sql), vec![(":p".to_string(), start, start + 2)]);
+    }
+
+    #[test]
+    fn e_suffix_of_longer_identifier_or_spaced_quote_is_not_an_escape_string() {
+        for sql in [
+            r"SELECT xE'a\' , :p",
+            r"SELECT E 'a\' , :p",
+            r"SELECT $E'a\' , :p",
+        ] {
+            let start = sql.find(":p").unwrap();
+            assert_eq!(
+                spans(sql),
+                vec![(":p".to_string(), start, start + 2)],
+                "{sql}"
+            );
+        }
     }
 }
