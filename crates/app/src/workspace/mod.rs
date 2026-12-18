@@ -86,6 +86,7 @@ mod session_controls;
 mod software_update;
 mod sql_script;
 mod staged_cell;
+mod status_bar;
 mod tab_context_menu;
 mod table_session;
 mod table_transaction;
