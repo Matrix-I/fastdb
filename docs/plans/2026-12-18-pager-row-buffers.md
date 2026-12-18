@@ -14,6 +14,7 @@
 ## Decision Log
 - Defer the spill-file bound (user, 2026-12-18) → not posted: no ticket; recorded in the architecture plan's follow-ups bullet (Task 11) and the PR description.
 - Fail instead of writing NULL when a spilled page cannot be read back (whole-branch review, rounds 1-2, 2026-12-18; under the user's goal to fix every issue that needs no GUI) → `try_with_row` returns the read error; every export loop, the database-to-database transfer, the fetch-next copy, the grid-edit WHERE builder and the grid clipboard copy use it, and `with_row`/`get_cell` stay infallible for display. Recorded in the PR description.
+- Cmd/Ctrl+C (Edit > Copy) and the text view's Copy still read unreadable spilled rows as empty/NULL (review round 4) → user (2026-12-19): open the PR now and fix them on a follow-up branch; recorded in the guide, `not-built-yet.md` and the PR description.
 
 ## Scope Map
 Invariant: a row stored through any ingest path reads back with the same cells (SQL NULL distinct from empty bytes, bytes unchanged) on every page, active, cached or spilled, and every export writes the same bytes as before.
