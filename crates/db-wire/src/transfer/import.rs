@@ -1324,6 +1324,9 @@ mod tests {
             )
             .await;
 
+            // The failed write stays the main error; the stuck reader is only a cleanup problem
+            let error = outcome.error.as_ref().expect("the write error");
+            assert!(format!("{error:#}").contains("CHECK"), "{error:#}");
             let cleanup = outcome
                 .cleanup_error
                 .as_ref()
