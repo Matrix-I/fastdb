@@ -205,6 +205,18 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_ordering_by_itself_gets_one_order_by_despite_a_backslash() {
+        for provider in [SqlServer, Sqlite, Oracle, Db2, Postgres, MySql] {
+            let filter = r"path = 'C:\temp' ORDER BY id";
+            let (has_order, has_limit) = filter_paging(filter, provider);
+            assert_eq!((has_order, has_limit), (true, false), "{provider:?}");
+            let suffix = db_wire::sql::table_page_suffix(provider, 50, 0, has_order);
+            let sql = filtered_select("t", filter, "", &suffix);
+            assert_eq!(sql.matches("ORDER BY").count(), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn suffixes_survive_a_filter_ending_in_a_line_comment() {
         let sql = filtered_select("t", "x = 1 -- note", " ORDER BY id", " LIMIT 10");
         assert_eq!(

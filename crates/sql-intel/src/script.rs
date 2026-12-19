@@ -25,7 +25,7 @@ fn tokens(sql: &str) -> Result<Vec<Token<'_>>, String> {
 /// backtick as an operator character and `[`/`]` as ordinary characters, as the PostgreSQL
 /// server does (scan.l: `non_newline [^\n\r]`, `op_chars`, `self`).
 fn tokens_policy(sql: &str, postgres: bool) -> Result<Vec<Token<'_>>, String> {
-    scan_tokens(sql, postgres, false, postgres, !postgres)
+    scan_tokens(sql, postgres, false, postgres, !postgres, None)
 }
 
 fn scan_tokens(
@@ -34,6 +34,7 @@ fn scan_tokens(
     boundaries_only: bool,
     cr_ends_line_comment: bool,
     vendor_identifier_quotes: bool,
+    backslash_reading: Option<ScriptDialect>,
 ) -> Result<Vec<Token<'_>>, String> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
@@ -107,6 +108,10 @@ fn scan_tokens(
                         i += 1;
                         continue;
                     }
+                    if let Some(dialect) = backslash_reading {
+                        i += backslash_run(b, i, quote, dialect)?;
+                        continue;
+                    }
                     return Err("Script splitting/formatting does not support backslashes in string literals; execute the selected statement instead".into());
                 }
                 if b[i] == quote {
@@ -155,11 +160,41 @@ fn scan_tokens(
     Ok(out)
 }
 
+/// Bytes to read as ordinary characters for the backslash at `b[i]` inside a literal or quoted
+/// identifier closed by `quote` (not a PostgreSQL `E''` string), as `dialect`'s server reads it.
+/// SQLite, Oracle and Db2 read a backslash as an ordinary character. So does SQL Server, except
+/// that a backslash before LF or CRLF continues a string over the line break; the token
+/// boundaries stay the same but such a filter is refused rather than read. PostgreSQL plain
+/// strings (`standard_conforming_strings`) and MySQL/MariaDB strings (`NO_BACKSLASH_ESCAPES`)
+/// escape the next byte or not depending on a session setting: both readings end the literal
+/// at the same quote unless an odd run of backslashes stands right before a quote, which is
+/// refused. PostgreSQL identifiers and MySQL backtick identifiers never escape.
+fn backslash_run(b: &[u8], i: usize, quote: u8, dialect: ScriptDialect) -> Result<usize, String> {
+    use ScriptDialect::*;
+    let run = b[i..].iter().take_while(|&&byte| byte == b'\\').count();
+    let session_dependent = match dialect {
+        Postgres => quote == b'\'',
+        MySql => quote != b'`',
+        SqlServer => {
+            let rest = &b[i + 1..];
+            if rest.starts_with(b"\n") || rest.starts_with(b"\r\n") {
+                return Err("A backslash before a line break continues a SQL Server string".into());
+            }
+            false
+        }
+        Sqlite | Oracle | Db2 => false,
+    };
+    if session_dependent && run % 2 == 1 && b.get(i + run) == Some(&quote) {
+        return Err("A backslash before a quote depends on the session's escape setting".into());
+    }
+    Ok(if dialect == SqlServer { 1 } else { run })
+}
+
 /// Execute needs boundaries, not syntax validation or parser error recovery.
 /// Quoted contents and nested queries cannot start an independent statement.
 pub(crate) fn execute_statement_ranges(sql: &str) -> Vec<(usize, usize)> {
     // Boundary mode retains incomplete tokens instead of returning syntax errors.
-    let scanned = scan_tokens(sql, true, true, false, true)
+    let scanned = scan_tokens(sql, true, true, false, true, None)
         .expect("boundary-only scanning accepts incomplete SQL");
     let significant: Vec<_> = scanned
         .into_iter()
@@ -563,9 +598,9 @@ pub fn filter_clauses(sql: &str, dialect: ScriptDialect) -> Option<FilterClauses
         return None;
     }
     let scanned = match dialect {
-        Postgres => scan_tokens(sql, true, false, true, false),
-        SqlServer => scan_tokens(sql, false, false, true, true),
-        _ => scan_tokens(sql, false, false, false, true),
+        Postgres => scan_tokens(sql, true, false, true, false, Some(dialect)),
+        SqlServer => scan_tokens(sql, false, false, true, true, Some(dialect)),
+        _ => scan_tokens(sql, false, false, false, true, Some(dialect)),
     }
     .ok()?;
     if filter_lexing_unknown(sql, &scanned, dialect) {
@@ -990,5 +1025,43 @@ mod filter_clause_tests {
         // SQL Server nests block comments, so the whole text is one comment.
         let nested = clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", SqlServer).unwrap();
         assert!(!nested.limit);
+    }
+
+    #[test]
+    fn backslashes_in_literals_are_read_the_way_each_server_reads_them() {
+        // An ordinary character in plain literals on these servers.
+        for dialect in [SqlServer, Sqlite, Oracle, Db2, Postgres] {
+            let c = clauses(r"path = 'C:\temp' ORDER BY id", dialect).unwrap();
+            assert!(c.order_by && !c.limit, "{dialect:?}");
+            let c = clauses(r"x = 'a\' ORDER BY id", dialect);
+            if dialect == Postgres {
+                assert!(c.is_none(), "standard_conforming_strings decides");
+            } else {
+                assert!(c.unwrap().order_by, "{dialect:?}");
+            }
+        }
+        assert!(clauses(r#""a\b" = 1 LIMIT 1"#, Postgres).unwrap().limit);
+        // T-SQL continues a string literal after a backslash before LF or CRLF.
+        assert!(clauses("x = 'a\\\nb' ORDER BY id", SqlServer).is_none());
+        assert!(clauses("x = 'a\\\r\nb' ORDER BY id", SqlServer).is_none());
+        assert!(clauses("x = \"a\\\nb\" ORDER BY id", SqlServer).is_none());
+        assert!(
+            clauses("x = 'a\\\rb' ORDER BY id", SqlServer)
+                .unwrap()
+                .order_by
+        );
+        // E strings escape; a plain string's escapes follow standard_conforming_strings, so
+        // only a reading that ends the literal at the same quote either way is trusted.
+        let c = clauses(r"x = E'a\'b' ORDER BY id", Postgres).unwrap();
+        assert!(c.order_by);
+        assert!(clauses(r"x = 'a\' AND y = ' LIMIT 1 --'", Postgres).is_none());
+        assert!(clauses(r"x = 'a\\' LIMIT 1", Postgres).unwrap().limit);
+        // MySQL: NO_BACKSLASH_ESCAPES decides, so likewise; backticks never escape.
+        let c = clauses(r"path = 'C:\temp' ORDER BY id", MySql).unwrap();
+        assert!(c.order_by);
+        assert!(clauses(r"x = 'a\\' LIMIT 1", MySql).unwrap().limit);
+        assert!(clauses(r#"x = "a\\\"" LIMIT 1"#, MySql).is_none());
+        assert!(clauses(r"x = 'a\' AND y = ' LIMIT 1 -- '", MySql).is_none());
+        assert!(clauses(r"`a\` = 1 LIMIT 1", MySql).unwrap().limit);
     }
 }
