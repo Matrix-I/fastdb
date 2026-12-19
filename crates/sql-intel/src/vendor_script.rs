@@ -349,7 +349,7 @@ fn check_directive_comment(
 /// (tokenize.c) end it only at `\n`. Oracle and Db2 do not document whether a lone `\r` ends
 /// it, so such a comment is refused rather than guessed, as are other line breaks (VT, FF,
 /// NEL, U+2028, U+2029) on SQL Server, Oracle and Db2.
-fn line_comment_end(sql: &str, start: usize, dialect: ScriptDialect) -> Result<usize, String> {
+pub fn line_comment_end(sql: &str, start: usize, dialect: ScriptDialect) -> Result<usize, String> {
     let bytes = sql.as_bytes();
     let mut i = start;
     while i < bytes.len() && bytes[i] != b'\n' {
