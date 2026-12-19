@@ -80,6 +80,13 @@ pub(super) fn collect_bound_values(
             continue;
         };
         push(&literal);
+        // SQL Server splits a value after a backslash that precedes a line break into several
+        // quoted parts, and a syntax error echoes only one of them.
+        for part in quoted_parts(&literal) {
+            if part.chars().count() >= MIN_REDACTED_FRAGMENT_CHARS {
+                push(&part);
+            }
+        }
         if let Some(hex) = literal
             .strip_prefix("(_utf8mb4 X'")
             .and_then(|rest| rest.strip_suffix("')"))
@@ -88,7 +95,9 @@ pub(super) fn collect_bound_values(
             // MySQL and MariaDB cut the text after "near" to 80 characters (ER_PARSE_ERROR
             // `%-.80s`), so an echo may hold only the start of the hex digits. Scrub every
             // start long enough not to match unrelated words; shorter ones reveal under 4 bytes.
-            for len in (MIN_ECHOED_HEX_DIGITS..hex.len().min(PARSE_ERROR_ECHO_CHARS + 1)).rev() {
+            for len in
+                (MIN_REDACTED_FRAGMENT_CHARS..hex.len().min(PARSE_ERROR_ECHO_CHARS + 1)).rev()
+            {
                 push(&hex[..len]);
             }
         }
@@ -98,8 +107,34 @@ pub(super) fn collect_bound_values(
 
 /// Characters of statement text a MySQL/MariaDB syntax error repeats after "near".
 const PARSE_ERROR_ECHO_CHARS: usize = 80;
-/// Shortest start of a hex string value that redaction scrubs (4 bytes of the value).
-const MIN_ECHOED_HEX_DIGITS: usize = 8;
+/// Shortest piece of a written value that redaction scrubs on its own (a hex string start
+/// of 4 bytes, or one part of a split SQL Server value); shorter pieces would match ordinary
+/// words in error messages.
+const MIN_REDACTED_FRAGMENT_CHARS: usize = 8;
+
+/// The contents of each `'...'` literal in `literal`, with `''` read as `'`.
+fn quoted_parts(literal: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut chars = literal.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut part = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            part.push(c);
+        }
+        parts.push(part);
+    }
+    parts
+}
 
 pub(super) fn param_dialect(provider: DbDriverKind) -> ParamDialect {
     let at_sign = match provider {
@@ -944,6 +979,41 @@ mod tests {
         assert_eq!(
             values,
             vec!["yes", "-5", "it's", "'it''s'", "2024-01-02", "'2024-01-02'"]
+        );
+    }
+
+    #[test]
+    fn each_part_of_a_split_sql_server_value_is_redacted() {
+        let value = "C:\\private_dir\\\nqa_hidden_binding_w04\\\r\nab\\\ncd";
+        let bindings = vec![ParamInputState {
+            name: "p".into(),
+            param_type: ParamType::String,
+            value_text: value.into(),
+            value_caret: 0,
+            value_anchor: None,
+            value_history: LineHistory::default(),
+        }];
+        let dialect = super::param_dialect(db_wire::DbDriverKind::SqlServer);
+        let literal = sql_intel::format_param_value(ParamType::String, value, dialect).unwrap();
+        assert_eq!(
+            literal,
+            "(CAST('C:\\private_dir\\' AS VARCHAR(MAX)) + '\nqa_hidden_binding_w04\\' + '\r\nab\\' + '\ncd')"
+        );
+        let values = collect_bound_values(&bindings, dialect);
+        let rules = RedactionRules {
+            statements: Vec::new(),
+            values: values.clone(),
+        };
+        // A syntax error echoes one literal of the concatenation, not the whole value.
+        for part in ["C:\\private_dir\\", "\nqa_hidden_binding_w04\\"] {
+            let error = format!("Incorrect syntax near '{part}'.");
+            let redacted = redact_error(&error, &rules);
+            assert!(!redacted.contains(part), "{redacted:?}");
+        }
+        // Parts shorter than 8 characters would scrub unrelated words from every error.
+        assert!(
+            !values.iter().any(|v| v == "\r\nab\\" || v == "\ncd"),
+            "{values:?}"
         );
     }
 
