@@ -7,8 +7,8 @@
 use super::script_tools::tool;
 use super::*;
 use sql_intel::{
-    AtSignMode, ParamBinding, ParamDialect, ParamType, StringEscapes, distinct_parameter_names,
-    extract_parameters_with_dialect, substitute_parameters_with_dialect,
+    AtSignMode, ParamBinding, ParamDialect, ParamType, ScannerStyle, StringEscapes,
+    distinct_parameter_names, extract_parameters_with_dialect, substitute_parameters_with_dialect,
 };
 
 const OMITTED_STATEMENT: &str = "-- statement with bound values omitted";
@@ -83,9 +83,18 @@ pub(super) fn param_dialect(provider: DbDriverKind) -> ParamDialect {
         | DbDriverKind::Db2
         | DbDriverKind::Sqlite => StringEscapes::Standard,
     };
+    let scanner = match provider {
+        DbDriverKind::MySql | DbDriverKind::MariaDb => ScannerStyle::MySql,
+        DbDriverKind::Postgres => ScannerStyle::Postgres,
+        DbDriverKind::SqlServer
+        | DbDriverKind::Oracle
+        | DbDriverKind::Db2
+        | DbDriverKind::Sqlite => ScannerStyle::Standard,
+    };
     ParamDialect {
         at_sign,
         string_escapes,
+        scanner,
     }
 }
 

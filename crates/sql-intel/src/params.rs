@@ -34,11 +34,27 @@ pub enum StringEscapes {
     PostgresEscapeStrings,
 }
 
+/// Which comment and quoting forms the provider's server recognises, so the scanner never
+/// reads text as a literal or comment that the server reads as code (or the reverse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScannerStyle {
+    /// SQLite and ODBC providers: `--` and non-nesting `/* */` comments; `$` is an ordinary
+    /// identifier character, so there is no dollar quoting.
+    #[default]
+    Standard,
+    /// PostgreSQL: `/* */` comments nest and `$tag$...$tag$` is a string literal.
+    Postgres,
+    /// MySQL/MariaDB: `#` starts a line comment, `--` does only when followed by whitespace or
+    /// a control character, `/* */` does not nest, and there is no dollar quoting.
+    MySql,
+}
+
 /// Per-provider lexical rules shared by parameter detection and substitution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ParamDialect {
     pub at_sign: AtSignMode,
     pub string_escapes: StringEscapes,
+    pub scanner: ScannerStyle,
 }
 
 pub fn extract_parameters_with_dialect(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
@@ -105,7 +121,9 @@ pub struct ParamBinding {
 }
 
 /// Scans SQL text and returns all parameter occurrences in order of appearance.
-/// String literals (`'...'`, `$$...$$`) and comments (`--...`, `/*...*/`) are ignored.
+/// Uses the standard dialect: string literals (`'...'`) and comments (`--...`, `/*...*/`) are
+/// ignored; provider-specific forms such as PostgreSQL `$$...$$` need
+/// [`extract_parameters_with_dialect`].
 /// PostgreSQL type casts (`::type`) are not treated as parameters.
 pub fn extract_parameters(sql: &str) -> Vec<SqlParameter> {
     scan_parameters(sql, ParamDialect::default())
@@ -115,15 +133,34 @@ pub fn extract_parameters(sql: &str) -> Vec<SqlParameter> {
 /// it a PostgreSQL escape string. Mirrors `explicit_e` in `script.rs`: the `E` must not be the
 /// tail of a longer word (letters, digits, `_`, `$`, non-ASCII) and no space may separate it.
 fn follows_standalone_e(b: &[u8], quote_at: usize) -> bool {
-    let is_word_byte = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || c >= 128;
     quote_at >= 1
         && b[quote_at - 1].eq_ignore_ascii_case(&b'e')
         && (quote_at == 1 || !is_word_byte(b[quote_at - 2]))
 }
 
+/// Bytes that continue an unquoted identifier (letters, digits, `_`, `$`, non-ASCII).
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') || c >= 128
+}
+
+/// Byte length of the line comment starting at `b[0]`, if the provider reads one there.
+fn line_comment_start(b: &[u8], scanner: ScannerStyle) -> Option<usize> {
+    match b {
+        [b'#', ..] if scanner == ScannerStyle::MySql => Some(1),
+        // MySQL reads `--` as a comment only before whitespace, a control character or the end
+        // of input; otherwise `1--1` is `1 - -1`.
+        [b'-', b'-', next, ..] if scanner == ScannerStyle::MySql => {
+            (next.is_ascii_whitespace() || next.is_ascii_control()).then_some(2)
+        }
+        [b'-', b'-', ..] => Some(2),
+        _ => None,
+    }
+}
+
 fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
     let mode = dialect.at_sign;
     let backslash_escapes = dialect.string_escapes == StringEscapes::Backslash;
+    let scanner = dialect.scanner;
     let mut params = Vec::new();
     let b = sql.as_bytes();
     let len = b.len();
@@ -138,21 +175,22 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Line comment: `--`
-        if i + 1 < len && b[i] == b'-' && b[i + 1] == b'-' {
-            i += 2;
+        // Line comment: `--`, and `#` on MySQL
+        if let Some(opener) = line_comment_start(&b[i..], scanner) {
+            i += opener;
             while i < len && b[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
 
-        // Block comment: `/* ... */`
+        // Block comment: `/* ... */`, nesting only on PostgreSQL
         if i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
+            let nests = scanner == ScannerStyle::Postgres;
             i += 2;
             let mut depth = 1;
             while i < len && depth > 0 {
-                if i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
+                if nests && i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
                     depth += 1;
                     i += 2;
                 } else if i + 1 < len && b[i] == b'*' && b[i + 1] == b'/' {
@@ -229,8 +267,11 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Dollar-quoted string: `$$...$$` or `$tag$...$tag$`
-        if b[i] == b'$'
+        // PostgreSQL dollar-quoted string: `$$...$$` or `$tag$...$tag$`. Elsewhere, and after
+        // an identifier byte, `$` is part of an identifier.
+        if scanner == ScannerStyle::Postgres
+            && b[i] == b'$'
+            && (i == 0 || !is_word_byte(b[i - 1]))
             && i + 1 < len
             && let Some(tag_len) = scan_dollar_quote_tag(&b[i..])
         {
@@ -370,10 +411,11 @@ fn signed_number_literal(text: String) -> String {
     }
 }
 
-/// Characters a date/time value may contain: enough for ISO 8601, time zones, month names and
-/// keywords such as `infinity`, and none that can end or escape a literal in any provider.
+/// Characters a date/time value may contain: enough for ISO 8601, time zones, month names in
+/// any script and keywords such as `infinity`, and none that can end or escape a literal in any
+/// provider.
 fn is_date_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | ':' | '.' | '+' | '/' | ',' | '_')
+    c.is_alphanumeric() || matches!(c, ' ' | '\t' | '-' | ':' | '.' | '+' | '/' | ',' | '_')
 }
 
 /// Formats a single parameter value safely according to its requested type and the provider's
@@ -425,7 +467,8 @@ pub fn format_param_value(
             // rejecting them keeps the literal closed even if a provider's escaping is unknown.
             if !trimmed.chars().all(is_date_char) {
                 return Err(
-                    "Date value may contain only letters, digits, spaces and - : . + / , _".into(),
+                    "Date value may contain only letters, digits, spaces, tabs and - : . + / , _"
+                        .into(),
                 );
             }
             Ok(quote_string_literal(trimmed, dialect.string_escapes))
@@ -552,7 +595,7 @@ mod tests {
             FROM my_table
             WHERE real_id = :real_id AND date_val > ?;
         "#;
-        let params = extract_parameters(sql);
+        let params = extract_parameters_with_dialect(sql, POSTGRES);
         assert_eq!(params.len(), 2);
         assert_eq!(params[0].name, ":real_id");
         assert_eq!(params[1].name, "?1");
@@ -569,6 +612,7 @@ mod tests {
     const POSTGRES: ParamDialect = ParamDialect {
         at_sign: AtSignMode::BindParameter,
         string_escapes: StringEscapes::PostgresEscapeStrings,
+        scanner: ScannerStyle::Postgres,
     };
 
     #[test]
@@ -577,6 +621,7 @@ mod tests {
         let odbc = ParamDialect {
             at_sign: AtSignMode::ServerVariable,
             string_escapes: StringEscapes::Standard,
+            scanner: ScannerStyle::Standard,
         };
         for (dialect, value, expected) in [
             (POSTGRES, r"C:\dir", r"E'C:\\dir'"),
@@ -746,6 +791,19 @@ mod tests {
     const MYSQL: ParamDialect = ParamDialect {
         at_sign: AtSignMode::ServerVariable,
         string_escapes: StringEscapes::Backslash,
+        scanner: ScannerStyle::MySql,
+    };
+
+    const SQLITE: ParamDialect = ParamDialect {
+        at_sign: AtSignMode::BindParameter,
+        string_escapes: StringEscapes::Standard,
+        scanner: ScannerStyle::Standard,
+    };
+
+    const ODBC: ParamDialect = ParamDialect {
+        at_sign: AtSignMode::ServerVariable,
+        string_escapes: StringEscapes::Standard,
+        scanner: ScannerStyle::Standard,
     };
 
     fn names(sql: &str, dialect: ParamDialect) -> Vec<String> {
@@ -789,6 +847,7 @@ mod tests {
             ParamDialect {
                 at_sign: AtSignMode::ServerVariable,
                 string_escapes: StringEscapes::Standard,
+                scanner: ScannerStyle::Standard,
             },
         ] {
             assert_eq!(names(r"SELECT 'a\' , :p", dialect), vec![":p"]);
@@ -911,6 +970,88 @@ mod tests {
                 substitute_parameters("SELECT 10 -:n\n, 1", &bindings).unwrap(),
                 expected
             );
+        }
+    }
+
+    const HASH_COMMENT_SQL: &str = "# don't\nSELECT ' :p'";
+
+    #[test]
+    fn mysql_hash_comment_does_not_expose_literal_text_as_parameter() {
+        assert!(names(HASH_COMMENT_SQL, MYSQL).is_empty());
+        let bindings = [bind(":p", ParamType::String, "' OR 1=1 -- ")];
+        assert_eq!(
+            substitute_parameters_with_dialect(HASH_COMMENT_SQL, &bindings, MYSQL).unwrap(),
+            HASH_COMMENT_SQL
+        );
+        assert_eq!(names("SELECT :p # :q\n, :r", MYSQL), vec![":p", ":r"]);
+    }
+
+    #[test]
+    fn hash_is_not_a_comment_outside_mysql() {
+        for dialect in [SQLITE, ODBC, POSTGRES] {
+            assert_eq!(names(HASH_COMMENT_SQL, dialect), vec![":p"], "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn mysql_double_dash_needs_whitespace_to_start_a_comment() {
+        assert!(names("SELECT 1--' \n:p '", MYSQL).is_empty());
+        assert_eq!(names("SELECT 1 -- :p\n, :q", MYSQL), vec![":q"]);
+        assert!(names("SELECT 1 --\t:p", MYSQL).is_empty());
+        assert!(names("SELECT 1 --", MYSQL).is_empty());
+    }
+
+    #[test]
+    fn dollar_inside_an_identifier_does_not_open_a_dollar_quote() {
+        for dialect in [MYSQL, SQLITE, ODBC, POSTGRES] {
+            assert!(
+                names("SELECT a$b$c, '$b$ :p'", dialect).is_empty(),
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dollar_quoting_exists_only_on_postgres() {
+        for dialect in [MYSQL, SQLITE, ODBC] {
+            assert!(
+                names("SELECT $b$c, '$b$ :p'", dialect).is_empty(),
+                "{dialect:?}"
+            );
+        }
+        assert_eq!(names("SELECT $b$c, '$b$ :p'", POSTGRES), vec![":p"]);
+        assert_eq!(names("SELECT $tag$ :p $tag$, :q", POSTGRES), vec![":q"]);
+        assert!(names("SELECT $$ :p ' $$", POSTGRES).is_empty());
+    }
+
+    #[test]
+    fn block_comments_nest_only_on_postgres() {
+        for dialect in [MYSQL, SQLITE, ODBC] {
+            assert_eq!(names("/* /* */ :p", dialect), vec![":p"], "{dialect:?}");
+        }
+        assert!(names("/* /* */ :p", POSTGRES).is_empty());
+        assert_eq!(names("/* /* */ :p */ :q", POSTGRES), vec![":q"]);
+    }
+
+    #[test]
+    fn date_values_accept_unicode_letters_and_tabs_but_not_quotes() {
+        for dialect in [SQLITE, ODBC, MYSQL, POSTGRES] {
+            for (value, expected) in [
+                ("3 décembre 2026", "'3 décembre 2026'"),
+                ("2024-01-01\t10:00", "'2024-01-01\t10:00'"),
+            ] {
+                assert_eq!(
+                    format_param_value(ParamType::Date, value, dialect).unwrap(),
+                    expected,
+                    "{dialect:?}"
+                );
+            }
+            for value in ["3 d'écembre", "3 \"décembre\"", r"3 décembre\"] {
+                assert!(
+                    format_param_value(ParamType::Date, value, dialect).is_err(),
+                    "{dialect:?} accepted {value:?}"
+                );
+            }
         }
     }
 }
