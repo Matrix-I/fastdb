@@ -420,7 +420,6 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
         // Positional parameter: `$1`, `$2`; after an identifier byte (`col$1`) it is part of
         // the identifier.
         // SQL Server has no `$n` parameters: `$1.50` is a money literal.
-        // SQL Server has no `$n` parameters: `$1.50` is a money literal.
         if b[i] == b'$'
             && scanner != ScannerStyle::SqlServer
             && (i == 0 || !is_word_byte(b[i - 1]))

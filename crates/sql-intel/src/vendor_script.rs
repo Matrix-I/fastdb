@@ -305,7 +305,7 @@ const NUL_REFUSED: &str = "Scripts containing NUL bytes are unsupported";
 
 /// True when a line comment starts at `bytes[0]`: `--`, which MySQL reads as a comment only
 /// before whitespace, a control character or the end of input, and `#` on MySQL.
-fn starts_line_comment(bytes: &[u8], dialect: ScriptDialect) -> bool {
+pub fn starts_line_comment(bytes: &[u8], dialect: ScriptDialect) -> bool {
     match bytes {
         [b'#', ..] => dialect == ScriptDialect::MySql,
         [b'-', b'-', rest @ ..] => {
@@ -344,8 +344,8 @@ fn check_directive_comment(
     }
 }
 
-/// Index of the byte ending the line comment that starts at `start`. SQL Server documents
-/// that a carriage return or a line feed ends a `--` comment; MySQL (sql_lex.cc) and SQLite
+/// Index of the byte ending the line comment that starts at `start`. PostgreSQL (scan.l) and
+/// SQL Server (documented) end a `--` comment at a carriage return or a line feed; MySQL (sql_lex.cc) and SQLite
 /// (tokenize.c) end it only at `\n`. Oracle and Db2 do not document whether a lone `\r` ends
 /// it, so such a comment is refused rather than guessed, as are other line breaks (VT, FF,
 /// NEL, U+2028, U+2029) on SQL Server, Oracle and Db2.
@@ -362,7 +362,7 @@ pub fn line_comment_end(sql: &str, start: usize, dialect: ScriptDialect) -> Resu
         }
         if bytes[i] == b'\r' {
             match dialect {
-                ScriptDialect::SqlServer => break,
+                ScriptDialect::Postgres | ScriptDialect::SqlServer => break,
                 ScriptDialect::Oracle | ScriptDialect::Db2 if bytes.get(i + 1) != Some(&b'\n') => {
                     return Err("A carriage return without a line feed inside a -- comment is unsupported; use LF or CRLF line endings".into());
                 }
@@ -397,7 +397,17 @@ fn oracle_block(words: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScriptDialect::*, split};
+    use super::{ScriptDialect::*, line_comment_end, split};
+
+    #[test]
+    fn line_comment_ends_at_cr_on_postgres_and_sql_server_only() {
+        let sql = "-- c\rX\nY";
+        assert_eq!(line_comment_end(sql, 0, Postgres), Ok(4));
+        assert_eq!(line_comment_end(sql, 0, SqlServer), Ok(4));
+        assert_eq!(line_comment_end(sql, 0, MySql), Ok(6));
+        assert_eq!(line_comment_end(sql, 0, Sqlite), Ok(6));
+        assert!(line_comment_end(sql, 0, Oracle).is_err());
+    }
 
     #[test]
     fn mysql_delimiters_preserve_compound_bodies_and_ignore_quoted_directives() {
