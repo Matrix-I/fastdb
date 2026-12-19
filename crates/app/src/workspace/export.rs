@@ -45,6 +45,7 @@ pub(super) fn sql_target(dialect: SqlDialect, schema: Option<&str>, table: Optio
 
 /// Builds a full-table read; `columns` pins the column order to the cached catalog order.
 pub(super) fn table_source_sql(
+    provider: DbDriverKind,
     target: &str,
     columns: Option<(SqlDialect, &[String])>,
     filter: &str,
@@ -60,7 +61,7 @@ pub(super) fn table_source_sql(
         },
     );
     let filter = filter.trim();
-    let upper = filter.to_uppercase();
+    let upper = super::fetch_plan::filter_code(filter, provider).to_uppercase();
     if filter.is_empty() {
         format!("SELECT {list} FROM {target}")
     } else if upper.starts_with("WHERE ") || upper.starts_with("ORDER BY ") {
@@ -283,7 +284,7 @@ impl Workspace {
             ExportFormat::Html | ExportFormat::Markdown | ExportFormat::Json => return,
         };
         let source_sql = if tab.schema_name.is_some() && tab.table_name.is_some() {
-            table_source_sql(&target, None, &tab.filter_sql)
+            table_source_sql(dialect.0, &target, None, &tab.filter_sql)
         } else if let Some(sql) = read_query(tab.current_result.script_sql.as_deref()) {
             // The active result's statement, not the whole editor buffer.
             sql
@@ -580,14 +581,30 @@ mod tests {
     fn table_sources_pin_columns_and_apply_filters() {
         let pg = SqlDialect(DbDriverKind::Postgres);
         let cols = ["id".to_string(), "a\"b".to_string()];
-        assert_eq!(table_source_sql("\"t\"", None, " "), "SELECT * FROM \"t\"");
         assert_eq!(
-            table_source_sql("\"t\"", Some((pg, &cols)), "id > 1"),
+            table_source_sql(DbDriverKind::Postgres, "\"t\"", None, " "),
+            "SELECT * FROM \"t\""
+        );
+        assert_eq!(
+            table_source_sql(DbDriverKind::Postgres, "\"t\"", Some((pg, &cols)), "id > 1"),
             "SELECT \"id\", \"a\"\"b\" FROM \"t\" WHERE id > 1"
         );
         assert_eq!(
-            table_source_sql("\"t\"", None, "order by id"),
+            table_source_sql(DbDriverKind::Postgres, "\"t\"", None, "order by id"),
             "SELECT * FROM \"t\" order by id"
+        );
+    }
+
+    #[test]
+    fn table_sources_keep_a_filter_clause_after_leading_comments() {
+        assert_eq!(
+            table_source_sql(
+                DbDriverKind::Postgres,
+                "\"t\"",
+                None,
+                "/* c */ WHERE id > 1"
+            ),
+            "SELECT * FROM \"t\" /* c */ WHERE id > 1"
         );
     }
 

@@ -76,7 +76,13 @@ impl Workspace {
             let paged = !has_limit;
             let limit_suffix = if paged { limit_suffix.as_str() } else { "" };
 
-            let sql = filtered_select(&target, filter, &order_suffix, limit_suffix);
+            let sql = filtered_select(
+                self.tab_provider(tab_idx),
+                &target,
+                filter,
+                &order_suffix,
+                limit_suffix,
+            );
             (sql, paged)
         }
     }
@@ -90,6 +96,13 @@ fn filter_paging(filter: &str, provider: DbDriverKind) -> (bool, bool) {
         .map_or((false, false), |c| {
             (c.order_by, c.limit || c.offset || c.fetch)
         })
+}
+
+/// The filter after its leading comments, so a clause keyword behind them is still found. Where
+/// the provider's comment reading is unknown the whole filter is used, as before.
+pub(super) fn filter_code(filter: &str, provider: DbDriverKind) -> &str {
+    let dialect = super::sql_script::script_dialect(provider);
+    sql_intel::vendor_script::skip_leading_comments(filter, dialect).unwrap_or(filter)
 }
 
 /// Why a table tab's filter cannot be fetched, checked before its first and every next page.
@@ -112,8 +125,14 @@ impl Workspace {
 }
 
 /// The suffixes start on a new line so a filter ending in a line comment cannot comment them out.
-fn filtered_select(target: &str, filter: &str, order_suffix: &str, limit_suffix: &str) -> String {
-    let upper = filter.to_uppercase();
+fn filtered_select(
+    provider: DbDriverKind,
+    target: &str,
+    filter: &str,
+    order_suffix: &str,
+    limit_suffix: &str,
+) -> String {
+    let upper = filter_code(filter, provider).to_uppercase();
     let clause_start = [
         "WHERE", "ORDER BY", "GROUP BY", "HAVING", "LIMIT", "OFFSET", "FETCH",
     ]
@@ -228,7 +247,7 @@ mod tests {
         // SQLite ends an open block comment at the end of input, so the page suffix would be
         // swallowed and every page would read the whole table.
         use db_wire::{DatabaseDriver, SqliteDriver};
-        let sql = filtered_select("t", "id > 0 /* note", "", " LIMIT 1");
+        let sql = filtered_select(Postgres, "t", "id > 0 /* note", "", " LIMIT 1");
         db_wire::get_runtime().block_on(async {
             let driver = SqliteDriver::new_memory();
             driver
@@ -264,22 +283,46 @@ mod tests {
             let (has_order, has_limit) = filter_paging(filter, provider);
             assert_eq!((has_order, has_limit), (true, false), "{provider:?}");
             let suffix = db_wire::sql::table_page_suffix(provider, 50, 0, has_order);
-            let sql = filtered_select("t", filter, "", &suffix);
+            let sql = filtered_select(Postgres, "t", filter, "", &suffix);
             assert_eq!(sql.matches("ORDER BY").count(), 1, "{sql}");
         }
     }
 
     #[test]
+    fn a_filter_starting_with_a_comment_keeps_its_own_clause_keyword() {
+        for provider in [Postgres, MySql, Sqlite, SqlServer, Oracle, Db2] {
+            assert_eq!(
+                filtered_select(provider, "t", "-- c\nWHERE x = 1", "", ""),
+                "SELECT * FROM t -- c\nWHERE x = 1;"
+            );
+            assert_eq!(
+                filtered_select(provider, "t", "/* c */ ORDER BY id", "", " LIMIT 5"),
+                "SELECT * FROM t /* c */ ORDER BY id\n LIMIT 5;"
+            );
+        }
+        // MySQL reads `--c` as code, so the filter is a condition.
+        assert_eq!(
+            filtered_select(MySql, "t", "--c\nWHERE x = 1", "", ""),
+            "SELECT * FROM t WHERE --c\nWHERE x = 1;"
+        );
+        // SQLite ends the comment only at LF: the WHERE after a lone CR is commented out.
+        assert_eq!(
+            filtered_select(Sqlite, "t", "-- c\rWHERE x = 1\nx = 2", "", ""),
+            "SELECT * FROM t WHERE -- c\rWHERE x = 1\nx = 2;"
+        );
+    }
+
+    #[test]
     fn suffixes_survive_a_filter_ending_in_a_line_comment() {
-        let sql = filtered_select("t", "x = 1 -- note", " ORDER BY id", " LIMIT 10");
+        let sql = filtered_select(Postgres, "t", "x = 1 -- note", " ORDER BY id", " LIMIT 10");
         assert_eq!(
             sql,
             "SELECT * FROM t WHERE x = 1 -- note\n ORDER BY id LIMIT 10;"
         );
-        let sql = filtered_select("t", "ORDER BY id", "", " LIMIT 10");
+        let sql = filtered_select(Postgres, "t", "ORDER BY id", "", " LIMIT 10");
         assert_eq!(sql, "SELECT * FROM t ORDER BY id\n LIMIT 10;");
         assert_eq!(
-            filtered_select("t", "x = 1", "", ""),
+            filtered_select(Postgres, "t", "x = 1", "", ""),
             "SELECT * FROM t WHERE x = 1;"
         );
     }

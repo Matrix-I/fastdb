@@ -493,7 +493,8 @@ impl Workspace {
         let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
         let dialect = SqlDialect(session.kind);
         let target = super::export::sql_target(dialect, Some(schema), Some(table));
-        let sql = super::export::table_source_sql(&target, Some((dialect, &names)), filter);
+        let sql =
+            super::export::table_source_sql(session.kind, &target, Some((dialect, &names)), filter);
         let source = QuerySource {
             driver,
             sql,
