@@ -24,6 +24,12 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
     if dialect == ScriptDialect::Postgres {
         return crate::split_session_script(sql);
     }
+    // SQLite stops reading at the first NUL (tokenize.c `CC_NUL`), so the rest would be dropped
+    // silently; MySQL/MariaDB end a line comment there (sql_lex.cc) and how they read on is not
+    // established. Refuse the script rather than guess its boundaries.
+    if matches!(dialect, ScriptDialect::MySql | ScriptDialect::Sqlite) && sql.contains('\0') {
+        return Err("Scripts containing NUL bytes are unsupported on this database".into());
+    }
     let bytes = sql.as_bytes();
     let mut i = 0;
     let mut start = 0;
@@ -223,6 +229,11 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
                 }
                 if bytes[i] == quote {
                     i += 1;
+                    // SQLite ends `[...]` at the first `]` (tokenize.c `CC_QUOTE2`); SQL Server
+                    // reads `]]` as a `]` inside the name.
+                    if quote == b']' && dialect == ScriptDialect::Sqlite {
+                        break;
+                    }
                     if bytes.get(i) == Some(&quote) {
                         i += 1;
                     } else {
@@ -472,5 +483,45 @@ mod tests {
                 "{dialect:?}"
             );
         }
+    }
+
+    #[test]
+    fn brackets_follow_each_providers_identifier_rules() {
+        // SQLite ends `[...]` at the first `]` (tokenize.c `CC_QUOTE2`), so the `;` is code.
+        assert_eq!(
+            split("SELECT [a]] ; SELECT 2 ]", Sqlite).unwrap(),
+            vec!["SELECT [a]] ;".to_string(), "SELECT 2 ]".to_string()]
+        );
+        // SQL Server reads `]]` as a `]` inside the identifier, so GO is part of the name.
+        assert_eq!(split("SELECT [a]]\nGO\n]", SqlServer).unwrap().len(), 1);
+        // MySQL, Oracle and Db2 do not quote with brackets.
+        for dialect in [MySql, Oracle, Db2] {
+            assert_eq!(
+                split("SELECT 1 [ FROM t; SELECT 2 ] FROM t;", dialect)
+                    .unwrap()
+                    .len(),
+                2,
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nul_bytes_are_refused_on_mysql_and_sqlite() {
+        for dialect in [MySql, Sqlite] {
+            for sql in [
+                "SELECT 1 -- c\0\n; SELECT 2;",
+                "SELECT 1 # c\0\n; SELECT 2;",
+                "SELECT '\0';",
+                "SELECT 1 /* \0 */;",
+                "SELECT 1 \0;",
+            ] {
+                if dialect == Sqlite && sql.contains('#') {
+                    continue;
+                }
+                assert!(split(sql, dialect).is_err(), "{dialect:?} {sql:?}");
+            }
+        }
+        assert!(split("SELECT 1 -- c\0\n; SELECT 2;", SqlServer).is_ok());
     }
 }

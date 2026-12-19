@@ -19,9 +19,9 @@ struct Token<'a> {
 fn tokens(sql: &str) -> Result<Vec<Token<'_>>, String> {
     tokens_policy(sql, false)
 }
-/// `postgres` reads `E''` strings, ends `--` comments at `\r` as well as `\n` and reads a
-/// backtick as an operator character, as the PostgreSQL server does (scan.l:
-/// `non_newline [^\n\r]`, `op_chars`).
+/// `postgres` reads `E''` strings, ends `--` comments at `\r` as well as `\n`, reads a
+/// backtick as an operator character and `[`/`]` as ordinary characters, as the PostgreSQL
+/// server does (scan.l: `non_newline [^\n\r]`, `op_chars`, `self`).
 fn tokens_policy(sql: &str, postgres: bool) -> Result<Vec<Token<'_>>, String> {
     scan_tokens(sql, postgres, false, postgres, !postgres)
 }
@@ -31,7 +31,7 @@ fn scan_tokens(
     escaped_e_strings: bool,
     boundaries_only: bool,
     cr_ends_line_comment: bool,
-    backtick_quotes: bool,
+    vendor_identifier_quotes: bool,
 ) -> Result<Vec<Token<'_>>, String> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
@@ -69,7 +69,9 @@ fn scan_tokens(
             if depth != 0 && !boundaries_only {
                 return Err("Unterminated SQL comment".into());
             }
-        } else if matches!(b[i], b'\'' | b'"' | b'[') || (backtick_quotes && b[i] == b'`') {
+        } else if matches!(b[i], b'\'' | b'"')
+            || (vendor_identifier_quotes && matches!(b[i], b'`' | b'['))
+        {
             kind = Kind::Quoted;
             let quote = if b[i] == b'[' { b']' } else { b[i] };
             let explicit_e = escaped_e_strings
@@ -843,6 +845,21 @@ mod persistent_tests {
             vec!["SELECT 1 `-- c\n;".to_string(), "SELECT 2".to_string()]
         );
         // Provider-neutral paths keep reading backticks as quotes.
+        assert!(split_script(sql).is_err());
+    }
+
+    #[test]
+    fn postgres_scripts_read_brackets_as_ordinary_characters() {
+        // PostgreSQL reads `[` and `]` as `self` characters (scan.l), so the `;` is inside the
+        // literal `' ] ; SELECT 2 '`.
+        let sql = "SELECT a[1], b[ ' ] ; SELECT 2 ' ]";
+        assert_eq!(split_session_script(sql).unwrap(), vec![sql.to_string()]);
+        assert_eq!(split_script_with_transactions(sql).unwrap().len(), 1);
+        assert_eq!(
+            split_session_script("SELECT a[1]; SELECT b[2]").unwrap(),
+            vec!["SELECT a[1];".to_string(), "SELECT b[2]".to_string()]
+        );
+        // Provider-neutral paths keep reading `[...]` as a quote.
         assert!(split_script(sql).is_err());
     }
 }

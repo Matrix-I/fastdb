@@ -39,7 +39,8 @@ pub enum StringEscapes {
 ///
 /// Every style reads `--` line comments, `'...'` and `"..."`; `` `...` `` is an identifier only
 /// on MySQL and SQLite. Where the server's reading is not known (whether `/* */` comments nest,
-/// what a backtick is, whether a lone `\r` ends a `--` comment), the scanner hides the rest of
+/// what a backtick is, whether a lone `\r` ends a `--` comment, what follows a NUL byte on
+/// MySQL and SQLite), the scanner hides the rest of
 /// the input: a hidden parameter reaches the server unbound and fails, while guessing wrong
 /// would expose text the server reads as part of a literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -180,6 +181,13 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
     let mode = dialect.at_sign;
     let backslash_escapes = dialect.string_escapes == StringEscapes::Backslash;
     let scanner = dialect.scanner;
+    // MySQL/MariaDB end a line comment at a NUL byte (sql_lex.cc) and SQLite stops reading the
+    // input there (tokenize.c `CC_NUL`); how MySQL reads on from it is not established, so
+    // nothing from the first NUL on is scanned.
+    let sql = match scanner {
+        ScannerStyle::MySql | ScannerStyle::Sqlite => sql.split('\0').next().unwrap_or(sql),
+        _ => sql,
+    };
     let mut params = Vec::new();
     let b = sql.as_bytes();
     let len = b.len();
@@ -1539,5 +1547,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nul_byte_hides_the_rest_on_mysql_and_sqlite() {
+        // MySQL/MariaDB end a line comment at NUL; SQLite stops reading the input there.
+        for dialect in [MYSQL, SQLITE] {
+            for sql in [
+                "SELECT :a -- c\0' :p '\n, :q",
+                "SELECT :a, '\0', :q",
+                "SELECT :a /* \0 */ :q",
+                "SELECT :a \0 :q",
+            ] {
+                assert_eq!(names(sql, dialect), vec![":a"], "{dialect:?} {sql:?}");
+            }
+        }
+        // Other providers are unchanged.
+        for dialect in [POSTGRES, SQLSERVER, ORACLE, ODBC] {
+            assert_eq!(
+                names("SELECT :a -- c\0\n, :q", dialect),
+                vec![":a", ":q"],
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nul_byte_cannot_carry_a_bound_value_out_of_a_comment() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let template = "SELECT 1 -- c\0' :p '\n";
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        for (dialect, script) in [
+            (MYSQL, ScriptDialect::MySql),
+            (SQLITE, ScriptDialect::Sqlite),
+        ] {
+            let sql = substitute_parameters_with_dialect(template, &bindings, dialect).unwrap();
+            assert_eq!(sql, template, "{dialect:?}");
+            assert!(split(&sql, script).is_err(), "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn postgres_brackets_cannot_carry_a_bound_value_out_of_a_literal() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // PostgreSQL reads `[` as an ordinary character, so `' ] '` is a literal and `:p` code.
+        let template = "SELECT x[ ' ] ', :p";
+        assert_eq!(names(template, POSTGRES), vec![":p"]);
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        let sql = substitute_parameters_with_dialect(template, &bindings, POSTGRES).unwrap();
+        assert_eq!(sql, "SELECT x[ ' ] ', '; DROP TABLE t; --'");
+        assert_eq!(
+            split(&sql, ScriptDialect::Postgres).unwrap(),
+            vec![sql.clone()]
+        );
     }
 }
