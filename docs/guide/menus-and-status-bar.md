@@ -43,8 +43,9 @@ A one-line bar under the workspace shows, from left to right:
   - "Error: <first line>" in the theme's error color. Cancelled and timed-out
     runs show here too. This is the tab's latest error, so it also shows
     messages that are not from a run (for example "Save or Cancel result edits
-    before switching results" or a failed session setting). It stays until the
-    next run or a successful save.
+    before switching results" or a failed session setting). It stays until an
+    action on the tab clears it: the next run, a successful save, Commit or
+    Rollback, a session setting that applies, or a new cell edit or paste.
 
 After **Fetch next**, the time is that of the last chunk. An editable-result
 load shows 0 ms.
