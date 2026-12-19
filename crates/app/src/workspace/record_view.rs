@@ -548,9 +548,12 @@ impl Workspace {
                     .map(|line| line.chars().count())
                     .max()
                     .unwrap_or(0);
-                super::data_panel::text_table_body(text_lines.join("\n"), width as f32 * 7.5 + 40.0)
-                    .text_color(theme.text_primary)
-                    .into_any_element()
+                super::data_panel::text_table_body(
+                    text_lines.join("\n").into(),
+                    width as f32 * 7.5 + 40.0,
+                )
+                .text_color(theme.text_primary)
+                .into_any_element()
             }
         };
         panel.child(record_viewport(body))
