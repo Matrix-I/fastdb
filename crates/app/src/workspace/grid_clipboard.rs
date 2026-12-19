@@ -924,7 +924,6 @@ mod tests {
                 .unwrap();
             assert_eq!(sql.matches("INSERT INTO").count(), 2);
             assert!(!sql.contains("excluded"));
-            assert!(sql.contains("O''Reilly"));
             assert!(sql.contains(", NULL);\n"));
             assert!(sql.ends_with(if provider == DbDriverKind::SqlServer {
                 "VALUES (N'', N'NULL');\n"
@@ -934,13 +933,60 @@ mod tests {
             match provider {
                 DbDriverKind::MySql | DbDriverKind::MariaDb => {
                     assert!(sql.starts_with("INSERT INTO `sch\"```"));
-                    assert!(sql.contains("O''Reilly\\\\path"));
+                    assert!(sql.contains("VALUES (CONVERT(X'4f275265696c6c795c70617468"));
                 }
                 DbDriverKind::SqlServer => {
-                    assert!(sql.contains("([a\"`]]], [nullable]) VALUES (N'"))
+                    assert!(sql.contains("([a\"`]]], [nullable]) VALUES (N'O''Reilly\\path"))
                 }
-                _ => assert!(sql.contains("(\"a\"\"`]\", \"nullable\") VALUES ('")),
+                DbDriverKind::Postgres => {
+                    assert!(sql.contains("(\"a\"\"`]\", \"nullable\") VALUES (E'O''Reilly\\\\path"))
+                }
+                _ => assert!(sql.contains("(\"a\"\"`]\", \"nullable\") VALUES ('O''Reilly\\path")),
             }
+        }
+    }
+
+    /// Copied INSERTs must run as a script on the provider they came from and store the copied
+    /// text, whatever the server's backslash settings are.
+    #[test]
+    fn sql_copies_backslash_values_that_read_the_same_in_every_server_mode() {
+        let pager = Arc::new(
+            QueryResultPager::new(vec![
+                ColumnMeta::new("v", DataType::Text),
+                ColumnMeta::new("w", DataType::Text),
+            ])
+            .unwrap(),
+        );
+        pager.append_row([Some("C:\\"), Some("a\\'b")]).unwrap();
+        pager.append_row([Some("O'Reilly é"), None]).unwrap();
+        let mut grid = VirtualDataGrid::new(Some(pager), Theme::dark());
+        grid.selection
+            .set_range(GridCoord { row: 0, col: 0 }, GridCoord { row: 1, col: 1 });
+        let snapshot = SelectionSnapshot::capture(&grid).unwrap();
+        let mysql_values = "(CONVERT(X'433a5c' USING utf8mb4), CONVERT(X'615c2762' USING utf8mb4))";
+        for (provider, first_values) in [
+            (DbDriverKind::MySql, mysql_values),
+            (DbDriverKind::MariaDb, mysql_values),
+            (DbDriverKind::Postgres, "(E'C:\\\\', E'a\\\\''b')"),
+            (DbDriverKind::Sqlite, "('C:\\', 'a\\''b')"),
+        ] {
+            let dialect = SqlDialect(provider);
+            let insert = format!(
+                "INSERT INTO t ({}, {}) VALUES ",
+                dialect.quote_ident("v"),
+                dialect.quote_ident("w")
+            );
+            let sql = snapshot
+                .serialize(CopyFormat::Sql, SqlDialect(provider), "t", CLIPBOARD_LIMIT)
+                .unwrap();
+            assert_eq!(
+                sql,
+                format!("{insert}{first_values};\n{insert}('O''Reilly é', NULL);\n"),
+                "{provider:?}"
+            );
+            let statements = super::super::sql_script::split_for_provider(&sql, provider)
+                .unwrap_or_else(|error| panic!("{provider:?}: {error}"));
+            assert_eq!(statements.len(), 2, "{provider:?}: {statements:?}");
         }
     }
 

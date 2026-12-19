@@ -31,22 +31,27 @@ impl SqlDialect {
     pub fn literal(self, value: Option<&str>) -> String {
         match value {
             None => "NULL".into(),
-            Some(v) => {
-                let v = if matches!(self.0, DbDriverKind::MySql | DbDriverKind::MariaDb) {
-                    v.replace('\\', "\\\\")
-                } else {
-                    v.into()
-                };
-                format!(
-                    "{}'{}'",
-                    if self.0 == DbDriverKind::SqlServer {
-                        "N"
-                    } else {
-                        ""
-                    },
-                    v.replace('\'', "''")
-                )
+            // A backslash in a plain literal reads differently with MySQL's
+            // NO_BACKSLASH_ESCAPES or PostgreSQL's standard_conforming_strings, which the
+            // client cannot see; these forms read the same in every server mode.
+            Some(v)
+                if matches!(self.0, DbDriverKind::MySql | DbDriverKind::MariaDb)
+                    && v.contains(['\\', '\0']) =>
+            {
+                crate::filter::value_literal(self.0, v)
             }
+            Some(v) if self.0 == DbDriverKind::Postgres && v.contains('\\') => {
+                crate::filter::value_literal(self.0, v)
+            }
+            Some(v) => format!(
+                "{}'{}'",
+                if self.0 == DbDriverKind::SqlServer {
+                    "N"
+                } else {
+                    ""
+                },
+                v.replace('\'', "''")
+            ),
         }
     }
     pub fn default_insert(self, target: &str) -> anyhow::Result<String> {
@@ -460,7 +465,7 @@ mod tests {
                 _ => assert_eq!(quoted, "\"a`\"\"]b\""),
             }
             assert_eq!(d.literal(None), "NULL");
-            assert!(d.literal(Some("it's\\text")).contains("it''s"));
+            assert!(d.literal(Some("it's text")).contains("it''s"));
             assert_eq!(
                 d.default_insert("t").is_err(),
                 matches!(kind, DbDriverKind::Oracle | DbDriverKind::Db2)
@@ -494,6 +499,35 @@ mod tests {
         assert_eq!(
             SqlDialect(DbDriverKind::SqlServer).literal(Some("Tiếng Việt")),
             "N'Tiếng Việt'"
+        );
+    }
+    #[test]
+    fn backslash_literals_read_the_same_in_every_server_mode() {
+        let literal = |kind, value| SqlDialect(kind).literal(Some(value));
+        for kind in [DbDriverKind::MySql, DbDriverKind::MariaDb] {
+            assert_eq!(literal(kind, "C:\\"), "CONVERT(X'433a5c' USING utf8mb4)");
+            assert_eq!(
+                literal(kind, "it's\\text"),
+                "CONVERT(X'697427735c74657874' USING utf8mb4)"
+            );
+            assert_eq!(literal(kind, "nul\0"), "CONVERT(X'6e756c00' USING utf8mb4)");
+            assert_eq!(literal(kind, "it's é"), "'it''s é'");
+        }
+        assert_eq!(
+            literal(DbDriverKind::Postgres, "it's\\text"),
+            "E'it''s\\\\text'"
+        );
+        assert_eq!(literal(DbDriverKind::Postgres, "it's"), "'it''s'");
+        for kind in [
+            DbDriverKind::Sqlite,
+            DbDriverKind::Oracle,
+            DbDriverKind::Db2,
+        ] {
+            assert_eq!(literal(kind, "it's\\text"), "'it''s\\text'");
+        }
+        assert_eq!(
+            literal(DbDriverKind::SqlServer, "it's\\text"),
+            "N'it''s\\text'"
         );
     }
     #[test]
