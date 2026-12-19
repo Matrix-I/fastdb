@@ -420,7 +420,9 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
 
         // Positional parameter: `$1`, `$2`; after an identifier byte (`col$1`) it is part of
         // the identifier.
+        // SQL Server has no `$n` parameters: `$1.50` is a money literal.
         if b[i] == b'$'
+            && scanner != ScannerStyle::SqlServer
             && (i == 0 || !is_word_byte(b[i - 1]))
             && i + 1 < len
             && b[i + 1].is_ascii_digit()
@@ -1088,6 +1090,15 @@ mod tests {
     }
 
     #[test]
+    fn sql_server_reads_dollar_digits_as_a_money_literal() {
+        for sql in ["SELECT $1.50", "SELECT $1", "SELECT $12 + $3.5"] {
+            assert!(names(sql, SQLSERVER).is_empty(), "{sql}");
+        }
+        assert_eq!(names("SELECT $1.50, :p", SQLSERVER), [":p"]);
+        assert_eq!(names("SELECT $1", POSTGRES), ["$1"]);
+    }
+
+    #[test]
     fn mysql_backslash_quote_does_not_expose_literal_text_as_parameter() {
         assert!(names(r"SELECT 'it\'s :x'", MYSQL).is_empty());
         assert!(names(r#"SELECT "it\"s :x""#, MYSQL).is_empty());
@@ -1467,7 +1478,9 @@ mod tests {
                 names("SELECT é$1, _$2, x9$3", dialect).is_empty(),
                 "{dialect:?}"
             );
-            assert_eq!(names("SELECT ($1)", dialect), vec!["$1"], "{dialect:?}");
+            // SQL Server reads `$1` as a money literal, not a parameter.
+            let expected: &[&str] = if dialect == SQLSERVER { &[] } else { &["$1"] };
+            assert_eq!(names("SELECT ($1)", dialect), expected, "{dialect:?}");
         }
     }
 

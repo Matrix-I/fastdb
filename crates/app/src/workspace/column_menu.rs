@@ -68,6 +68,7 @@ impl Workspace {
         let Some(index) = self.column_menu_index(menu) else {
             return;
         };
+        let provider = self.tab_provider(index);
         let tab = &mut self.tabs[index];
         match action {
             ColumnMenuAction::Move { forward } => tab
@@ -89,7 +90,10 @@ impl Workspace {
                 }
                 match action {
                     ColumnMenuAction::Order { descending, append } => {
-                        let clauses = sql_intel::filter_clauses(&tab.filter_sql);
+                        let clauses = sql_intel::filter_clauses(
+                            &tab.filter_sql,
+                            super::sql_script::script_dialect(provider),
+                        );
                         if !tab.filter_sql.trim().is_empty()
                             && clauses.is_none_or(|c| c.order_by || c.limit || c.offset || c.fetch)
                         {

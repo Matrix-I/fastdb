@@ -50,12 +50,13 @@ fn explain_statement(kind: DbDriverKind, statement: &str, analyze: bool) -> Resu
 fn plan_keyword(mut sql: &str, kind: DbDriverKind) -> String {
     loop {
         sql = sql.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
-        if let Some(comment) = sql.strip_prefix("--") {
-            sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
-        } else if matches!(kind, DbDriverKind::MySql | DbDriverKind::MariaDb)
-            && let Some(comment) = sql.strip_prefix('#')
-        {
-            sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        let dialect = super::sql_script::script_dialect(kind);
+        if sql_intel::vendor_script::starts_line_comment(sql.as_bytes(), dialect) {
+            // An unverified line break (see `line_comment_end`) leaves no keyword: refused.
+            let Ok(end) = sql_intel::vendor_script::line_comment_end(sql, 0, dialect) else {
+                return String::new();
+            };
+            sql = &sql[end..];
         } else if let Some(comment) = sql.strip_prefix("/*") {
             sql = comment.split_once("*/").map_or("", |(_, rest)| rest);
         } else {
@@ -350,6 +351,31 @@ impl Workspace {
 mod tests {
     use super::{explain_statement, parse_plan_for, plan_statement};
     use db_wire::{DatabaseDriver, DbDriverKind, SqliteDriver, StreamEvent};
+
+    #[test]
+    fn plan_keyword_ends_line_comments_the_way_the_server_does() {
+        // SQL Server ends a `--` comment at a lone CR, so the statement is DROP, not SELECT.
+        assert!(
+            plan_statement(
+                DbDriverKind::SqlServer,
+                "-- c\rDROP TABLE t\nSELECT 1",
+                false
+            )
+            .is_err()
+        );
+        assert!(plan_statement(DbDriverKind::SqlServer, "-- c\rSELECT 1", false).is_ok());
+        // MySQL and SQLite end it only at LF: the whole line is one comment.
+        for kind in [DbDriverKind::MySql, DbDriverKind::Sqlite] {
+            assert!(plan_statement(kind, "-- c\rDROP TABLE t\nSELECT 1", false).is_ok());
+        }
+        // MySQL needs whitespace after `--`: `--DROP` is code, not a comment.
+        assert!(plan_statement(DbDriverKind::MySql, "--DROP TABLE t\nSELECT 1", false).is_err());
+        // Other line breaks are unverified on SQL Server: no keyword rather than a guess.
+        assert_eq!(
+            super::plan_keyword("-- c\u{b}SELECT 1", DbDriverKind::SqlServer),
+            ""
+        );
+    }
 
     #[test]
     fn postgres_plan_never_appends_unexplained_selected_statements() {
