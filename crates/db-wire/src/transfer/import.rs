@@ -107,6 +107,8 @@ pub struct ImportOutcome {
     pub progress: ImportProgress,
     pub error: Option<anyhow::Error>,
     pub cleanup_error: Option<anyhow::Error>,
+    /// A problem that left the written data as reported, so the run still counts as a success
+    pub warning: Option<anyhow::Error>,
     pub cancelled: bool,
     pub commit_unknown: bool,
 }
@@ -333,14 +335,15 @@ async fn read_events(
 /// Streams the source query into `sender`, ending with the end-of-source marker only when the
 /// whole result was read; every failure is sent down `sender` so it becomes the transfer's main
 /// error instead of the receiver seeing the channel close. The query stops as soon as it fails
-/// or `writer_done` resolves, instead of being read to the end.
+/// or `writer_done` resolves, instead of being read to the end. Returns a problem that did not
+/// fail the transfer, for the outcome's warning.
 async fn read_source(
     source_driver: Arc<dyn DatabaseDriver>,
     source_sql: String,
     cancel: &ImportControl,
     sender: &flume::Sender<Record>,
     mut writer_done: tokio::sync::oneshot::Receiver<()>,
-) {
+) -> Option<anyhow::Error> {
     let (event_tx, event_rx) = flume::bounded(32);
     let query = SourceQuery(tokio::spawn(async move {
         source_driver.execute_streaming(&source_sql, event_tx).await
@@ -349,10 +352,10 @@ async fn read_source(
     // Every path below waits for the query task, and only the receiver going away releases a
     // driver blocked sending an event
     drop(event_rx);
-    let result = match end {
+    let completed = match end {
         Ok(SourceEnd::WriterGone) => {
             query.stop().await;
-            return;
+            return None;
         }
         Err(error) => {
             // Stop the query at once: the send can wait on a busy writer while an async driver
@@ -361,24 +364,59 @@ async fn read_source(
             query.0.abort();
             let _ = sender.send_async(Err(error)).await;
             query.stop().await;
-            return;
+            return None;
         }
-        Ok(SourceEnd::Completed) => finish_source(query, true, cancel).await,
-        Ok(SourceEnd::Closed) => finish_source(query, false, cancel).await,
+        Ok(SourceEnd::Completed) => true,
+        Ok(SourceEnd::Closed) => false,
     };
+    let (result, warning) = finish_source(query, completed, cancel, writer_done).await?;
     let _ = sender.send_async(result.map(|()| None)).await;
+    warning
 }
 
 /// Waits for a query whose stream ended, failing the transfer unless the whole result was read.
+/// Returns None once the writer is gone, which stops the query. The writer waits for this
+/// result before it commits, so a query that does not return within CLEANUP_TIMEOUT (well under
+/// the writer's STEP_TIMEOUT) is stopped instead; its rows were already read, so that is only a
+/// warning (the second value) and the transfer's result stands.
 async fn finish_source(
     mut query: SourceQuery,
     completed: bool,
     cancel: &ImportControl,
+    mut writer_done: tokio::sync::oneshot::Receiver<()>,
+) -> Option<(Result<()>, Option<anyhow::Error>)> {
+    let joined = tokio::select! {
+        biased;
+        _ = &mut writer_done => None,
+        joined = tokio::time::timeout(CLEANUP_TIMEOUT, &mut query.0) => Some(joined),
+    };
+    let (joined, warning) = match joined {
+        None => {
+            query.stop().await;
+            return None;
+        }
+        Some(Ok(joined)) => (Some(joined), None),
+        Some(Err(_)) => {
+            // Dropping the query aborts it without waiting on a driver that may never yield
+            drop(query);
+            let error = anyhow!("Source query did not end after its result stream; stopped it");
+            (None, Some(error))
+        }
+    };
+    Some((source_end_result(joined, completed, cancel), warning))
+}
+
+/// The transfer's verdict on a source whose stream ended; `joined` is None when the query was
+/// stopped because it did not return.
+fn source_end_result(
+    joined: Option<std::result::Result<Result<()>, tokio::task::JoinError>>,
+    completed: bool,
+    cancel: &ImportControl,
 ) -> Result<()> {
     // A driver may fail without a StreamEvent::Error; that must not look like a normal end
-    match (&mut query.0).await {
-        Ok(Err(error)) => return Err(error.context("Source query failed")),
-        Err(join_err) if !join_err.is_cancelled() => {
+    match joined {
+        Some(Ok(Err(error))) => return Err(error.context("Source query failed")),
+        Some(Err(join_err)) if !join_err.is_cancelled() => {
             return Err(anyhow!("Source query task failed: {join_err}"));
         }
         _ => {}
@@ -414,7 +452,7 @@ async fn run_transfer(
     let (writer_done_tx, writer_done) = tokio::sync::oneshot::channel();
     let cancel = control.clone();
     let mut reader = crate::get_runtime().spawn(async move {
-        read_source(source_driver, source_sql, &cancel, &sender, writer_done).await;
+        read_source(source_driver, source_sql, &cancel, &sender, writer_done).await
     });
 
     if let Err(error) = import(
@@ -438,7 +476,10 @@ async fn run_transfer(
         Err(_) => Some(anyhow!("Transfer session cleanup timed out")),
     };
     let reader_error = match tokio::time::timeout(CLEANUP_TIMEOUT, &mut reader).await {
-        Ok(Ok(())) => None,
+        Ok(Ok(warning)) => {
+            outcome.warning = warning;
+            None
+        }
         // A panicked reader drops the channel, so the receiver's "closed channel" is only a
         // symptom; the panic is the real cause
         Ok(Err(join_err)) if !join_err.is_cancelled() => {
@@ -447,7 +488,8 @@ async fn run_transfer(
         }
         Ok(Err(join_err)) => Some(anyhow!("Source reader task failed: {join_err}")),
         Err(_) => {
-            // Dropping the reader's future also stops its source query
+            // Every reader wait that can outlast this timeout has already aborted its query, so
+            // this only frees a reader still waiting on that query's task to end
             reader.abort();
             Some(anyhow!("Source reader cleanup timed out"))
         }
@@ -1227,11 +1269,13 @@ mod tests {
     }
 
     /// A source that sends its rows, then either Completed or an Error, and then never
-    /// finishes; `released` resolves once its query future is dropped
+    /// finishes; `released` resolves once its query future is dropped. With `hold`, it first
+    /// blocks inside poll until the test releases it, so an abort cannot take effect until then.
     struct ParkedSource {
         rows: usize,
         error: Option<&'static str>,
         released: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     struct ReleasedSignal(Option<tokio::sync::oneshot::Sender<()>>);
@@ -1253,8 +1297,23 @@ mod tests {
                 rows,
                 error,
                 released: std::sync::Mutex::new(Some(released)),
+                hold: std::sync::Mutex::default(),
             });
             (source, on_release)
+        }
+
+        /// A completing source held inside poll until the returned sender is used or dropped
+        fn held(
+            rows: usize,
+        ) -> (
+            Arc<Self>,
+            tokio::sync::oneshot::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (source, on_release) = Self::new(rows, None);
+            let (release, hold) = std::sync::mpsc::channel();
+            *source.hold.lock().unwrap() = Some(hold);
+            (source, on_release, release)
         }
     }
 
@@ -1287,6 +1346,10 @@ mod tests {
                 },
             };
             tx.send_async(last).await?;
+            let hold = self.hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let _ = tokio::task::block_in_place(|| hold.recv());
+            }
             std::future::pending::<()>().await;
             unreachable!()
         }
@@ -1311,9 +1374,9 @@ mod tests {
             dest.execute_schema_ddl("CREATE TABLE items (val TEXT CHECK (val <> 'bad'))")
                 .await
                 .unwrap();
-            // The write fails after the reader has read Completed, so it waits on a query that
-            // never ends instead of watching the writer, and only the cleanup timeout ends it
-            let (source, on_release) = ParkedSource::new(MAX_BATCH_ROWS, None);
+            // The write fails while the source query is blocked inside poll, so stopping the
+            // query cannot finish and only the cleanup timeout ends the reader waiting on it
+            let (source, on_release, release) = ParkedSource::held(MAX_BATCH_ROWS);
 
             let outcome = run_table_transfer(
                 source,
@@ -1324,6 +1387,9 @@ mod tests {
             )
             .await;
 
+            // The failed write stays the main error; the stuck reader is only a cleanup problem
+            let error = outcome.error.as_ref().expect("the write error");
+            assert!(format!("{error:#}").contains("CHECK"), "{error:#}");
             let cleanup = outcome
                 .cleanup_error
                 .as_ref()
@@ -1332,11 +1398,51 @@ mod tests {
                 format!("{cleanup:#}").contains("Source reader cleanup timed out"),
                 "{cleanup:#}"
             );
+            // The query was aborted, so it is dropped as soon as it yields again
+            release.send(()).unwrap();
             // Only a bound on the leak this test is about; a passing run is released at once
             let released = tokio::time::timeout(CLEANUP_TIMEOUT, on_release).await;
             assert!(
                 matches!(released, Ok(Ok(()))),
                 "the timed-out reader's source query is dropped"
+            );
+        });
+    }
+
+    #[test]
+    fn a_source_that_hangs_after_completing_still_commits_its_rows() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let (source, on_release) = ParkedSource::new(3, None);
+
+            let outcome = run_table_transfer(
+                source,
+                "SELECT val FROM items".into(),
+                dest.clone(),
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            // Every row was read, so the hung query is only a warning, not a failure
+            assert!(outcome.error.is_none(), "{outcome:?}");
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
+            let warning = outcome.warning.as_ref().expect("a source warning");
+            assert!(
+                format!("{warning:#}").contains("Source query did not end after its result stream"),
+                "{warning:#}"
+            );
+            assert_eq!(outcome.progress.processed, 3);
+            let (_, written, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
+            assert_eq!(written, 3);
+            // Only a bound on the leak this test is about; a passing run is released at once
+            let released = tokio::time::timeout(CLEANUP_TIMEOUT, on_release).await;
+            assert!(
+                matches!(released, Ok(Ok(()))),
+                "the hung source query is dropped"
             );
         });
     }
