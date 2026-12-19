@@ -858,8 +858,11 @@ mod tests {
     fn modal_preview_writes_backslashes_with_each_providers_literal_rule() {
         use db_wire::DbDriverKind::*;
         for (provider, expected) in [
-            (MySql, r"SELECT 'C:\\dir O''Connor'"),
-            (MariaDb, r"SELECT 'C:\\dir O''Connor'"),
+            (MySql, "SELECT (_utf8mb4 X'433A5C646972204F27436F6E6E6F72')"),
+            (
+                MariaDb,
+                "SELECT (_utf8mb4 X'433A5C646972204F27436F6E6E6F72')",
+            ),
             (Postgres, r"SELECT E'C:\\dir O''Connor'"),
             (Sqlite, r"SELECT 'C:\dir O''Connor'"),
             (SqlServer, r"SELECT 'C:\dir O''Connor'"),
@@ -877,6 +880,30 @@ mod tests {
             modal.bindings[0].value_text = r"C:\dir O'Connor".into();
             modal.update_preview();
             assert_eq!(modal.preview_sql, expected, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn mysql_backslash_values_pass_the_run_script_splitter() {
+        for provider in [db_wire::DbDriverKind::MySql, db_wire::DbDriverKind::MariaDb] {
+            let mut modal = ParameterBindingModal::new(
+                1,
+                "SELECT :p; SELECT 2".into(),
+                false,
+                false,
+                &HashMap::new(),
+                provider,
+            );
+            modal.bindings[0].value_text = r"ends\".into();
+            modal.update_preview();
+            assert_eq!(
+                super::super::sql_script::split_for_provider(&modal.preview_sql, provider).unwrap(),
+                vec![
+                    "SELECT (_utf8mb4 X'656E64735C')".to_string(),
+                    "SELECT 2".to_string()
+                ],
+                "{provider:?}"
+            );
         }
     }
 

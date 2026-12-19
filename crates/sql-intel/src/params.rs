@@ -25,8 +25,9 @@ pub enum StringEscapes {
     #[default]
     Standard,
     /// MySQL/MariaDB default: backslash escapes the next byte in `'...'` and `"..."`.
-    /// Values are written with `'` and `\` doubled. `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`
-    /// are not detected.
+    /// Values are written as `'...'` with `'` doubled; a value containing `\` or NUL is written
+    /// as `(_utf8mb4 X'..')`, which reads the same with or without `NO_BACKSLASH_ESCAPES`.
+    /// The scanner does not detect `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`.
     Backslash,
     /// PostgreSQL: plain literals are read like `Standard` and `E'...'` honours backslashes.
     /// A value containing a backslash is written as `E'...'` with `\` doubled, which the server
@@ -570,12 +571,32 @@ fn quote_string_literal(value: &str, escapes: StringEscapes) -> String {
     let quotes_doubled = |v: &str| v.replace('\'', "''");
     match escapes {
         StringEscapes::Standard => format!("'{}'", quotes_doubled(value)),
-        StringEscapes::Backslash => format!("'{}'", quotes_doubled(&value.replace('\\', "\\\\"))),
+        StringEscapes::Backslash if value.contains(['\\', '\0']) => mysql_hex_string(value),
+        StringEscapes::Backslash => format!("'{}'", quotes_doubled(value)),
         StringEscapes::PostgresEscapeStrings if value.contains('\\') => {
             format!("E'{}'", quotes_doubled(&value.replace('\\', "\\\\")))
         }
         StringEscapes::PostgresEscapeStrings => format!("'{}'", quotes_doubled(value)),
     }
+}
+
+/// MySQL/MariaDB read a backslash in `'...'` one way by default and another with
+/// `NO_BACKSLASH_ESCAPES`, which the client cannot see, and how they read a NUL inside a literal
+/// is not established. A hex string holds neither, so every SQL mode reads the same characters,
+/// and the script splitter's refusal of backslashes in literals never applies to it. The
+/// `_utf8mb4` introducer makes it a character string instead of a binary one (MySQL
+/// "Hexadecimal Literals"; MariaDB `literal: UNDERSCORE_CHARSET hex_or_bin_String`). The
+/// parentheses keep a neighbouring identifier character from joining the introducer.
+fn mysql_hex_string(value: &str) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len() * 2 + 14);
+    out.push_str("(_utf8mb4 X'");
+    for byte in value.bytes() {
+        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0F)]));
+    }
+    out.push_str("')");
+    out
 }
 
 /// A negative number right after a `-` in the query would otherwise form a `--` comment.
@@ -778,10 +799,10 @@ mod tests {
     }
 
     #[test]
-    fn escapes_backslashes_and_single_quotes_in_string_params() {
+    fn writes_mysql_values_with_backslashes_as_hex_strings() {
         assert_eq!(
             format_param_value(ParamType::String, r"C:\path\to\file O'Connor", MYSQL).unwrap(),
-            r"'C:\\path\\to\\file O''Connor'"
+            "(_utf8mb4 X'433A5C706174685C746F5C66696C65204F27436F6E6E6F72')"
         );
     }
 
@@ -807,7 +828,7 @@ mod tests {
             (standard, r"C:\dir", r"'C:\dir'"),
             (standard, r"ends\", r"'ends\'"),
             (odbc, r"C:\dir O'Connor", r"'C:\dir O''Connor'"),
-            (MYSQL, r"C:\dir", r"'C:\\dir'"),
+            (MYSQL, r"C:\dir", "(_utf8mb4 X'433A5C646972')"),
             (MYSQL, "O'Connor", "'O''Connor'"),
         ] {
             assert_eq!(
@@ -1100,10 +1121,67 @@ mod tests {
             bind(":d", ParamType::String, r"2024-01-01\"),
             bind(":n", ParamType::String, INJECTION_TAIL),
         ];
+        let sql = substitute_parameters_with_dialect(INJECTION_SQL, &bindings, MYSQL).unwrap();
         assert_eq!(
-            substitute_parameters_with_dialect(INJECTION_SQL, &bindings, MYSQL).unwrap(),
-            r"SELECT * FROM t WHERE d = '2024-01-01\\' AND n = ') OR 1=1 -- '"
+            sql,
+            "SELECT * FROM t WHERE d = (_utf8mb4 X'323032342D30312D30315C') AND n = ') OR 1=1 -- '"
         );
+        assert_eq!(
+            crate::vendor_script::split(&sql, crate::vendor_script::ScriptDialect::MySql).unwrap(),
+            vec![sql.clone()]
+        );
+    }
+
+    /// Bytes of a `(_utf8mb4 X'..')` value, which MySQL/MariaDB read the same in every SQL mode.
+    fn mysql_hex_value(sql: &str) -> Vec<u8> {
+        let hex = sql
+            .split_once("(_utf8mb4 X'")
+            .and_then(|(_, rest)| rest.split_once("')"))
+            .map(|(hex, _)| hex)
+            .unwrap_or_else(|| panic!("no hex string value in {sql:?}"));
+        assert!(hex.len().is_multiple_of(2), "{hex:?}");
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mysql_backslash_values_run_as_scripts_and_keep_the_typed_value() {
+        use crate::vendor_script::{ScriptDialect, split};
+        for value in [
+            r"a\b",
+            r"C:\dir O'Connor",
+            r"ends\",
+            r"\'",
+            r"\\'; DROP TABLE t; -- ",
+            "é\\ü \"x\"",
+            "nul\0byte",
+        ] {
+            let template = "SELECT :p; SELECT 2";
+            let sql = substitute_parameters_with_dialect(
+                template,
+                &[bind(":p", ParamType::String, value)],
+                MYSQL,
+            )
+            .unwrap();
+            assert!(!sql.contains(['\\', '\0']), "{sql:?}");
+            let statements = split(&sql, ScriptDialect::MySql).unwrap();
+            assert_eq!(statements.len(), 2, "{sql:?}");
+            assert_eq!(statements[1], "SELECT 2");
+            assert_eq!(
+                mysql_hex_value(&statements[0]),
+                value.as_bytes(),
+                "{value:?}"
+            );
+        }
+        // Values without a backslash or NUL keep the readable literal, which every mode reads alike.
+        for (value, expected) in [("O'Connor", "'O''Connor'"), ("a\"b", "'a\"b'")] {
+            assert_eq!(
+                format_param_value(ParamType::String, value, MYSQL).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
