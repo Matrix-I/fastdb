@@ -382,6 +382,52 @@ pub fn line_comment_end(sql: &str, start: usize, dialect: ScriptDialect) -> Resu
     Ok(i)
 }
 
+/// Index just past the block comment that starts at `start` (`/*`). PostgreSQL (scan.l `xc`)
+/// and SQL Server nest block comments. Elsewhere nesting is not established, so a comment that
+/// holds another `/*` is refused, as are an unterminated comment and a MySQL executable `/*!`.
+pub fn block_comment_end(sql: &str, start: usize, dialect: ScriptDialect) -> Result<usize, String> {
+    let bytes = sql.as_bytes();
+    if dialect == ScriptDialect::MySql && bytes[start..].starts_with(b"/*!") {
+        return Err("MySQL executable comments are unsupported here".into());
+    }
+    let nests = matches!(dialect, ScriptDialect::Postgres | ScriptDialect::SqlServer);
+    let mut depth = 1;
+    let mut i = start + 2;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/*") {
+            if !nests {
+                return Err("Nested block comments are unsupported on this database".into());
+            }
+            depth += 1;
+            i += 2;
+        } else if bytes[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Ok(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Err("Unterminated SQL comment".into())
+}
+
+/// `sql` after its leading whitespace and comments, read as `dialect`'s server reads them;
+/// an error where that reading is unknown (see `line_comment_end` and `block_comment_end`).
+pub fn skip_leading_comments(mut sql: &str, dialect: ScriptDialect) -> Result<&str, String> {
+    loop {
+        sql = sql.trim_start();
+        if starts_line_comment(sql.as_bytes(), dialect) {
+            sql = &sql[line_comment_end(sql, 0, dialect)?..];
+        } else if sql.starts_with("/*") {
+            sql = &sql[block_comment_end(sql, 0, dialect)?..];
+        } else {
+            return Ok(sql);
+        }
+    }
+}
+
 fn oracle_quote_prefix(bytes: &[u8]) -> Option<usize> {
     match bytes {
         [b'q' | b'Q', b'\'', ..] => Some(2),
@@ -405,7 +451,37 @@ fn oracle_block(words: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ScriptDialect::*, line_comment_end, split};
+    use super::{ScriptDialect::*, line_comment_end, skip_leading_comments, split};
+
+    #[test]
+    fn leading_comments_are_skipped_the_way_the_server_reads_them() {
+        let sql = "-- a\n /* b */\tWHERE x";
+        for dialect in [Postgres, MySql, Sqlite, SqlServer, Oracle, Db2] {
+            assert_eq!(skip_leading_comments(sql, dialect), Ok("WHERE x"));
+        }
+        // PostgreSQL and SQL Server nest block comments; elsewhere nesting is unknown.
+        for dialect in [Postgres, SqlServer] {
+            assert_eq!(
+                skip_leading_comments("/* a /* b */ c */ WHERE x", dialect),
+                Ok("WHERE x")
+            );
+        }
+        for dialect in [MySql, Sqlite, Oracle, Db2] {
+            assert!(skip_leading_comments("/* a /* b */ c */ WHERE x", dialect).is_err());
+        }
+        assert_eq!(
+            skip_leading_comments("-- a\rWHERE x", SqlServer),
+            Ok("WHERE x")
+        );
+        assert_eq!(skip_leading_comments("-- a\rWHERE x", Sqlite), Ok(""));
+        assert_eq!(skip_leading_comments("# a\nWHERE x", MySql), Ok("WHERE x"));
+        assert_eq!(
+            skip_leading_comments("--a\nWHERE x", MySql),
+            Ok("--a\nWHERE x")
+        );
+        assert!(skip_leading_comments("/*!50000 x */ WHERE x", MySql).is_err());
+        assert!(skip_leading_comments("/* open", Postgres).is_err());
+    }
 
     #[test]
     fn line_comment_ends_at_cr_on_postgres_and_sql_server_only() {

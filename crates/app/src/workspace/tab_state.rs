@@ -130,6 +130,8 @@ pub struct FetchState {
     started_at: Option<Instant>,
     schema_ready_at: Option<Instant>,
     pub last: Option<FetchSummary>,
+    /// Filter and header ordering the current result was started with, read by its next pages
+    started_with: Option<(String, Vec<ui_grid::ColumnOrder>)>,
 }
 
 impl Default for FetchState {
@@ -144,6 +146,7 @@ impl Default for FetchState {
             started_at: None,
             schema_ready_at: None,
             last: None,
+            started_with: None,
         }
     }
 }
@@ -541,6 +544,16 @@ impl TabState {
         self.plan_requested = plan_requested;
     }
 
+    /// Filter and header ordering of a table fetch starting at `offset`: a next page reads what
+    /// the result was started with, not edits made in the filter bar since, so one grid never
+    /// mixes rows of two filters.
+    pub(super) fn table_fetch_source(&self, offset: u64) -> (&str, &[ui_grid::ColumnOrder]) {
+        match &self.current_result.fetch.started_with {
+            Some((filter, ordering)) if offset > 0 => (filter, ordering),
+            _ => (&self.filter_sql, &self.current_result.grid.ordering),
+        }
+    }
+
     /// Marks the start of a run; `append` keeps the current rows and adds the new ones after them
     pub fn begin_fetch(&mut self, paged: bool, append: bool) {
         self.current_result.plan_comparison = None;
@@ -555,6 +568,12 @@ impl TabState {
         self.current_result.fetch.started_at = Some(Instant::now());
         self.current_result.fetch.schema_ready_at = None;
         self.current_result.last_error = None;
+        if !append {
+            self.current_result.fetch.started_with = Some((
+                self.filter_sql.clone(),
+                self.current_result.grid.ordering.clone(),
+            ));
+        }
     }
 
     /// Applies a streaming query event to this tab's grid
@@ -774,6 +793,28 @@ mod relocated_tests {
         use ui_core::theme::Theme;
         let cache = std::sync::Arc::new(sql_intel::SchemaCache::new().unwrap());
         crate::workspace::TabState::table(7, "public", "users", Theme::dark(), cache)
+    }
+
+    #[test]
+    fn next_pages_read_the_filter_and_sort_the_result_started_with() {
+        let mut tab = sample_table_tab();
+        let started = vec![ui_grid::ColumnOrder {
+            column: "id".into(),
+            descending: true,
+        }];
+        tab.filter_sql = "a = 1".into();
+        tab.current_result.grid.ordering = started.clone();
+        tab.begin_fetch(true, false);
+        // Edited after the first page, not yet run.
+        tab.filter_sql = "b = 2".into();
+        tab.current_result.grid.ordering.clear();
+        assert_eq!(tab.table_fetch_source(50), ("a = 1", started.as_slice()));
+        tab.begin_fetch(true, true);
+        assert_eq!(tab.table_fetch_source(100), ("a = 1", started.as_slice()));
+        // A new run starts from what is in the filter bar.
+        assert_eq!(tab.table_fetch_source(0), ("b = 2", &[][..]));
+        tab.begin_fetch(true, false);
+        assert_eq!(tab.table_fetch_source(50), ("b = 2", &[][..]));
     }
 
     #[test]

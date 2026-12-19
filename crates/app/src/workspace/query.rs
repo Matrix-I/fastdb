@@ -161,6 +161,11 @@ impl Workspace {
             }
         }
         self.input.is_fetch_size_focused = false;
+        if let Some(error) = self.table_filter_refusal(index) {
+            self.tabs[index].current_result.last_error = Some(error.into());
+            cx.notify();
+            return;
+        }
         let (sql, paged) = self.build_fetch_query(index, 0);
         self.start_query(index, sql, paged, false, cx);
     }
