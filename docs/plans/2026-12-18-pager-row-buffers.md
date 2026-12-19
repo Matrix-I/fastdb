@@ -28,7 +28,7 @@ Invariant: a row stored through any ingest path reads back with the same cells (
 | `db-wire/src/transfer/export.rs:41-83` `drain_rows` (owned `get_cell` copies, per-cell lookups) | in (Task 7) |
 | `app/src/workspace/export/json.rs:23-33` (owned `get_cell` copies, per-cell lookups) | in (Task 8) |
 | `app/src/workspace/export/markup.rs:41-62` (owned `get_cell` copies, per-cell lookups) | in (Task 9) |
-| Driver cell decoding (`postgres/mod.rs:883-886`, `mysql/mod.rs:410-413`, `sqlite/mod.rs:169-181`, `odbc.rs:433-458`) allocates a fresh `Vec<u8>` per cell | out (follow-up: reuse each `RowSink` cell buffer in the drivers; four drivers, each with its own decode path, outside the P2-01 files) |
+| Driver cell decoding (`postgres/mod.rs:883-886`, `mysql/mod.rs:410-413`, `sqlite/mod.rs:169-181`, `odbc.rs:433-458`) allocates a fresh `Vec<u8>` per cell | out (follow-up measured 2026-12-19, closed: see [Follow-ups measured](#follow-ups-measured-2026-12-19)) |
 | `ui-grid/src/selection.rs:56-147` `to_tsv` / `to_csv` / `to_sql_insert` (no caller outside its own test; the app copies through `grid_clipboard.rs` and `resolve_cell`, on `with_cell` since #44) | in (Task 10) |
 | `app/src/workspace/tab_state.rs:674-676` fetch-next copy (`get_cell` + `append_row`) | in (review round 2: `try_with_row` + `append_cells`, fails on an unreadable page) |
 | `mem-engine/src/spiller.rs` spill file growth on disk | out (user deferred it, 2026-12-18: today the file holds one LZ4 copy of each sealed page, is deleted on drop (`spiller.rs` `Drop`) and at startup (`app/src/main.rs:167-170`), and has no size limit) |
@@ -71,7 +71,7 @@ none: no persisted change. Spill files use `serialize_to_bytes`, which this plan
 - Capacity drift in `try_append_cells` would shift `heap_bytes` and eviction timing → Global Constraint on growth order; existing P2-05 tests in `pager.rs` keep running → revert the task's commit.
 - A borrowed cell outliving its page is a compile error (`RowCells<'a>` borrows the `Arc` held by `with_row`), not a runtime risk.
 - Pre-existing, fixed in the review rounds: every export loop, the database-to-database transfer, the fetch-next copy and the grid-edit WHERE builder wrote or matched NULL for a row whose spilled page failed to read (`get_page(..).ok()?` in `get_cell`/`with_cell`). They now use `try_with_row` and fail; tests break the spill file through mem-engine's `test-util` feature (dev-dependencies only).
-- `with_row` holds a page `Arc` (not a lock) while its callback writes. When a full export (Task 7) reads the active page while the driver appends, `Arc::make_mut` copies that page (~64 KiB). Before, the window covered one cell copy; it now covers the writer's IO for the row, so a copy is more likely under concurrent ingest (follow-up: measure or encode into a reused buffer). Data stays correct.
+- `with_row` holds a page `Arc` (not a lock) while its callback writes. When a full export (Task 7) reads the active page while the driver appends, `Arc::make_mut` copies that page (~64 KiB). Before, the window covered one cell copy; it now covers the writer's IO for the row, so a copy is more likely under concurrent ingest (measured 2026-12-19, closed: see [Follow-ups measured](#follow-ups-measured-2026-12-19)). Data stays correct.
 - Unreadable-page branches of `with_row` and `try_with_row` are forced by tests that truncate the spill file (mem-engine `test-util` feature).
 - Rollback: each task is its own commit; reverting Tasks 4-9 individually leaves the additive APIs unused but harmless.
 
@@ -1129,3 +1129,15 @@ Release builds, same Mac, 2026-12-18. Ingest: `cargo run --release -p mem-engine
 - `{"columns":20,"csv_bytes":139529522,"csv_ms":61.937292,"rows":200000,"runs":5,"sql_bytes":153108038,"sql_ms":354.474042}`
 
 Export bytes are identical before and after; CSV export time roughly halves, SQL export drops about 15%.
+
+## Follow-ups measured (2026-12-19)
+
+Setup: release build (lto fat), medians of 7 runs after 1 warmup, counting allocator, 100k rows x 10 mixed columns in a SQLite file. Decision 2026-12-19: all three closed as measured-not-worth-it.
+
+| Item | Measurement | Decision |
+| :--- | :--- | :--- |
+| Driver per-cell `Vec` allocations (Scope Map row for `postgres/mod.rs`, `mysql/mod.rs`, `sqlite/mod.rs`, `odbc.rs`) | About 1 allocation per non-NULL cell (9.8 per row). `SqliteDriver::execute_streaming` 31.5 ms vs 12.4 ms for a bare SQLite read. Best case with reused per-column buffers saves about 5.8 ms per 100k rows (18% of local SQLite ingest, about 6 ns/cell) and needs a borrowed-cell `RowSink` API in all four drivers. Postgres, MySQL and ODBC not measured (no server); inferred under 5% because network time dominates. | Closed. Revisit only if profiling a real network result shows the allocation share above 5%. |
+| Full CSV export, 2 `Vec` allocations per row (`drain_rows`) | A reused-`Vec` prototype saves 1.5-3.1 ms per 100k rows, 2-4% of the 72 ms end-to-end SQLite to CSV run, within about 1 ms run-to-run noise. | Closed, no change. |
+| `with_row` / `drain_rows` holding a page `Arc` during writer IO | `get_page` releases the active-page and cache locks before returning (`crates/mem-engine/src/pager.rs:223-240`). Readers sleeping 50 us to 20 ms per row left ingest at 31-32.5 ms vs 30.7-32.3 ms with no reader; peak memory unchanged (20.3-20.4 MiB). | Closed, no change. |
+
+Side observation, unrelated to the items above: with a 2-page budget, p99.9 append latency is about 34 us, from the inline spill at page rollover (`pager.rs:178-220`).
