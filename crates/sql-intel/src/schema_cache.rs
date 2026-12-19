@@ -119,9 +119,9 @@ impl SchemaCache {
 
     pub fn search_tables(&self, prefix: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let pattern = format!("{}%", prefix);
+        let pattern = like_prefix_pattern(prefix);
         let mut stmt = conn.prepare(
-            "SELECT table_name FROM tables WHERE table_name LIKE ?1 ORDER BY table_name LIMIT 50;",
+            "SELECT table_name FROM tables WHERE table_name LIKE ?1 ESCAPE '\\' ORDER BY table_name LIMIT 50;",
         )?;
 
         let rows = stmt.query_map(params![pattern], |row| row.get(0))?;
@@ -134,11 +134,11 @@ impl SchemaCache {
 
     pub fn search_columns(&self, table: &str, prefix: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let pattern = format!("{}%", prefix);
+        let pattern = like_prefix_pattern(prefix);
         let mut results = Vec::new();
         if table.is_empty() {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT column_name FROM columns WHERE column_name LIKE ?1 ORDER BY column_name LIMIT 50;",
+                "SELECT DISTINCT column_name FROM columns WHERE column_name LIKE ?1 ESCAPE '\\' ORDER BY column_name LIMIT 50;",
             )?;
             let rows = stmt.query_map(params![pattern], |row| row.get(0))?;
             for r in rows {
@@ -146,7 +146,7 @@ impl SchemaCache {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT column_name FROM columns WHERE table_name = ?1 AND column_name LIKE ?2 ORDER BY column_name LIMIT 50;",
+                "SELECT column_name FROM columns WHERE table_name = ?1 AND column_name LIKE ?2 ESCAPE '\\' ORDER BY column_name LIMIT 50;",
             )?;
             let rows = stmt.query_map(params![table, pattern], |row| row.get(0))?;
             for r in rows {
@@ -201,9 +201,69 @@ impl SchemaCache {
     }
 }
 
+/// `LIKE` pattern matching names that start with `prefix`, taken literally: the typed
+/// `\`, `%` and `_` must not act as escape or wildcards. Pair with `ESCAPE '\'`.
+fn like_prefix_pattern(prefix: &str) -> String {
+    let mut pattern = String::with_capacity(prefix.len() + 1);
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_with_names(names: &[&str]) -> SchemaCache {
+        let cache = SchemaCache::new().unwrap();
+        for name in names {
+            cache.add_table("public", name, "BASE TABLE").unwrap();
+            cache.add_column("public", "t", name, "int", false).unwrap();
+        }
+        cache
+    }
+
+    #[test]
+    fn prefix_underscore_is_literal() {
+        let cache = cache_with_names(&["a_b", "axb", "a_bc"]);
+        assert_eq!(cache.search_tables("a_b").unwrap(), vec!["a_b", "a_bc"]);
+        assert_eq!(
+            cache.search_columns("", "a_b").unwrap(),
+            vec!["a_b", "a_bc"]
+        );
+        assert_eq!(
+            cache.search_columns("t", "a_b").unwrap(),
+            vec!["a_b", "a_bc"]
+        );
+    }
+
+    #[test]
+    fn prefix_percent_is_literal() {
+        let cache = cache_with_names(&["a%b", "axb", "ab"]);
+        assert_eq!(cache.search_tables("a%").unwrap(), vec!["a%b"]);
+        assert_eq!(cache.search_columns("", "a%").unwrap(), vec!["a%b"]);
+        assert_eq!(cache.search_columns("t", "a%").unwrap(), vec!["a%b"]);
+    }
+
+    #[test]
+    fn prefix_backslash_is_literal() {
+        let cache = cache_with_names(&["a\\b", "ab", "a\\_"]);
+        assert_eq!(cache.search_tables("a\\").unwrap(), vec!["a\\_", "a\\b"]);
+        assert_eq!(cache.search_tables("a\\_").unwrap(), vec!["a\\_"]);
+        assert_eq!(cache.search_columns("t", "a\\b").unwrap(), vec!["a\\b"]);
+    }
+
+    #[test]
+    fn prefix_match_stays_ascii_case_insensitive() {
+        let cache = cache_with_names(&["Users"]);
+        assert_eq!(cache.search_tables("us").unwrap(), vec!["Users"]);
+        assert_eq!(cache.search_columns("t", "US").unwrap(), vec!["Users"]);
+    }
 
     #[test]
     fn test_schema_cache_queries() {
