@@ -1674,12 +1674,93 @@ mod tests {
     #[test]
     fn oracle_and_db2_directive_lines_refuse_a_lone_carriage_return() {
         use crate::vendor_script::{ScriptDialect, split};
+        const LONE_CR: &str = "A carriage return without a line feed";
         let template = "BEGIN NULL; END;\n/ -- c\r'\nSELECT ' , :p , ' FROM dual";
         assert!(names(template, ORACLE).is_empty());
-        assert!(split(template, ScriptDialect::Oracle).is_err());
+        let error = split(template, ScriptDialect::Oracle).unwrap_err();
+        assert!(error.starts_with(LONE_CR), "{error}");
+        // `@` alone is a valid terminator: the error comes from the directive's comment.
+        assert_eq!(
+            split("--#SET TERMINATOR @\nVALUES 1@", ScriptDialect::Db2).unwrap(),
+            vec!["VALUES 1".to_string()]
+        );
         let template = "--#SET TERMINATOR @\r'\nVALUES ' , :p , '@";
         assert!(names(template, ODBC).is_empty());
-        assert!(split(template, ScriptDialect::Db2).is_err());
+        let error = split(template, ScriptDialect::Db2).unwrap_err();
+        assert!(error.starts_with(LONE_CR), "{error}");
+    }
+
+    #[test]
+    fn delimiters_cannot_contain_or_form_a_comment_opener() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let mut accepted = Vec::new();
+        for (template, value, dialect, script) in [
+            (
+                "--#SET TERMINATOR ;--\nVALUES 1;--VALUES '\n, :p , ';--\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            (
+                "--#SET TERMINATOR ;/*\nVALUES 1;/*VALUES '*/ , :p , ';/*\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            (
+                "--#SET TERMINATOR @--\nVALUES 1@--VALUES '\n, :p , '@--\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            // The delimiter's last byte and the next byte form `--` or `/*`.
+            (
+                "--#SET TERMINATOR @-\nVALUES 1@-- '\n, :p , '@-\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            (
+                "DELIMITER ;/*\nSELECT '*/ , :p , ';/*\n",
+                " , (SELECT 1); DROP TABLE t; SELECT (",
+                MYSQL,
+                ScriptDialect::MySql,
+            ),
+            (
+                "DELIMITER $/\nSELECT 1$/* ' */ , :p , '$/\n",
+                " , (SELECT 1); DROP TABLE t; SELECT (",
+                MYSQL,
+                ScriptDialect::MySql,
+            ),
+        ] {
+            let sql = substitute_parameters_with_dialect(
+                template,
+                &[bind(":p", ParamType::String, value)],
+                dialect,
+            )
+            .unwrap();
+            if split(&sql, script).is_ok() || split(template, script).is_ok() {
+                accepted.push(sql);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:#?}");
+        // Common delimiters keep working, including `//` before a line break or a space.
+        assert_eq!(
+            split(
+                "DELIMITER //\nSELECT 1// SELECT 2//\nDELIMITER ;\n",
+                ScriptDialect::MySql
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+        assert_eq!(
+            split(
+                "DELIMITER $$\nSELECT 1$$\nDELIMITER ;\n",
+                ScriptDialect::MySql
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string()]
+        );
     }
 
     const OTHER_LINE_BREAKS: [&str; 5] = ["\x0b", "\x0c", "\u{85}", "\u{2028}", "\u{2029}"];

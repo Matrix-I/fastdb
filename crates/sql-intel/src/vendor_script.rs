@@ -69,11 +69,15 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
                     || !new_delimiter.bytes().all(|b| {
                         b.is_ascii_punctuation() && !matches!(b, b'\'' | b'"' | b'`' | b'\\')
                     })
-                    || ["--", "/*", "#"]
+                    || new_delimiter.starts_with('#')
+                    // The parameter scanner reads a comment opener inside the delimiter as a
+                    // comment, while the splitter skips the delimiter whole and goes on in code.
+                    || ["--", "/*", "*/"]
                         .iter()
-                        .any(|prefix| new_delimiter.starts_with(prefix))
+                        .any(|opener| new_delimiter.contains(opener))
+                    || (dialect == ScriptDialect::MySql && new_delimiter.contains('#'))
                 {
-                    return Err("Use a delimiter of 1–16 punctuation bytes without quotes, backslashes or comment prefixes".into());
+                    return Err("Use a delimiter of 1–16 punctuation bytes without quotes, backslashes or comment markers".into());
                 }
                 delimiter = new_delimiter.into();
                 i = end;
@@ -136,6 +140,16 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
             && trigger_depth == 0
             && sql[i..].starts_with(&delimiter)
         {
+            // The delimiter's tail and the next bytes could form `--` or `/*` (`@-` before
+            // `- `), which the parameter scanner reads as a comment the splitter skips past.
+            if (1..delimiter.len()).any(|k| {
+                starts_line_comment(&bytes[i + k..], dialect) || bytes[i + k..].starts_with(b"/*")
+            }) {
+                return Err(
+                    "The delimiter and the text after it form a comment marker; add a space after the delimiter"
+                        .into(),
+                );
+            }
             if has_code {
                 if delimiter == ";"
                     && matches!(dialect, ScriptDialect::Db2 | ScriptDialect::MySql)
