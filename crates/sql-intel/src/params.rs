@@ -16,15 +16,22 @@ pub enum AtSignMode {
     ServerVariable,
 }
 
-/// How a backslash inside a plain `'...'` or `"..."` literal is read.
+/// How a backslash inside a plain `'...'` or `"..."` literal is read, and therefore how
+/// string values are written as literals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StringEscapes {
-    /// Backslash is an ordinary character; only PostgreSQL `E'...'` honours it.
+    /// Backslash is an ordinary character (SQLite, ODBC providers); only `E'...'` honours it.
+    /// Values are written as `'...'` with `'` doubled and backslashes kept as-is.
     #[default]
     Standard,
     /// MySQL/MariaDB default: backslash escapes the next byte in `'...'` and `"..."`.
-    /// `NO_BACKSLASH_ESCAPES` is not detected.
+    /// Values are written with `'` and `\` doubled. `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`
+    /// are not detected.
     Backslash,
+    /// PostgreSQL: plain literals are read like `Standard` and `E'...'` honours backslashes.
+    /// A value containing a backslash is written as `E'...'` with `\` doubled, which the server
+    /// reads the same whatever `standard_conforming_strings` is set to.
+    PostgresEscapeStrings,
 }
 
 /// Per-provider lexical rules shared by parameter detection and substitution.
@@ -32,16 +39,6 @@ pub enum StringEscapes {
 pub struct ParamDialect {
     pub at_sign: AtSignMode,
     pub string_escapes: StringEscapes,
-}
-
-pub fn extract_parameters_with_at_sign(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
-    scan_parameters(
-        sql,
-        ParamDialect {
-            at_sign: mode,
-            ..ParamDialect::default()
-        },
-    )
 }
 
 pub fn extract_parameters_with_dialect(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
@@ -351,21 +348,51 @@ pub fn distinct_parameter_names(params: &[SqlParameter]) -> Vec<String> {
     names
 }
 
-/// Formats a single parameter value safely according to its requested type.
-pub fn format_param_value(pt: ParamType, raw_val: &str) -> Result<String, String> {
+/// Writes `value` as a string literal the provider reads back unchanged.
+fn quote_string_literal(value: &str, escapes: StringEscapes) -> String {
+    let quotes_doubled = |v: &str| v.replace('\'', "''");
+    match escapes {
+        StringEscapes::Standard => format!("'{}'", quotes_doubled(value)),
+        StringEscapes::Backslash => format!("'{}'", quotes_doubled(&value.replace('\\', "\\\\"))),
+        StringEscapes::PostgresEscapeStrings if value.contains('\\') => {
+            format!("E'{}'", quotes_doubled(&value.replace('\\', "\\\\")))
+        }
+        StringEscapes::PostgresEscapeStrings => format!("'{}'", quotes_doubled(value)),
+    }
+}
+
+/// A negative number right after a `-` in the query would otherwise form a `--` comment.
+fn signed_number_literal(text: String) -> String {
+    if text.starts_with('-') {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+/// Characters a date/time value may contain: enough for ISO 8601, time zones, month names and
+/// keywords such as `infinity`, and none that can end or escape a literal in any provider.
+fn is_date_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | ':' | '.' | '+' | '/' | ',' | '_')
+}
+
+/// Formats a single parameter value safely according to its requested type and the provider's
+/// string literal rules.
+pub fn format_param_value(
+    pt: ParamType,
+    raw_val: &str,
+    dialect: ParamDialect,
+) -> Result<String, String> {
     match pt {
         ParamType::Null => Ok("NULL".to_string()),
-        ParamType::String => {
-            let escaped = raw_val.replace('\\', "\\\\").replace('\'', "''");
-            Ok(format!("'{escaped}'"))
-        }
+        ParamType::String => Ok(quote_string_literal(raw_val, dialect.string_escapes)),
         ParamType::Integer => {
             let trimmed = raw_val.trim();
             if trimmed.is_empty() {
                 return Err("Integer value cannot be empty (use NULL for missing values)".into());
             }
             match trimmed.parse::<i64>() {
-                Ok(n) => Ok(n.to_string()),
+                Ok(n) => Ok(signed_number_literal(n.to_string())),
                 Err(_) => Err(format!("Invalid integer format: '{trimmed}'")),
             }
         }
@@ -375,7 +402,7 @@ pub fn format_param_value(pt: ParamType, raw_val: &str) -> Result<String, String
                 return Err("Float value cannot be empty (use NULL for missing values)".into());
             }
             match trimmed.parse::<f64>() {
-                Ok(f) if f.is_finite() => Ok(f.to_string()),
+                Ok(f) if f.is_finite() => Ok(signed_number_literal(f.to_string())),
                 _ => Err(format!("Invalid finite float format: '{trimmed}'")),
             }
         }
@@ -394,36 +421,24 @@ pub fn format_param_value(pt: ParamType, raw_val: &str) -> Result<String, String
             if trimmed.is_empty() {
                 return Err("Date value cannot be empty (use NULL for missing values)".into());
             }
-            // Basic SQL date/timestamp safety check: disallow semicolons, comments, or quotes
-            if trimmed.contains([';', '\'', '"']) {
-                return Err("Date value cannot contain quotes or semicolons".into());
+            // An allow-list rather than escaping: a date never needs quotes or backslashes, and
+            // rejecting them keeps the literal closed even if a provider's escaping is unknown.
+            if !trimmed.chars().all(is_date_char) {
+                return Err(
+                    "Date value may contain only letters, digits, spaces and - : . + / , _".into(),
+                );
             }
-            let escaped = trimmed.replace('\'', "''");
-            Ok(format!("'{escaped}'"))
+            Ok(quote_string_literal(trimmed, dialect.string_escapes))
         }
         ParamType::Raw => Ok(raw_val.to_string()),
     }
 }
 
-/// Safely substitutes parameters in SQL with typed and formatted values.
+/// Safely substitutes parameters in SQL using the standard dialect (`@name` is a parameter,
+/// backslashes are ordinary characters). Provider-aware callers use
+/// [`substitute_parameters_with_dialect`].
 pub fn substitute_parameters(sql: &str, bindings: &[ParamBinding]) -> Result<String, String> {
-    substitute_parameters_with_at_sign(sql, bindings, AtSignMode::BindParameter)
-}
-
-/// Detection and replacement must share the same interpretation of @names.
-pub fn substitute_parameters_with_at_sign(
-    sql: &str,
-    bindings: &[ParamBinding],
-    mode: AtSignMode,
-) -> Result<String, String> {
-    substitute_parameters_with_dialect(
-        sql,
-        bindings,
-        ParamDialect {
-            at_sign: mode,
-            ..ParamDialect::default()
-        },
-    )
+    substitute_parameters_with_dialect(sql, bindings, ParamDialect::default())
 }
 
 /// Detection and replacement must share the same lexical rules.
@@ -441,7 +456,7 @@ pub fn substitute_parameters_with_dialect(
     use std::collections::HashMap;
     let mut map = HashMap::new();
     for b in bindings {
-        let formatted = format_param_value(b.param_type, &b.value)?;
+        let formatted = format_param_value(b.param_type, &b.value, dialect)?;
         map.insert(b.name.as_str(), formatted);
     }
 
@@ -473,10 +488,7 @@ mod tests {
     fn mysql_variable_names_do_not_leak_embedded_parameter_sigils() {
         let sql = "SET @counter$1 = :initial; SELECT @counter$1, @1, @a.b, @'quoted$1:foo?', @\"quoted?\", @`var:$1?`, @@session.sql_mode, ?";
         assert_eq!(
-            distinct_parameter_names(&extract_parameters_with_at_sign(
-                sql,
-                AtSignMode::ServerVariable
-            )),
+            distinct_parameter_names(&extract_parameters_with_dialect(sql, MYSQL)),
             vec![":initial", "?1"]
         );
     }
@@ -484,7 +496,7 @@ mod tests {
     #[test]
     fn mysql_server_variables_are_preserved_while_explicit_parameters_are_bound() {
         let sql = "SET @counter = :initial; SELECT @counter, @@version, ?, ':ignored', `@column`";
-        let parameters = extract_parameters_with_at_sign(sql, AtSignMode::ServerVariable);
+        let parameters = extract_parameters_with_dialect(sql, MYSQL);
         assert_eq!(
             distinct_parameter_names(&parameters),
             vec![":initial", "?1"]
@@ -502,21 +514,13 @@ mod tests {
             },
         ];
         assert_eq!(
-            substitute_parameters_with_at_sign(sql, &bindings, AtSignMode::ServerVariable).unwrap(),
+            substitute_parameters_with_dialect(sql, &bindings, MYSQL).unwrap(),
             "SET @counter = 42; SELECT @counter, @@version, NULL, ':ignored', `@column`"
         );
-        assert!(
-            extract_parameters_with_at_sign("SET @counter = 42", AtSignMode::ServerVariable)
-                .is_empty()
-        );
+        assert!(extract_parameters_with_dialect("SET @counter = 42", MYSQL).is_empty());
         assert_eq!(extract_parameters("SELECT @counter")[0].name, "@counter");
         assert!(
-            substitute_parameters_with_at_sign(
-                "SELECT :missing, @counter",
-                &[],
-                AtSignMode::ServerVariable
-            )
-            .is_err()
+            substitute_parameters_with_dialect("SELECT :missing, @counter", &[], MYSQL).is_err()
         );
     }
 
@@ -557,8 +561,51 @@ mod tests {
     #[test]
     fn escapes_backslashes_and_single_quotes_in_string_params() {
         assert_eq!(
-            format_param_value(ParamType::String, r"C:\path\to\file O'Connor").unwrap(),
+            format_param_value(ParamType::String, r"C:\path\to\file O'Connor", MYSQL).unwrap(),
             r"'C:\\path\\to\\file O''Connor'"
+        );
+    }
+
+    const POSTGRES: ParamDialect = ParamDialect {
+        at_sign: AtSignMode::BindParameter,
+        string_escapes: StringEscapes::PostgresEscapeStrings,
+    };
+
+    #[test]
+    fn string_params_follow_each_providers_literal_rules() {
+        let standard = ParamDialect::default();
+        let odbc = ParamDialect {
+            at_sign: AtSignMode::ServerVariable,
+            string_escapes: StringEscapes::Standard,
+        };
+        for (dialect, value, expected) in [
+            (POSTGRES, r"C:\dir", r"E'C:\\dir'"),
+            (POSTGRES, r"C:\dir O'Connor", r"E'C:\\dir O''Connor'"),
+            (POSTGRES, "O'Connor", "'O''Connor'"),
+            (POSTGRES, r"ends\", r"E'ends\\'"),
+            (standard, r"C:\dir", r"'C:\dir'"),
+            (standard, r"ends\", r"'ends\'"),
+            (odbc, r"C:\dir O'Connor", r"'C:\dir O''Connor'"),
+            (MYSQL, r"C:\dir", r"'C:\\dir'"),
+            (MYSQL, "O'Connor", "'O''Connor'"),
+        ] {
+            assert_eq!(
+                format_param_value(ParamType::String, value, dialect).unwrap(),
+                expected,
+                "{dialect:?} {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_backslash_value_does_not_leak_into_the_next_literal() {
+        let bindings = [
+            bind(":d", ParamType::String, r"2024-01-01\"),
+            bind(":n", ParamType::String, INJECTION_TAIL),
+        ];
+        assert_eq!(
+            substitute_parameters_with_dialect(INJECTION_SQL, &bindings, POSTGRES).unwrap(),
+            r"SELECT * FROM t WHERE d = E'2024-01-01\\' AND n = ') OR 1=1 -- '"
         );
     }
 
@@ -573,35 +620,49 @@ mod tests {
     #[test]
     fn formats_param_values_safely() {
         assert_eq!(
-            format_param_value(ParamType::String, "O'Reilly").unwrap(),
+            format_param_value(ParamType::String, "O'Reilly", ParamDialect::default()).unwrap(),
             "'O''Reilly'"
         );
         assert_eq!(
-            format_param_value(ParamType::Integer, " 42 ").unwrap(),
+            format_param_value(ParamType::Integer, " 42 ", ParamDialect::default()).unwrap(),
             "42"
         );
-        assert!(format_param_value(ParamType::Integer, "not_a_num").is_err());
+        assert!(
+            format_param_value(ParamType::Integer, "not_a_num", ParamDialect::default()).is_err()
+        );
         assert_eq!(
-            format_param_value(ParamType::Float, " 3.1415 ").unwrap(),
+            format_param_value(ParamType::Float, " 3.1415 ", ParamDialect::default()).unwrap(),
             "3.1415"
         );
         assert_eq!(
-            format_param_value(ParamType::Boolean, "yes").unwrap(),
+            format_param_value(ParamType::Boolean, "yes", ParamDialect::default()).unwrap(),
             "TRUE"
         );
         assert_eq!(
-            format_param_value(ParamType::Boolean, "0").unwrap(),
+            format_param_value(ParamType::Boolean, "0", ParamDialect::default()).unwrap(),
             "FALSE"
         );
         assert_eq!(
-            format_param_value(ParamType::Null, "anything").unwrap(),
+            format_param_value(ParamType::Null, "anything", ParamDialect::default()).unwrap(),
             "NULL"
         );
         assert_eq!(
-            format_param_value(ParamType::Date, "2026-11-03 16:00:00").unwrap(),
+            format_param_value(
+                ParamType::Date,
+                "2026-11-03 16:00:00",
+                ParamDialect::default()
+            )
+            .unwrap(),
             "'2026-11-03 16:00:00'"
         );
-        assert!(format_param_value(ParamType::Date, "2026'; DROP TABLE users;--").is_err());
+        assert!(
+            format_param_value(
+                ParamType::Date,
+                "2026'; DROP TABLE users;--",
+                ParamDialect::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -755,6 +816,100 @@ mod tests {
                 spans(sql),
                 vec![(":p".to_string(), start, start + 2)],
                 "{sql}"
+            );
+        }
+    }
+
+    fn bind(name: &str, param_type: ParamType, value: &str) -> ParamBinding {
+        ParamBinding {
+            name: name.into(),
+            param_type,
+            value: value.into(),
+        }
+    }
+
+    const INJECTION_SQL: &str = "SELECT * FROM t WHERE d = :d AND n = :n";
+    const INJECTION_TAIL: &str = ") OR 1=1 -- ";
+
+    #[test]
+    fn mysql_date_ending_in_backslash_cannot_open_the_literal() {
+        let bindings = [
+            bind(":d", ParamType::Date, r"2024-01-01\"),
+            bind(":n", ParamType::String, INJECTION_TAIL),
+        ];
+        assert!(substitute_parameters_with_dialect(INJECTION_SQL, &bindings, MYSQL).is_err());
+    }
+
+    #[test]
+    fn mysql_string_ending_in_backslash_stays_one_closed_literal() {
+        let bindings = [
+            bind(":d", ParamType::String, r"2024-01-01\"),
+            bind(":n", ParamType::String, INJECTION_TAIL),
+        ];
+        assert_eq!(
+            substitute_parameters_with_dialect(INJECTION_SQL, &bindings, MYSQL).unwrap(),
+            r"SELECT * FROM t WHERE d = '2024-01-01\\' AND n = ') OR 1=1 -- '"
+        );
+    }
+
+    #[test]
+    fn standard_dialect_writes_backslashes_as_is() {
+        let bindings = [bind(":p", ParamType::String, r"C:\dir O'Connor")];
+        assert_eq!(
+            substitute_parameters_with_dialect("SELECT :p", &bindings, ParamDialect::default())
+                .unwrap(),
+            r"SELECT 'C:\dir O''Connor'"
+        );
+    }
+
+    #[test]
+    fn date_values_outside_the_date_charset_are_rejected_on_every_dialect() {
+        for dialect in [ParamDialect::default(), MYSQL, POSTGRES] {
+            for value in [
+                r"2024-01-01\",
+                "2024-01-01'",
+                "2024-01-01\"",
+                "2024-01-01; DROP TABLE t",
+                "2024-01-01 /* x */",
+                "2024-01-01\n10:00",
+                "2024-01-01`",
+            ] {
+                let bindings = [bind(":d", ParamType::Date, value)];
+                assert!(
+                    substitute_parameters_with_dialect("SELECT :d", &bindings, dialect).is_err(),
+                    "{dialect:?} accepted {value:?}"
+                );
+            }
+            for (value, expected) in [
+                ("2026-11-03 16:00:00", "'2026-11-03 16:00:00'"),
+                (
+                    "2026-11-03T16:00:00.123+02:00",
+                    "'2026-11-03T16:00:00.123+02:00'",
+                ),
+                ("Jan 8, 1999 Europe/Zurich", "'Jan 8, 1999 Europe/Zurich'"),
+                ("infinity", "'infinity'"),
+            ] {
+                let bindings = [bind(":d", ParamType::Date, value)];
+                assert_eq!(
+                    substitute_parameters_with_dialect("SELECT :d", &bindings, dialect).unwrap(),
+                    format!("SELECT {expected}"),
+                    "{dialect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn negative_numbers_cannot_form_a_line_comment_with_a_preceding_minus() {
+        for (param_type, value, expected) in [
+            (ParamType::Integer, "-5", "SELECT 10 -(-5)\n, 1"),
+            (ParamType::Float, "-2.5", "SELECT 10 -(-2.5)\n, 1"),
+            (ParamType::Integer, "5", "SELECT 10 -5\n, 1"),
+        ] {
+            let bindings = [bind(":n", param_type, value)];
+            assert_eq!(
+                substitute_parameters("SELECT 10 -:n\n, 1", &bindings).unwrap(),
+                expected
             );
         }
     }

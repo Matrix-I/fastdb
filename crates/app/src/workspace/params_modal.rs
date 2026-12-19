@@ -74,10 +74,14 @@ pub(super) fn param_dialect(provider: DbDriverKind) -> ParamDialect {
         }
         _ => AtSignMode::BindParameter,
     };
-    // MySQL's default; a session with NO_BACKSLASH_ESCAPES is not detected.
+    // MySQL's default; a session with NO_BACKSLASH_ESCAPES or ANSI_QUOTES is not detected.
     let string_escapes = match provider {
         DbDriverKind::MySql | DbDriverKind::MariaDb => StringEscapes::Backslash,
-        _ => StringEscapes::Standard,
+        DbDriverKind::Postgres => StringEscapes::PostgresEscapeStrings,
+        DbDriverKind::SqlServer
+        | DbDriverKind::Oracle
+        | DbDriverKind::Db2
+        | DbDriverKind::Sqlite => StringEscapes::Standard,
     };
     ParamDialect {
         at_sign,
@@ -838,6 +842,32 @@ mod tests {
         ] {
             // The backslash is literal, so the literal ends at `\'` and `:x` is a parameter.
             assert_eq!(names(provider), vec![":x"]);
+        }
+    }
+
+    #[test]
+    fn modal_preview_writes_backslashes_with_each_providers_literal_rule() {
+        use db_wire::DbDriverKind::*;
+        for (provider, expected) in [
+            (MySql, r"SELECT 'C:\\dir O''Connor'"),
+            (MariaDb, r"SELECT 'C:\\dir O''Connor'"),
+            (Postgres, r"SELECT E'C:\\dir O''Connor'"),
+            (Sqlite, r"SELECT 'C:\dir O''Connor'"),
+            (SqlServer, r"SELECT 'C:\dir O''Connor'"),
+            (Oracle, r"SELECT 'C:\dir O''Connor'"),
+            (Db2, r"SELECT 'C:\dir O''Connor'"),
+        ] {
+            let mut modal = ParameterBindingModal::new(
+                1,
+                "SELECT :p".into(),
+                false,
+                false,
+                &HashMap::new(),
+                provider,
+            );
+            modal.bindings[0].value_text = r"C:\dir O'Connor".into();
+            modal.update_preview();
+            assert_eq!(modal.preview_sql, expected, "{provider:?}");
         }
     }
 
