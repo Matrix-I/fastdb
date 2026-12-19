@@ -107,6 +107,8 @@ pub struct ImportOutcome {
     pub progress: ImportProgress,
     pub error: Option<anyhow::Error>,
     pub cleanup_error: Option<anyhow::Error>,
+    /// A problem that left the written data as reported, so the run still counts as a success
+    pub warning: Option<anyhow::Error>,
     pub cancelled: bool,
     pub commit_unknown: bool,
 }
@@ -334,7 +336,7 @@ async fn read_events(
 /// whole result was read; every failure is sent down `sender` so it becomes the transfer's main
 /// error instead of the receiver seeing the channel close. The query stops as soon as it fails
 /// or `writer_done` resolves, instead of being read to the end. Returns a problem that did not
-/// fail the transfer, for the outcome's cleanup error.
+/// fail the transfer, for the outcome's warning.
 async fn read_source(
     source_driver: Arc<dyn DatabaseDriver>,
     source_sql: String,
@@ -367,16 +369,16 @@ async fn read_source(
         Ok(SourceEnd::Completed) => true,
         Ok(SourceEnd::Closed) => false,
     };
-    let (result, cleanup_error) = finish_source(query, completed, cancel, writer_done).await?;
+    let (result, warning) = finish_source(query, completed, cancel, writer_done).await?;
     let _ = sender.send_async(result.map(|()| None)).await;
-    cleanup_error
+    warning
 }
 
 /// Waits for a query whose stream ended, failing the transfer unless the whole result was read.
 /// Returns None once the writer is gone, which stops the query. The writer waits for this
 /// result before it commits, so a query that does not return within CLEANUP_TIMEOUT (well under
 /// the writer's STEP_TIMEOUT) is stopped instead; its rows were already read, so that is only a
-/// cleanup error and the transfer's result stands.
+/// warning (the second value) and the transfer's result stands.
 async fn finish_source(
     mut query: SourceQuery,
     completed: bool,
@@ -388,7 +390,7 @@ async fn finish_source(
         _ = &mut writer_done => None,
         joined = tokio::time::timeout(CLEANUP_TIMEOUT, &mut query.0) => Some(joined),
     };
-    let (joined, cleanup_error) = match joined {
+    let (joined, warning) = match joined {
         None => {
             query.stop().await;
             return None;
@@ -401,7 +403,7 @@ async fn finish_source(
             (None, Some(error))
         }
     };
-    Some((source_end_result(joined, completed, cancel), cleanup_error))
+    Some((source_end_result(joined, completed, cancel), warning))
 }
 
 /// The transfer's verdict on a source whose stream ended; `joined` is None when the query was
@@ -474,7 +476,10 @@ async fn run_transfer(
         Err(_) => Some(anyhow!("Transfer session cleanup timed out")),
     };
     let reader_error = match tokio::time::timeout(CLEANUP_TIMEOUT, &mut reader).await {
-        Ok(Ok(source_cleanup_error)) => source_cleanup_error,
+        Ok(Ok(warning)) => {
+            outcome.warning = warning;
+            None
+        }
         // A panicked reader drops the channel, so the receiver's "closed channel" is only a
         // symptom; the panic is the real cause
         Ok(Err(join_err)) if !join_err.is_cancelled() => {
@@ -1421,15 +1426,13 @@ mod tests {
             )
             .await;
 
-            // Every row was read, so the hung query is a cleanup problem, not the transfer's
+            // Every row was read, so the hung query is only a warning, not a failure
             assert!(outcome.error.is_none(), "{outcome:?}");
-            let cleanup = outcome
-                .cleanup_error
-                .as_ref()
-                .expect("a source cleanup error");
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
+            let warning = outcome.warning.as_ref().expect("a source warning");
             assert!(
-                format!("{cleanup:#}").contains("Source query did not end after its result stream"),
-                "{cleanup:#}"
+                format!("{warning:#}").contains("Source query did not end after its result stream"),
+                "{warning:#}"
             );
             assert_eq!(outcome.progress.processed, 3);
             let (_, written, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
