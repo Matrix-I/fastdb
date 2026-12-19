@@ -19,10 +19,11 @@ struct Token<'a> {
 fn tokens(sql: &str) -> Result<Vec<Token<'_>>, String> {
     tokens_policy(sql, false)
 }
-/// `postgres` reads `E''` strings and ends `--` comments at `\r` as well as `\n`, as the
-/// PostgreSQL server does (scan.l: `non_newline [^\n\r]`).
+/// `postgres` reads `E''` strings, ends `--` comments at `\r` as well as `\n`, reads a
+/// backtick as an operator character and `[`/`]` as ordinary characters, as the PostgreSQL
+/// server does (scan.l: `non_newline [^\n\r]`, `op_chars`, `self`).
 fn tokens_policy(sql: &str, postgres: bool) -> Result<Vec<Token<'_>>, String> {
-    scan_tokens(sql, postgres, false, postgres)
+    scan_tokens(sql, postgres, false, postgres, !postgres)
 }
 
 fn scan_tokens(
@@ -30,6 +31,7 @@ fn scan_tokens(
     escaped_e_strings: bool,
     boundaries_only: bool,
     cr_ends_line_comment: bool,
+    vendor_identifier_quotes: bool,
 ) -> Result<Vec<Token<'_>>, String> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
@@ -67,7 +69,9 @@ fn scan_tokens(
             if depth != 0 && !boundaries_only {
                 return Err("Unterminated SQL comment".into());
             }
-        } else if matches!(b[i], b'\'' | b'"' | b'`' | b'[') {
+        } else if matches!(b[i], b'\'' | b'"')
+            || (vendor_identifier_quotes && matches!(b[i], b'`' | b'['))
+        {
             kind = Kind::Quoted;
             let quote = if b[i] == b'[' { b']' } else { b[i] };
             let explicit_e = escaped_e_strings
@@ -153,8 +157,8 @@ fn scan_tokens(
 /// Quoted contents and nested queries cannot start an independent statement.
 pub(crate) fn execute_statement_ranges(sql: &str) -> Vec<(usize, usize)> {
     // Boundary mode retains incomplete tokens instead of returning syntax errors.
-    let scanned =
-        scan_tokens(sql, true, true, false).expect("boundary-only scanning accepts incomplete SQL");
+    let scanned = scan_tokens(sql, true, true, false, true)
+        .expect("boundary-only scanning accepts incomplete SQL");
     let significant: Vec<_> = scanned
         .into_iter()
         .filter(|token| token.kind != Kind::Comment)
@@ -507,7 +511,7 @@ pub struct FilterClauses {
     pub fetch: bool,
 }
 pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
-    let scanned = scan_tokens(sql, true, false, false).ok()?;
+    let scanned = scan_tokens(sql, true, false, false, true).ok()?;
     let mut clauses = FilterClauses::default();
     let mut depth = 0;
     let mut previous = String::new();
@@ -545,6 +549,10 @@ pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
 /// read `E''` strings, whose backslash escapes do not depend on session settings, and end
 /// `--` comments at `\r`
 fn split_script_policy(sql: &str, postgres: bool) -> Result<Vec<String>, String> {
+    // PostgreSQL's wire protocol carries query text as a NUL-terminated string.
+    if postgres && sql.contains('\0') {
+        return Err("Scripts containing NUL bytes are unsupported".into());
+    }
     let tokens = tokens_policy(sql, postgres)?;
     let mut start = 0;
     let mut has_code = false;
@@ -827,6 +835,36 @@ mod persistent_tests {
         );
         // Provider-neutral paths keep ending `--` comments at `\n` only.
         assert_eq!(split_script("SELECT 1 -- c\r; SELECT 2").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn postgres_scripts_read_backticks_as_operator_characters() {
+        // PostgreSQL reads `` ` `` as an operator character (scan.l `op_chars`), so the `;`
+        // is inside the literal `' ` ; SELECT 2 ` '`.
+        let sql = "SELECT 1 ` ' ` ; SELECT 2 ` '";
+        assert_eq!(split_session_script(sql).unwrap(), vec![sql.to_string()]);
+        assert_eq!(split_script_with_transactions(sql).unwrap().len(), 1);
+        assert_eq!(
+            split_session_script("SELECT 1 `-- c\n; SELECT 2").unwrap(),
+            vec!["SELECT 1 `-- c\n;".to_string(), "SELECT 2".to_string()]
+        );
+        // Provider-neutral paths keep reading backticks as quotes.
+        assert!(split_script(sql).is_err());
+    }
+
+    #[test]
+    fn postgres_scripts_read_brackets_as_ordinary_characters() {
+        // PostgreSQL reads `[` and `]` as `self` characters (scan.l), so the `;` is inside the
+        // literal `' ] ; SELECT 2 '`.
+        let sql = "SELECT a[1], b[ ' ] ; SELECT 2 ' ]";
+        assert_eq!(split_session_script(sql).unwrap(), vec![sql.to_string()]);
+        assert_eq!(split_script_with_transactions(sql).unwrap().len(), 1);
+        assert_eq!(
+            split_session_script("SELECT a[1]; SELECT b[2]").unwrap(),
+            vec!["SELECT a[1];".to_string(), "SELECT b[2]".to_string()]
+        );
+        // Provider-neutral paths keep reading `[...]` as a quote.
+        assert!(split_script(sql).is_err());
     }
 }
 

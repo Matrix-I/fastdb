@@ -37,29 +37,34 @@ pub enum StringEscapes {
 /// Which comment and quoting forms the provider's server recognises, so the scanner never
 /// reads text as a literal or comment that the server reads as code (or the reverse).
 ///
-/// Every style reads `--` line comments, `'...'`, `"..."` and `` `...` ``. Where it is not
-/// known whether the server nests `/* */` comments, a `/*` inside a comment hides the rest of
+/// Every style reads `--` line comments, `'...'` and `"..."`; `` `...` `` is an identifier only
+/// on MySQL and SQLite. Where the server's reading is not known (whether `/* */` comments nest,
+/// what a backtick is, whether a lone `\r` ends a `--` comment, what follows a NUL byte on
+/// MySQL and SQLite), the scanner hides the rest of
 /// the input: a hidden parameter reaches the server unbound and fails, while guessing wrong
 /// would expose text the server reads as part of a literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScannerStyle {
     /// Db2 and unknown servers: `$` is an ordinary identifier character, `[` is not a quote,
-    /// and comment nesting is unknown.
+    /// and comment nesting, backticks and a lone `\r` in a `--` comment hide the rest.
     #[default]
     Standard,
     /// PostgreSQL: `/* */` comments nest, `$tag$...$tag$` is a string literal, `E'...'` honours
-    /// backslash escapes, and `--` comments end at `\r` as well as `\n`.
+    /// backslash escapes, `--` comments end at `\r` as well as `\n`, and a backtick is an
+    /// operator character (scan.l `op_chars`).
     Postgres,
     /// MySQL/MariaDB: `#` starts a line comment, `--` does only when followed by whitespace or
     /// a control character, and `/*! ... */` content is code. A versioned `/*!NNNNN` comment is
     /// code or a comment depending on the server version, so it hides the rest of the input.
     /// Comment nesting is unknown (version-dependent).
     MySql,
-    /// SQL Server: `/* */` comments nest and `[...]` is an identifier where `]]` is a `]`.
+    /// SQL Server: `/* */` comments nest, `[...]` is an identifier where `]]` is a `]`, and
+    /// `--` comments end at `\r` as well as `\n`. A backtick hides the rest.
     SqlServer,
     /// SQLite: `/* */` comments do not nest and `[...]` is an identifier ending at the first `]`.
     Sqlite,
-    /// Oracle: `q'X...X'` alternative quoting (also `nq'`); comment nesting is unknown.
+    /// Oracle: `q'X...X'` alternative quoting (also `nq'`); comment nesting, backticks and a
+    /// lone `\r` in a `--` comment hide the rest.
     Oracle,
 }
 
@@ -172,10 +177,24 @@ fn line_comment_start(b: &[u8], scanner: ScannerStyle) -> Option<usize> {
     }
 }
 
+/// True when `b` starts with a line break other than `\n` and `\r` (VT, FF, NEL, U+2028,
+/// U+2029): no documentation establishes whether SQL Server, Oracle or Db2 end a `--` comment
+/// there.
+pub(crate) fn is_unverified_line_break(b: &[u8]) -> bool {
+    matches!(
+        b,
+        [0x0B | 0x0C, ..] | [0xC2, 0x85, ..] | [0xE2, 0x80, 0xA8 | 0xA9, ..]
+    )
+}
+
 fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
     let mode = dialect.at_sign;
     let backslash_escapes = dialect.string_escapes == StringEscapes::Backslash;
     let scanner = dialect.scanner;
+    // MySQL/MariaDB end a line comment at a NUL byte (sql_lex.cc), SQLite stops reading the
+    // input there (tokenize.c `CC_NUL`), and how any server reads on from it is not
+    // established, so nothing from the first NUL on is scanned.
+    let sql = sql.split('\0').next().unwrap_or(sql);
     let mut params = Vec::new();
     let b = sql.as_bytes();
     let len = b.len();
@@ -191,12 +210,32 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Line comment: `--`, and `#` on MySQL. PostgreSQL also ends it at `\r` (scan.l:
-        // `non_newline [^\n\r]`); SQLite ends it only at `\n`.
+        // Line comment: `--`, and `#` on MySQL. PostgreSQL (scan.l: `non_newline [^\n\r]`) and
+        // SQL Server (documented: CR or LF) also end it at `\r`; SQLite (tokenize.c) and MySQL
+        // (sql_lex.cc) only at `\n`. Oracle and Db2 are undocumented: a lone `\r` hides the rest.
+        // Other line breaks (VT, FF, NEL, U+2028, U+2029) are undocumented on SQL Server, Oracle
+        // and Db2 and hide the rest there.
         if let Some(opener) = line_comment_start(&b[i..], scanner) {
             i += opener;
-            while i < len && b[i] != b'\n' && !(scanner == ScannerStyle::Postgres && b[i] == b'\r')
-            {
+            while i < len && b[i] != b'\n' {
+                if matches!(
+                    scanner,
+                    ScannerStyle::SqlServer | ScannerStyle::Oracle | ScannerStyle::Standard
+                ) && is_unverified_line_break(&b[i..])
+                {
+                    return params;
+                }
+                if b[i] == b'\r' {
+                    match scanner {
+                        ScannerStyle::Postgres | ScannerStyle::SqlServer => break,
+                        ScannerStyle::Oracle | ScannerStyle::Standard
+                            if b.get(i + 1) != Some(&b'\n') =>
+                        {
+                            return params;
+                        }
+                        _ => {}
+                    }
+                }
                 i += 1;
             }
             continue;
@@ -273,8 +312,19 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
+        // Backtick: an identifier quote on MySQL and SQLite (tokenize.c `CC_QUOTE`) and an
+        // operator character on PostgreSQL. Elsewhere its reading is unknown: hide the rest.
+        if b[i] == b'`'
+            && matches!(
+                scanner,
+                ScannerStyle::SqlServer | ScannerStyle::Oracle | ScannerStyle::Standard
+            )
+        {
+            break;
+        }
+
         // Quoted identifier: `"..."` or `` `...` ``; under MySQL rules `"..."` is a string.
-        if b[i] == b'"' || b[i] == b'`' {
+        if b[i] == b'"' || (b[i] == b'`' && scanner != ScannerStyle::Postgres) {
             let q = b[i];
             let escapes = backslash_escapes && q == b'"';
             i += 1;
@@ -1358,9 +1408,138 @@ mod tests {
             CR_COMMENT_SQL
         );
         assert_eq!(names("SELECT 1 -- c\r:p", POSTGRES), vec![":p"]);
-        // SQLite ends a `--` comment only at `\n` (tokenize.c); other providers are unchanged.
-        for dialect in [SQLITE, MYSQL, SQLSERVER, ODBC, ORACLE] {
+        // SQLite (tokenize.c) and MySQL/MariaDB (sql_lex.cc) end a `--` comment only at `\n`.
+        for dialect in [SQLITE, MYSQL] {
             assert_eq!(names(CR_COMMENT_SQL, dialect), vec![":p"], "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn sql_server_line_comment_ends_at_a_carriage_return() {
+        // SQL Server ends `--` comments at a carriage return or a line feed, so `'\n, :p, '`
+        // is a literal.
+        assert!(names(CR_COMMENT_SQL, SQLSERVER).is_empty());
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        assert_eq!(
+            substitute_parameters_with_dialect(CR_COMMENT_SQL, &bindings, SQLSERVER).unwrap(),
+            CR_COMMENT_SQL
+        );
+        assert_eq!(
+            crate::vendor_script::split(
+                CR_COMMENT_SQL,
+                crate::vendor_script::ScriptDialect::SqlServer
+            )
+            .unwrap(),
+            vec![CR_COMMENT_SQL.to_string()]
+        );
+        assert_eq!(names("SELECT 1 -- c\r:p", SQLSERVER), vec![":p"]);
+        assert_eq!(names("SELECT 1 -- c\r\n:p", SQLSERVER), vec![":p"]);
+    }
+
+    #[test]
+    fn lone_carriage_return_in_a_line_comment_hides_the_rest_on_oracle_and_db2() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // Whether these servers end a `--` comment at a lone `\r` is unknown: nothing after it
+        // is bound, whichever way the server reads it, and Run script refuses it.
+        for (dialect, script) in [(ORACLE, ScriptDialect::Oracle), (ODBC, ScriptDialect::Db2)] {
+            assert!(split(CR_COMMENT_SQL, script).is_err(), "{dialect:?}");
+            assert!(names(CR_COMMENT_SQL, dialect).is_empty(), "{dialect:?}");
+            assert!(
+                names("SELECT 1 -- c\r:p", dialect).is_empty(),
+                "{dialect:?}"
+            );
+            assert_eq!(
+                names("SELECT :a -- c\r:p\n, :q", dialect),
+                vec![":a"],
+                "{dialect:?}"
+            );
+            let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+            assert_eq!(
+                substitute_parameters_with_dialect(CR_COMMENT_SQL, &bindings, dialect).unwrap(),
+                CR_COMMENT_SQL
+            );
+            // CRLF ends the comment as before.
+            assert_eq!(
+                names("SELECT 1 -- c\r\n:p -- d\r\n, :q", dialect),
+                vec![":p", ":q"],
+                "{dialect:?}"
+            );
+            assert!(
+                names("SELECT 1 -- c\r\n' :p ' -- ' \r\n", dialect).is_empty(),
+                "{dialect:?}"
+            );
+        }
+    }
+
+    const BACKTICK_SQL: &str = "SELECT ` ' ` :p ` ' `";
+
+    #[test]
+    fn backticks_quote_identifiers_only_on_mysql_and_sqlite() {
+        for dialect in [MYSQL, SQLITE] {
+            assert_eq!(names(BACKTICK_SQL, dialect), vec![":p"], "{dialect:?}");
+            assert_eq!(
+                names("SELECT `a :x ' b`, :p, `c``:y`", dialect),
+                vec![":p"],
+                "{dialect:?}"
+            );
+        }
+        // PostgreSQL reads a backtick as an operator character, so `' ` :p ` '` is a literal.
+        assert!(names(BACKTICK_SQL, POSTGRES).is_empty());
+        assert_eq!(names("SELECT :a ` :b", POSTGRES), vec![":a", ":b"]);
+    }
+
+    #[test]
+    fn backtick_hides_the_rest_where_the_server_reading_is_unknown() {
+        for dialect in [SQLSERVER, ORACLE, ODBC] {
+            assert!(names(BACKTICK_SQL, dialect).is_empty(), "{dialect:?}");
+            assert_eq!(
+                names("SELECT :a, ` x ` , :b", dialect),
+                vec![":a"],
+                "{dialect:?}"
+            );
+            // Backticks inside literals and comments stay inert.
+            assert_eq!(
+                names("SELECT '`', :a /* ` */ -- `\n, :b", dialect),
+                vec![":a", ":b"],
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backticks_cannot_carry_a_bound_value_out_of_a_literal() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        for (dialect, script) in [
+            (SQLSERVER, ScriptDialect::SqlServer),
+            (ORACLE, ScriptDialect::Oracle),
+            (ODBC, ScriptDialect::Db2),
+        ] {
+            let sql = substitute_parameters_with_dialect(BACKTICK_SQL, &bindings, dialect).unwrap();
+            assert_eq!(sql, BACKTICK_SQL, "{dialect:?}");
+            assert!(split(&sql, script).is_err(), "{dialect:?}");
+        }
+        let sql = substitute_parameters_with_dialect(BACKTICK_SQL, &bindings, POSTGRES).unwrap();
+        assert_eq!(sql, BACKTICK_SQL);
+        assert_eq!(
+            split(&sql, ScriptDialect::Postgres).unwrap(),
+            vec![BACKTICK_SQL.to_string()]
+        );
+        // MySQL and SQLite still bind outside backtick identifiers.
+        for (dialect, script) in [
+            (MYSQL, ScriptDialect::MySql),
+            (SQLITE, ScriptDialect::Sqlite),
+        ] {
+            let sql = substitute_parameters_with_dialect(BACKTICK_SQL, &bindings, dialect).unwrap();
+            assert_eq!(
+                sql, "SELECT ` ' ` '; DROP TABLE t; --' ` ' `",
+                "{dialect:?}"
+            );
+            assert_eq!(
+                split(&sql, script).unwrap(),
+                vec![sql.clone()],
+                "{dialect:?}"
+            );
         }
     }
 
@@ -1381,6 +1560,241 @@ mod tests {
                 assert!(
                     format_param_value(ParamType::Date, value, dialect).is_err(),
                     "{dialect:?} accepted {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nul_byte_hides_the_rest_on_every_provider() {
+        // MySQL/MariaDB end a line comment at NUL and SQLite stops reading the input there;
+        // the other servers' reading is not established.
+        for dialect in [MYSQL, SQLITE, POSTGRES, SQLSERVER, ORACLE, ODBC] {
+            for sql in [
+                "SELECT :a -- c\0' :p '\n, :q",
+                "SELECT :a, '\0', :q",
+                "SELECT :a /* \0 */ :q",
+                "SELECT :a \0 :q",
+            ] {
+                assert_eq!(names(sql, dialect), vec![":a"], "{dialect:?} {sql:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nul_byte_cannot_carry_a_bound_value_out_of_a_comment() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let template = "SELECT 1 -- c\0' :p '\n";
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        for (dialect, script) in [
+            (MYSQL, ScriptDialect::MySql),
+            (SQLITE, ScriptDialect::Sqlite),
+            (POSTGRES, ScriptDialect::Postgres),
+            (SQLSERVER, ScriptDialect::SqlServer),
+            (ORACLE, ScriptDialect::Oracle),
+            (ODBC, ScriptDialect::Db2),
+        ] {
+            let sql = substitute_parameters_with_dialect(template, &bindings, dialect).unwrap();
+            assert_eq!(sql, template, "{dialect:?}");
+            assert!(split(&sql, script).is_err(), "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn postgres_brackets_cannot_carry_a_bound_value_out_of_a_literal() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // PostgreSQL reads `[` as an ordinary character, so `' ] '` is a literal and `:p` code.
+        let template = "SELECT x[ ' ] ', :p";
+        assert_eq!(names(template, POSTGRES), vec![":p"]);
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        let sql = substitute_parameters_with_dialect(template, &bindings, POSTGRES).unwrap();
+        assert_eq!(sql, "SELECT x[ ' ] ', '; DROP TABLE t; --'");
+        assert_eq!(
+            split(&sql, ScriptDialect::Postgres).unwrap(),
+            vec![sql.clone()]
+        );
+    }
+
+    const DROP: &str = "; DROP TABLE t; --";
+
+    fn substituted(template: &str, dialect: ParamDialect) -> String {
+        substitute_parameters_with_dialect(
+            template,
+            &[bind(":p", ParamType::String, DROP)],
+            dialect,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sql_server_go_line_cannot_hide_code_after_a_carriage_return() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // SQL Server ends the GO line's comment at `\r`, so what follows is code the batch
+        // splitter would otherwise drop with the directive line.
+        for template in [
+            "SELECT 1\nGO -- c\r'\nSELECT ' , :p , '",
+            "SELECT 1\nGO -- c\r/*\nSELECT ' */ , :p , '",
+            "GO -- c\r'\nSELECT ' , :p , '",
+        ] {
+            assert_eq!(names(template, SQLSERVER), vec![":p"], "{template:?}");
+            let sql = substituted(template, SQLSERVER);
+            assert!(split(&sql, ScriptDialect::SqlServer).is_err(), "{sql:?}");
+        }
+        // CRLF directive lines and comments ending at `\n` still split.
+        assert_eq!(
+            split("SELECT 1\r\nGO -- c\r\nSELECT 2", ScriptDialect::SqlServer).unwrap(),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+    }
+
+    #[test]
+    fn mysql_delimiter_line_reads_comments_as_the_server_does() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // `--'` is not a comment on MySQL, so the delimiter would be `;; --'`.
+        let template = "DELIMITER ;; --'\nSELECT ' , :p , ';;";
+        assert_eq!(names(template, MYSQL), vec![":p"]);
+        assert!(split(&substituted(template, MYSQL), ScriptDialect::MySql).is_err());
+        // A real comment (`-- ` or `#`) ends the directive; MySQL ends it only at `\n`.
+        let template = "DELIMITER ;; -- c\r'\nSELECT ' , :p , ';;";
+        assert!(names(template, MYSQL).is_empty());
+        assert_eq!(
+            split(&substituted(template, MYSQL), ScriptDialect::MySql).unwrap(),
+            vec!["SELECT ' , :p , '".to_string()]
+        );
+        assert_eq!(
+            split(
+                "DELIMITER ;; # c\nSELECT 1;;\nDELIMITER ;\n",
+                ScriptDialect::MySql
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string()]
+        );
+    }
+
+    #[test]
+    fn oracle_and_db2_directive_lines_refuse_a_lone_carriage_return() {
+        use crate::vendor_script::{ScriptDialect, split};
+        const LONE_CR: &str = "A carriage return without a line feed";
+        let template = "BEGIN NULL; END;\n/ -- c\r'\nSELECT ' , :p , ' FROM dual";
+        assert!(names(template, ORACLE).is_empty());
+        let error = split(template, ScriptDialect::Oracle).unwrap_err();
+        assert!(error.starts_with(LONE_CR), "{error}");
+        // `@` alone is a valid terminator: the error comes from the directive's comment.
+        assert_eq!(
+            split("--#SET TERMINATOR @\nVALUES 1@", ScriptDialect::Db2).unwrap(),
+            vec!["VALUES 1".to_string()]
+        );
+        let template = "--#SET TERMINATOR @\r'\nVALUES ' , :p , '@";
+        assert!(names(template, ODBC).is_empty());
+        let error = split(template, ScriptDialect::Db2).unwrap_err();
+        assert!(error.starts_with(LONE_CR), "{error}");
+    }
+
+    #[test]
+    fn delimiters_cannot_contain_or_form_a_comment_opener() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let mut accepted = Vec::new();
+        for (template, value, dialect, script) in [
+            (
+                "--#SET TERMINATOR ;--\nVALUES 1;--VALUES '\n, :p , ';--\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            (
+                "--#SET TERMINATOR ;/*\nVALUES 1;/*VALUES '*/ , :p , ';/*\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            (
+                "--#SET TERMINATOR @--\nVALUES 1@--VALUES '\n, :p , '@--\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            // The delimiter's last byte and the next byte form `--` or `/*`.
+            (
+                "--#SET TERMINATOR @-\nVALUES 1@-- '\n, :p , '@-\n",
+                " || CURRENT USER || ",
+                ODBC,
+                ScriptDialect::Db2,
+            ),
+            (
+                "DELIMITER ;/*\nSELECT '*/ , :p , ';/*\n",
+                " , (SELECT 1); DROP TABLE t; SELECT (",
+                MYSQL,
+                ScriptDialect::MySql,
+            ),
+            (
+                "DELIMITER $/\nSELECT 1$/* ' */ , :p , '$/\n",
+                " , (SELECT 1); DROP TABLE t; SELECT (",
+                MYSQL,
+                ScriptDialect::MySql,
+            ),
+        ] {
+            let sql = substitute_parameters_with_dialect(
+                template,
+                &[bind(":p", ParamType::String, value)],
+                dialect,
+            )
+            .unwrap();
+            if split(&sql, script).is_ok() || split(template, script).is_ok() {
+                accepted.push(sql);
+            }
+        }
+        assert!(accepted.is_empty(), "{accepted:#?}");
+        // Common delimiters keep working, including `//` before a line break or a space.
+        assert_eq!(
+            split(
+                "DELIMITER //\nSELECT 1// SELECT 2//\nDELIMITER ;\n",
+                ScriptDialect::MySql
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+        );
+        assert_eq!(
+            split(
+                "DELIMITER $$\nSELECT 1$$\nDELIMITER ;\n",
+                ScriptDialect::MySql
+            )
+            .unwrap(),
+            vec!["SELECT 1".to_string()]
+        );
+    }
+
+    const OTHER_LINE_BREAKS: [&str; 5] = ["\x0b", "\x0c", "\u{85}", "\u{2028}", "\u{2029}"];
+
+    #[test]
+    fn other_line_breaks_in_a_line_comment_hide_the_rest_where_unverified() {
+        use crate::vendor_script::{ScriptDialect, split};
+        for brk in OTHER_LINE_BREAKS {
+            let sql = format!("SELECT :a -- c{brk}:p\n, :q");
+            for dialect in [SQLSERVER, ORACLE, ODBC] {
+                assert_eq!(names(&sql, dialect), vec![":a"], "{dialect:?} {brk:?}");
+            }
+            // PostgreSQL (scan.l), MySQL (sql_lex.cc) and SQLite (tokenize.c) end it only at
+            // `\n` (and `\r` on PostgreSQL).
+            for dialect in [POSTGRES, MYSQL, SQLITE] {
+                assert_eq!(
+                    names(&sql, dialect),
+                    vec![":a", ":q"],
+                    "{dialect:?} {brk:?}"
+                );
+            }
+            let script = format!("SELECT 1 -- c{brk}; SELECT 2\n;");
+            for dialect in [
+                ScriptDialect::SqlServer,
+                ScriptDialect::Oracle,
+                ScriptDialect::Db2,
+            ] {
+                assert!(split(&script, dialect).is_err(), "{dialect:?} {brk:?}");
+            }
+            for dialect in [ScriptDialect::MySql, ScriptDialect::Sqlite] {
+                assert_eq!(
+                    split(&script, dialect).unwrap().len(),
+                    1,
+                    "{dialect:?} {brk:?}"
                 );
             }
         }
