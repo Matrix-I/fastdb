@@ -148,9 +148,46 @@ pub(super) struct RecordView {
     request: Arc<()>,
     changeset_revision: u64,
     result: Option<Result<Record, String>>,
+    text: std::sync::Mutex<Option<Arc<RecordText>>>,
+}
+
+/// The Text presentation of the loaded record and what Copy record copies.
+#[derive(Debug)]
+pub(super) struct RecordText {
+    body: Arc<str>,
+    width_px: f32,
 }
 
 impl RecordView {
+    /// The record only changes through here, which drops the text built from the old one;
+    /// `pager`, `row` and `first_col` are fixed for the life of a view.
+    fn set_result(&mut self, result: Result<Record, String>) {
+        self.result = Some(result);
+        *self.text.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Formats the record once per result instead of on every render.
+    fn text(&self, record: &Record) -> Arc<RecordText> {
+        let mut cached = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(text) = &*cached {
+            return text.clone();
+        }
+        let title = format!("Row #{}", self.row + 1);
+        let lines =
+            super::data_panel::format_text_table(&["Name", &title], &record_rows(self, record));
+        let width = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0);
+        let text = Arc::new(RecordText {
+            body: lines.join("\n").into(),
+            width_px: width as f32 * 7.5 + 40.0,
+        });
+        *cached = Some(text.clone());
+        text
+    }
+
     fn is_current(&self, grid: &VirtualDataGrid) -> bool {
         grid.pager
             .as_ref()
@@ -364,6 +401,7 @@ impl Workspace {
             request: request.clone(),
             changeset_revision: tab.current_result.grid.changeset_revision(),
             result: None,
+            text: Default::default(),
         });
         self.input.is_filter_focused = false;
         self.blur_fetch_size();
@@ -381,7 +419,7 @@ impl Workspace {
                     .and_then(|tab| tab.record_view.as_mut())
                     && Arc::ptr_eq(&view.request, &request)
                 {
-                    view.result = Some(result);
+                    view.set_result(result);
                     cx.notify();
                 }
             });
@@ -533,27 +571,19 @@ impl Workspace {
                     }))
                 })),
         );
-        let text_lines = super::data_panel::format_text_table(&["Name", &title], &rows);
-        let text_copy = text_lines.join("\n");
+        let text = view.text(record);
+        let text_copy = text.body.clone();
         panel = panel.child(div().flex().flex_none().px_2().py_1().child(
             tool("Copy record").on_click(cx.listener(move |this, _, _, cx| {
-                this.copy_text_to_clipboard(text_copy.clone(), cx);
+                this.copy_text_to_clipboard(text_copy.to_string(), cx);
             })),
         ));
         let body = match tab.view_mode {
             DataViewMode::Grid => record_grid(&title, &rows, theme).into_any_element(),
             DataViewMode::Text => {
-                let width = text_lines
-                    .iter()
-                    .map(|line| line.chars().count())
-                    .max()
-                    .unwrap_or(0);
-                super::data_panel::text_table_body(
-                    text_lines.join("\n").into(),
-                    width as f32 * 7.5 + 40.0,
-                )
-                .text_color(theme.text_primary)
-                .into_any_element()
+                super::data_panel::text_table_body(text.body.clone().into(), text.width_px)
+                    .text_color(theme.text_primary)
+                    .into_any_element()
             }
         };
         panel.child(record_viewport(body))
@@ -752,6 +782,7 @@ mod tests {
             request: Arc::new(()),
             changeset_revision: tab.current_result.grid.changeset_revision(),
             result: None,
+            text: Default::default(),
         });
         assert_eq!(tab.view_mode, DataViewMode::Text);
     }
@@ -792,7 +823,31 @@ mod tests {
             request: Arc::new(()),
             changeset_revision: tab.current_result.grid.changeset_revision(),
             result: Some(result),
+            text: Default::default(),
         });
+    }
+
+    #[test]
+    fn record_text_is_built_once_per_loaded_result() {
+        use std::sync::Arc;
+        let mut tab = sample_tab(false);
+        let pager = Arc::new(
+            db_wire::QueryResultPager::new(vec![ColumnMeta::new("id", DataType::Int8)]).unwrap(),
+        );
+        pager.append_row([Some(b"7".as_slice())]).unwrap();
+        tab.current_result.grid =
+            ui_grid::VirtualDataGrid::new(Some(pager), ui_core::theme::Theme::dark());
+        show_row(&mut tab, 0, 0);
+        let view = tab.record_view.as_mut().unwrap();
+        let record = view.result.take().unwrap().unwrap();
+        let first = view.text(&record);
+        assert!(first.body.contains("Row #1") && first.body.contains('7'));
+        assert!(Arc::ptr_eq(&first, &view.text(&record)));
+        view.set_result(Ok(record));
+        let record = view.result.take().unwrap().unwrap();
+        let rebuilt = view.text(&record);
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
+        assert_eq!(first.body, rebuilt.body);
     }
 
     #[test]
@@ -935,6 +990,7 @@ mod tests {
             request: Arc::new(()),
             changeset_revision: grid.changeset_revision(),
             result: None,
+            text: Default::default(),
         };
         assert!(record.is_current(&grid));
         grid.stage(|changeset| changeset.insert_row_at(0, vec![Some("2".into())]));
