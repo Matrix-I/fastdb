@@ -21,14 +21,14 @@ pub fn split_selection(sql: &str, dialect: ScriptDialect) -> Result<Vec<String>,
 }
 
 fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<String>, String> {
+    // SQLite stops reading at the first NUL (tokenize.c `CC_NUL`), so the rest would be dropped
+    // silently; MySQL/MariaDB end a line comment there (sql_lex.cc), and how any server reads on
+    // is not established. Refuse the script rather than guess its boundaries.
+    if sql.contains('\0') {
+        return Err(NUL_REFUSED.into());
+    }
     if dialect == ScriptDialect::Postgres {
         return crate::split_session_script(sql);
-    }
-    // SQLite stops reading at the first NUL (tokenize.c `CC_NUL`), so the rest would be dropped
-    // silently; MySQL/MariaDB end a line comment there (sql_lex.cc) and how they read on is not
-    // established. Refuse the script rather than guess its boundaries.
-    if matches!(dialect, ScriptDialect::MySql | ScriptDialect::Sqlite) && sql.contains('\0') {
-        return Err("Scripts containing NUL bytes are unsupported on this database".into());
     }
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -41,8 +41,11 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
     while i < bytes.len() {
         if i == 0 || bytes[i - 1] == b'\n' {
             let end = sql[i..].find('\n').map_or(sql.len(), |n| i + n);
-            let line = sql[i..end].trim();
-            let command = line.split_once("--").map_or(line, |(code, _)| code).trim();
+            let raw_line = &sql[i..end];
+            let line = raw_line.trim();
+            // Cut at a comment only where the server starts one (`--'` is code on MySQL).
+            let comment_at = (i..end).find(|&k| starts_line_comment(&bytes[k..], dialect));
+            let command = comment_at.map_or(raw_line, |k| &sql[i..k]).trim();
             let first = command.split_whitespace().next().unwrap_or("");
             let is_go = dialect == ScriptDialect::SqlServer && first.eq_ignore_ascii_case("GO");
             let is_slash = dialect == ScriptDialect::Oracle && command == "/";
@@ -57,6 +60,7 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
                     None
                 };
             if let Some(new_delimiter) = directive {
+                check_directive_comment(sql, comment_at, end, dialect)?;
                 if has_code {
                     return Err("A delimiter directive cannot interrupt a statement".into());
                 }
@@ -77,6 +81,7 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
                 continue;
             }
             if is_go || is_slash {
+                check_directive_comment(sql, comment_at, end, dialect)?;
                 if is_go && !command.eq_ignore_ascii_case("GO") {
                     return Err(
                         "GO repetition counts/options are unsupported; batches are never replayed"
@@ -99,13 +104,7 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
             i += 1;
             continue;
         }
-        if (bytes[i..].starts_with(b"--")
-            && (dialect != ScriptDialect::MySql
-                || bytes
-                    .get(i + 2)
-                    .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())))
-            || (dialect == ScriptDialect::MySql && bytes[i] == b'#')
-        {
+        if starts_line_comment(&bytes[i..], dialect) {
             i = line_comment_end(sql, i, dialect)?;
             continue;
         }
@@ -288,14 +287,65 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
     Ok(out)
 }
 
+const NUL_REFUSED: &str = "Scripts containing NUL bytes are unsupported";
+
+/// True when a line comment starts at `bytes[0]`: `--`, which MySQL reads as a comment only
+/// before whitespace, a control character or the end of input, and `#` on MySQL.
+fn starts_line_comment(bytes: &[u8], dialect: ScriptDialect) -> bool {
+    match bytes {
+        [b'#', ..] => dialect == ScriptDialect::MySql,
+        [b'-', b'-', rest @ ..] => {
+            dialect != ScriptDialect::MySql
+                || rest
+                    .first()
+                    .is_none_or(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        }
+        _ => false,
+    }
+}
+
+/// A directive line is dropped up to its `\n`, so its comment must end there as the server
+/// would read it: text after a comment the server ends earlier (`GO -- c\r'` on SQL Server)
+/// would be code the server never receives while the parameter scanner reads it as code.
+fn check_directive_comment(
+    sql: &str,
+    comment_at: Option<usize>,
+    end: usize,
+    dialect: ScriptDialect,
+) -> Result<(), String> {
+    let Some(start) = comment_at else {
+        return Ok(());
+    };
+    let comment_end = line_comment_end(sql, start, dialect)?;
+    if sql.as_bytes()[comment_end..end]
+        .iter()
+        .all(u8::is_ascii_whitespace)
+    {
+        Ok(())
+    } else {
+        Err(
+            "Text after a comment on a directive line is unsupported; put it on its own line"
+                .into(),
+        )
+    }
+}
+
 /// Index of the byte ending the line comment that starts at `start`. SQL Server documents
 /// that a carriage return or a line feed ends a `--` comment; MySQL (sql_lex.cc) and SQLite
 /// (tokenize.c) end it only at `\n`. Oracle and Db2 do not document whether a lone `\r` ends
-/// it, so such a comment is refused rather than guessed.
+/// it, so such a comment is refused rather than guessed, as are other line breaks (VT, FF,
+/// NEL, U+2028, U+2029) on SQL Server, Oracle and Db2.
 fn line_comment_end(sql: &str, start: usize, dialect: ScriptDialect) -> Result<usize, String> {
     let bytes = sql.as_bytes();
     let mut i = start;
     while i < bytes.len() && bytes[i] != b'\n' {
+        if matches!(
+            dialect,
+            ScriptDialect::SqlServer | ScriptDialect::Oracle | ScriptDialect::Db2
+        ) && crate::params::is_unverified_line_break(&bytes[i..])
+        {
+            return Err("Line breaks other than LF and CRLF inside a -- comment are unsupported on this database".into());
+        }
         if bytes[i] == b'\r' {
             match dialect {
                 ScriptDialect::SqlServer => break,
@@ -507,8 +557,8 @@ mod tests {
     }
 
     #[test]
-    fn nul_bytes_are_refused_on_mysql_and_sqlite() {
-        for dialect in [MySql, Sqlite] {
+    fn nul_bytes_are_refused_on_every_provider() {
+        for dialect in [MySql, Sqlite, SqlServer, Oracle, Db2, Postgres] {
             for sql in [
                 "SELECT 1 -- c\0\n; SELECT 2;",
                 "SELECT 1 # c\0\n; SELECT 2;",
@@ -522,6 +572,5 @@ mod tests {
                 assert!(split(sql, dialect).is_err(), "{dialect:?} {sql:?}");
             }
         }
-        assert!(split("SELECT 1 -- c\0\n; SELECT 2;", SqlServer).is_ok());
     }
 }

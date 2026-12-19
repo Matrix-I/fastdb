@@ -549,6 +549,10 @@ pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
 /// read `E''` strings, whose backslash escapes do not depend on session settings, and end
 /// `--` comments at `\r`
 fn split_script_policy(sql: &str, postgres: bool) -> Result<Vec<String>, String> {
+    // PostgreSQL's wire protocol carries query text as a NUL-terminated string.
+    if postgres && sql.contains('\0') {
+        return Err("Scripts containing NUL bytes are unsupported".into());
+    }
     let tokens = tokens_policy(sql, postgres)?;
     let mut start = 0;
     let mut has_code = false;
