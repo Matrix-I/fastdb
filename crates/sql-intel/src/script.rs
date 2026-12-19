@@ -987,11 +987,8 @@ mod filter_clause_tests {
         assert!(clauses("WHERE $t$ x $t$ = 1", MySql).is_none());
         assert!(clauses("WHERE x = 1 \0LIMIT 1", Postgres).is_none());
         assert!(clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", Oracle).is_none());
-        assert!(
-            clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", SqlServer)
-                .unwrap()
-                .limit
-                == false
-        );
+        // SQL Server nests block comments, so the whole text is one comment.
+        let nested = clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", SqlServer).unwrap();
+        assert!(!nested.limit);
     }
 }
