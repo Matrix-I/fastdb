@@ -355,7 +355,10 @@ async fn read_source(
             return;
         }
         Err(error) => {
-            // The writer gets the cause before the query is stopped
+            // Stop the query at once: the send can wait on a busy writer while an async driver
+            // keeps pulling rows. The writer still gets the cause before the reader waits for
+            // the query to end.
+            query.0.abort();
             let _ = sender.send_async(Err(error)).await;
             query.stop().await;
             return;
@@ -1220,6 +1223,152 @@ mod tests {
 
             assert!(read.is_ok(), "the cancelled reader returns");
             assert!(source.released(), "the source query is stopped");
+        });
+    }
+
+    /// A source that sends its rows, then either Completed or an Error, and then never
+    /// finishes; `released` resolves once its query future is dropped
+    struct ParkedSource {
+        rows: usize,
+        error: Option<&'static str>,
+        released: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    struct ReleasedSignal(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for ReleasedSignal {
+        fn drop(&mut self) {
+            if let Some(signal) = self.0.take() {
+                let _ = signal.send(());
+            }
+        }
+    }
+
+    impl ParkedSource {
+        fn new(
+            rows: usize,
+            error: Option<&'static str>,
+        ) -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+            let (released, on_release) = tokio::sync::oneshot::channel();
+            let source = Arc::new(Self {
+                rows,
+                error,
+                released: std::sync::Mutex::new(Some(released)),
+            });
+            (source, on_release)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseDriver for ParkedSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(
+            &self,
+            _: &str,
+            tx: flume::Sender<crate::StreamEvent>,
+        ) -> Result<()> {
+            let _released = ReleasedSignal(self.released.lock().unwrap().take());
+            let pager = Arc::new(mem_engine::QueryResultPager::new(vec![ColumnMeta::new(
+                "val",
+                DataType::Text,
+            )])?);
+            for _ in 0..self.rows {
+                pager.append_row([Some(b"bad".to_vec())])?;
+            }
+            let total_rows = pager.total_rows();
+            tx.send_async(crate::StreamEvent::SchemaReady(pager))
+                .await?;
+            let last = match self.error {
+                Some(error) => crate::StreamEvent::Error(error.into()),
+                None => crate::StreamEvent::Completed {
+                    total_rows,
+                    elapsed_ms: 0,
+                },
+            };
+            tx.send_async(last).await?;
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<crate::TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_reader_stuck_after_cleanup_timeout_is_aborted_with_its_source_query() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT CHECK (val <> 'bad'))")
+                .await
+                .unwrap();
+            // The write fails after the reader has read Completed, so it waits on a query that
+            // never ends instead of watching the writer, and only the cleanup timeout ends it
+            let (source, on_release) = ParkedSource::new(MAX_BATCH_ROWS, None);
+
+            let outcome = run_table_transfer(
+                source,
+                "SELECT val FROM items".into(),
+                dest,
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            let cleanup = outcome
+                .cleanup_error
+                .as_ref()
+                .expect("a reader cleanup error");
+            assert!(
+                format!("{cleanup:#}").contains("Source reader cleanup timed out"),
+                "{cleanup:#}"
+            );
+            // Only a bound on the leak this test is about; a passing run is released at once
+            let released = tokio::time::timeout(CLEANUP_TIMEOUT, on_release).await;
+            assert!(
+                matches!(released, Ok(Ok(()))),
+                "the timed-out reader's source query is dropped"
+            );
+        });
+    }
+
+    #[test]
+    fn a_source_error_stops_the_query_before_the_writer_takes_the_error() {
+        crate::get_runtime().block_on(async {
+            let (source, on_release) = ParkedSource::new(0, Some("source boom"));
+            let (sender, records) = flume::bounded(1);
+            // A full record channel holds the reader on its error send, as a busy writer does
+            sender.send(Ok(None)).unwrap();
+            let (_writer_done_tx, writer_done) = tokio::sync::oneshot::channel();
+            let reader = tokio::spawn(async move {
+                let control = ImportControl::default();
+                read_source(source, String::new(), &control, &sender, writer_done).await;
+            });
+
+            // Only a bound on the wait this test is about; a passing run is released at once
+            let released = tokio::time::timeout(CLEANUP_TIMEOUT, on_release).await;
+            assert!(
+                matches!(released, Ok(Ok(()))),
+                "the source query stops while the writer is busy"
+            );
+            assert!(matches!(records.recv_async().await, Ok(Ok(None))));
+            let error = records
+                .recv_async()
+                .await
+                .unwrap()
+                .err()
+                .expect("the source error");
+            assert_eq!(format!("{error:#}"), "source boom");
+            reader.await.unwrap();
         });
     }
 
