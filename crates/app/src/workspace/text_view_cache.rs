@@ -29,7 +29,7 @@ pub(super) struct TextView {
 /// `grid.pager` is assigned directly in places that bypass `set_pager`; a `Weak` keeps the
 /// allocation reserved so a new pager can never reuse the address of a dropped one.
 struct TextViewKey {
-    pager: Weak<QueryResultPager>,
+    pager: Option<Weak<QueryResultPager>>,
     /// Rows the formatter reads: the grid's row count (fetched plus inserted) up to the cap
     rows: usize,
     /// Staged edits and inserted rows; bumped by every change made through `stage`
@@ -41,20 +41,30 @@ struct TextViewKey {
 impl TextViewKey {
     fn of(grid: &VirtualDataGrid) -> Self {
         Self {
-            pager: grid.pager.as_ref().map_or_else(Weak::new, Arc::downgrade),
-            rows: usize::try_from(grid.row_count())
-                .unwrap_or(usize::MAX)
-                .min(MAX_TEXT_ROWS),
+            pager: grid.pager.as_ref().map(Arc::downgrade),
+            rows: Self::rows_of(grid),
             changeset_revision: grid.changeset_revision(),
             columns: grid.display_columns().to_vec(),
         }
     }
 
-    fn matches(&self, other: &Self) -> bool {
-        self.pager.ptr_eq(&other.pager)
-            && self.rows == other.rows
-            && self.changeset_revision == other.changeset_revision
-            && self.columns == other.columns
+    fn rows_of(grid: &VirtualDataGrid) -> usize {
+        usize::try_from(grid.row_count())
+            .unwrap_or(usize::MAX)
+            .min(MAX_TEXT_ROWS)
+    }
+
+    /// Compares against the grid directly so a render that hits the cache allocates nothing.
+    fn matches(&self, grid: &VirtualDataGrid) -> bool {
+        let pager_matches = match (&self.pager, &grid.pager) {
+            (Some(cached), Some(current)) => std::ptr::eq(cached.as_ptr(), Arc::as_ptr(current)),
+            (None, None) => true,
+            _ => false,
+        };
+        pager_matches
+            && self.rows == Self::rows_of(grid)
+            && self.changeset_revision == grid.changeset_revision()
+            && self.columns == grid.display_columns()
     }
 }
 
@@ -65,15 +75,25 @@ pub(crate) struct TextViewCache {
 
 impl TextViewCache {
     pub(super) fn get(&mut self, grid: &VirtualDataGrid) -> Arc<TextView> {
-        let key = TextViewKey::of(grid);
         if let Some((cached, view)) = &self.entry
-            && cached.matches(&key)
+            && cached.matches(grid)
         {
             return view.clone();
         }
+        let key = TextViewKey::of(grid);
         let view = Arc::new(build(grid, key.rows));
         self.entry = Some((key, view.clone()));
         view
+    }
+
+    /// Drops the cached body, which can be tens of MB for a wide table, once Text is not shown.
+    pub(super) fn release(&mut self) {
+        self.entry = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entry.is_none()
     }
 }
 
@@ -234,6 +254,55 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(second.body.contains("edited"));
         assert_eq!(second.copy.as_deref().unwrap(), &*second.body);
+    }
+
+    #[test]
+    fn an_unreadable_page_shows_the_error_and_stays_cached_until_the_key_changes() {
+        let pager = Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("text", DataType::Text)])
+                .unwrap()
+                .with_max_resident_pages(2),
+        );
+        // About 1 KiB per row seals several 64 KiB pages, so page 0 spills.
+        for row in 0..400u64 {
+            pager
+                .append_row([Some(format!("r{row:04}{}", "x".repeat(1000)))])
+                .unwrap();
+        }
+        pager.break_spill_file_for_test().unwrap();
+        let grid = grid_with(&pager);
+        let mut cache = TextViewCache::default();
+
+        let first = cache.get(&grid);
+        assert!(
+            first.body.starts_with("Cannot read the result:"),
+            "{}",
+            first.body
+        );
+        assert!(first.copy.is_err());
+        let expected_width = (first.body.chars().count() as f32 * super::CHAR_WIDTH_PX
+            + super::BODY_PADDING_PX)
+            .max(super::MIN_BODY_WIDTH_PX);
+        assert_eq!(first.width_px, expected_width);
+
+        // A read error is not retried on every render; only a changed key rebuilds.
+        let second = cache.get(&grid);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn release_drops_the_cached_view() {
+        let grid = grid_with(&pager_with(&[("x", "y")]));
+        let mut cache = TextViewCache::default();
+        assert!(cache.is_empty());
+        let view = cache.get(&grid);
+        assert!(!cache.is_empty());
+        let weak = Arc::downgrade(&view);
+        drop(view);
+        cache.release();
+        assert!(cache.is_empty());
+        assert!(weak.upgrade().is_none());
+        assert!(cache.get(&grid).body.contains("x|y"));
     }
 
     #[test]

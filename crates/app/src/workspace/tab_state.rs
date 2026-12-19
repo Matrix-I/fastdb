@@ -400,6 +400,18 @@ impl TabState {
         self.record_view = None;
     }
 
+    /// Every change of the data panel's view mode goes through here so that leaving Text
+    /// releases the cached text of the current and the stored script results.
+    pub(super) fn set_view_mode(&mut self, mode: DataViewMode) {
+        if mode != DataViewMode::Text {
+            self.current_result.text_view.release();
+            for result in &mut self.results {
+                result.text_view.release();
+            }
+        }
+        self.view_mode = mode;
+    }
+
     pub(super) fn select_result(&mut self, index: usize) {
         if index >= self.result_count() || index == self.active_result {
             return;
@@ -762,6 +774,33 @@ mod relocated_tests {
         use ui_core::theme::Theme;
         let cache = std::sync::Arc::new(sql_intel::SchemaCache::new().unwrap());
         crate::workspace::TabState::table(7, "public", "users", Theme::dark(), cache)
+    }
+
+    #[test]
+    fn test_leaving_text_mode_releases_every_cached_text_view() {
+        use crate::workspace::DataViewMode;
+        use ui_core::theme::Theme;
+
+        let mut tab = sample_table_tab();
+        let stored = super::ResultState::empty(
+            ui_grid::VirtualDataGrid::new(None, Theme::dark()),
+            super::DEFAULT_FETCH_SIZE,
+        );
+        tab.results.push(stored);
+        tab.set_view_mode(DataViewMode::Text);
+        let current = tab.current_result.text_view.get(&tab.current_result.grid);
+        let result = &mut tab.results[0];
+        result.text_view.get(&result.grid);
+        let weak = std::sync::Arc::downgrade(&current);
+        drop(current);
+
+        // Staying in Text keeps the cache; Grid releases both results' views.
+        tab.set_view_mode(DataViewMode::Text);
+        assert!(!tab.current_result.text_view.is_empty());
+        tab.set_view_mode(DataViewMode::Grid);
+        assert!(tab.current_result.text_view.is_empty());
+        assert!(tab.results[0].text_view.is_empty());
+        assert!(weak.upgrade().is_none());
     }
 
     fn sample_script_tab(text: &str) -> crate::workspace::TabState {

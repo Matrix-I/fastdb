@@ -94,7 +94,7 @@ impl Workspace {
                     view_mode == DataViewMode::Grid,
                     Box::new(|this, _| {
                         if let Some(t) = this.tabs.get_mut(this.active_tab) {
-                            t.view_mode = DataViewMode::Grid;
+                            t.set_view_mode(DataViewMode::Grid);
                         }
                     }),
                     cx,

@@ -99,7 +99,7 @@ impl Workspace {
             return;
         };
         tab.current_result.grid.auto_fetch_paused.set(true);
-        tab.view_mode = DataViewMode::Grid;
+        tab.set_view_mode(DataViewMode::Grid);
         tab.close_record_view();
         self.close_result_search();
         self.result_search = Some(Search {
