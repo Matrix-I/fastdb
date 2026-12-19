@@ -1869,6 +1869,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delimiters_cannot_contain_bytes_that_bound_values_write_outside_literals() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let script = |dialect: ScriptDialect, delimiter: &str| match dialect {
+            ScriptDialect::Db2 => {
+                format!(
+                    "--#SET TERMINATOR {delimiter}\nVALUES :p {delimiter}\nVALUES 2 {delimiter}\n"
+                )
+            }
+            _ => format!("DELIMITER {delimiter}\nSELECT :p {delimiter}\nSELECT 2 {delimiter}\n"),
+        };
+        let bound = |template: &str, param_type, value: &str, dialect| {
+            substitute_parameters_with_dialect(template, &[bind(":p", param_type, value)], dialect)
+                .unwrap()
+        };
+        for (delimiter, param_type, value, dialect, script_dialect) in [
+            ("_", ParamType::String, r"a\b", MYSQL, ScriptDialect::MySql),
+            ("-", ParamType::Integer, "-1", MYSQL, ScriptDialect::MySql),
+            ("-", ParamType::Integer, "-1", ODBC, ScriptDialect::Db2),
+            (".", ParamType::Float, "1.5", MYSQL, ScriptDialect::MySql),
+            (".", ParamType::Float, "1.5", ODBC, ScriptDialect::Db2),
+            ("T", ParamType::Boolean, "true", MYSQL, ScriptDialect::MySql),
+            ("X", ParamType::String, r"a\b", MYSQL, ScriptDialect::MySql),
+        ] {
+            let template = script(script_dialect, delimiter);
+            let sql = bound(&template, param_type, value, dialect);
+            assert!(sql.contains(delimiter), "{sql:?}");
+            for text in [template.as_str(), sql.as_str()] {
+                assert!(split(text, script_dialect).is_err(), "{text:?}");
+            }
+        }
+        // Common delimiters keep working with every kind of bound value.
+        for delimiter in ["//", "$$", ";"] {
+            for (param_type, value) in [
+                (ParamType::String, r"a\b"),
+                (ParamType::Integer, "-1"),
+                (ParamType::Float, "-1.5"),
+                (ParamType::Boolean, "false"),
+                (ParamType::Null, ""),
+            ] {
+                let sql = bound(
+                    &script(ScriptDialect::MySql, delimiter),
+                    param_type,
+                    value,
+                    MYSQL,
+                );
+                assert_eq!(
+                    split(&sql, ScriptDialect::MySql).unwrap().len(),
+                    2,
+                    "{sql:?}"
+                );
+            }
+            let sql = bound(
+                &script(ScriptDialect::Db2, delimiter),
+                ParamType::Float,
+                "-1.5",
+                ODBC,
+            );
+            assert_eq!(split(&sql, ScriptDialect::Db2).unwrap().len(), 2, "{sql:?}");
+        }
+    }
+
     const OTHER_LINE_BREAKS: [&str; 5] = ["\x0b", "\x0c", "\u{85}", "\u{2028}", "\u{2029}"];
 
     #[test]
