@@ -209,6 +209,7 @@ impl RecordView {
         {
             *field = value;
             self.changeset_revision = revision;
+            *self.text.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }
@@ -256,11 +257,7 @@ impl TabState {
             .as_ref()
             .filter(|view| view.is_current(&self.current_result.grid))?;
         let record = view.result.as_ref()?.as_ref().ok()?;
-        let title = format!("Row #{}", view.row + 1);
-        Some(
-            super::data_panel::format_text_table(&["Name", &title], &record_rows(view, record))
-                .join("\n"),
-        )
+        Some(view.text(record).body.to_string())
     }
 }
 
@@ -848,6 +845,29 @@ mod tests {
         let rebuilt = view.text(&record);
         assert!(!Arc::ptr_eq(&first, &rebuilt));
         assert_eq!(first.body, rebuilt.body);
+    }
+
+    #[test]
+    fn compact_cell_edits_and_copy_share_the_cached_record_text() {
+        use std::sync::Arc;
+        let mut tab = sample_tab(false);
+        let pager = Arc::new(
+            db_wire::QueryResultPager::new(vec![ColumnMeta::new("id", DataType::Int8)]).unwrap(),
+        );
+        pager.append_row([Some(b"7".as_slice())]).unwrap();
+        tab.current_result.grid =
+            ui_grid::VirtualDataGrid::new(Some(pager), ui_core::theme::Theme::dark());
+        show_row(&mut tab, 0, 0);
+        let revision = tab.current_result.grid.changeset_revision();
+        let copied = tab.record_text().unwrap();
+        assert!(copied.contains('7'));
+        let view = tab.record_view.as_mut().unwrap();
+        view.update_compact_cell(0, Field::Text("8".into()), revision);
+        let copied = tab.record_text().unwrap();
+        assert!(copied.contains('8') && !copied.contains('7'), "{copied}");
+        let view = tab.record_view.as_ref().unwrap();
+        let record = view.result.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(&*view.text(record).body, copied);
     }
 
     #[test]
