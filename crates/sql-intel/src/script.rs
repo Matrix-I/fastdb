@@ -1,6 +1,8 @@
 //! Conservative SQL script boundaries and whitespace formatting. Literals and comments
 //! are opaque tokens: semicolons inside them never terminate a statement.
 
+use crate::vendor_script::ScriptDialect;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Word,
@@ -504,6 +506,47 @@ pub fn session_transaction_transition(sql: &str, postgres: bool) -> Option<&'sta
     }
 }
 
+/// Cases where `scan_tokens` reads text differently from `dialect`'s server or the server's
+/// reading is not known.
+fn filter_lexing_unknown(sql: &str, scanned: &[Token<'_>], dialect: ScriptDialect) -> bool {
+    use ScriptDialect::*;
+    if dialect == Postgres {
+        return false;
+    }
+    let nests = dialect == SqlServer;
+    scanned.iter().enumerate().any(|(index, token)| {
+        let text = token.text;
+        match token.kind {
+            Kind::Comment if text.starts_with("--") => {
+                let after = text.as_bytes().get(2).copied();
+                (dialect == MySql
+                    && after.is_some_and(|b| !b.is_ascii_whitespace() && !b.is_ascii_control()))
+                    || crate::vendor_script::line_comment_end(sql, token.start, dialect).is_err()
+            }
+            Kind::Comment => !nests && text[2..].contains("/*"),
+            Kind::Quoted => match text.as_bytes()[0] {
+                b'`' => !matches!(dialect, MySql | Sqlite),
+                b'[' => {
+                    !matches!(dialect, SqlServer | Sqlite)
+                        || (dialect == Sqlite && text.contains("]]"))
+                }
+                b'$' => true,
+                b'\'' => {
+                    dialect == Oracle
+                        && index > 0
+                        && scanned[index - 1].end == token.start
+                        && matches!(
+                            scanned[index - 1].text.to_ascii_lowercase().as_str(),
+                            "q" | "nq"
+                        )
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    })
+}
+
 /// Clause keywords outside literals, quoted identifiers, comments and subqueries.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct FilterClauses {
@@ -512,8 +555,22 @@ pub struct FilterClauses {
     pub offset: bool,
     pub fetch: bool,
 }
-pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
-    let scanned = scan_tokens(sql, true, false, false, true).ok()?;
+/// Lexes as `dialect`'s server does and returns `None` where that reading is unknown, so a
+/// caller never trusts a clause it may have misplaced.
+pub fn filter_clauses(sql: &str, dialect: ScriptDialect) -> Option<FilterClauses> {
+    use ScriptDialect::*;
+    if sql.contains('\0') {
+        return None;
+    }
+    let scanned = match dialect {
+        Postgres => scan_tokens(sql, true, false, true, false),
+        SqlServer => scan_tokens(sql, false, false, true, true),
+        _ => scan_tokens(sql, false, false, false, true),
+    }
+    .ok()?;
+    if filter_lexing_unknown(sql, &scanned, dialect) {
+        return None;
+    }
     let mut clauses = FilterClauses::default();
     let mut depth = 0;
     let mut previous = String::new();
@@ -879,16 +936,62 @@ mod persistent_tests {
 #[cfg(test)]
 mod filter_clause_tests {
     use super::filter_clauses;
+    use crate::vendor_script::ScriptDialect::{self, *};
+    fn clauses(sql: &str, dialect: ScriptDialect) -> Option<super::FilterClauses> {
+        filter_clauses(sql, dialect)
+    }
     #[test]
     fn quoted_and_nested_keywords_do_not_change_outer_paging() {
-        let c =
-            filter_clauses("WHERE x = 'a LIMIT b ORDER BY c' AND y IN (SELECT x FROM t LIMIT 1)")
-                .unwrap();
+        let c = clauses(
+            "WHERE x = 'a LIMIT b ORDER BY c' AND y IN (SELECT x FROM t LIMIT 1)",
+            Postgres,
+        )
+        .unwrap();
         assert!(!c.limit && !c.order_by);
-        let c = filter_clauses("WHERE x='ORDER BY' ORDER /*comment*/ BY id LIMIT 5").unwrap();
+        let c = clauses(
+            "WHERE x='ORDER BY' ORDER /*comment*/ BY id LIMIT 5",
+            Postgres,
+        )
+        .unwrap();
         assert!(c.order_by && c.limit);
-        assert!(!filter_clauses("WHERE \"LIMIT\" = 1").unwrap().limit);
-        let c = filter_clauses(r#"WHERE x=E'alpha\' LIMIT' ORDER BY id"#).unwrap();
+        assert!(!clauses("WHERE \"LIMIT\" = 1", Postgres).unwrap().limit);
+        let c = clauses(r#"WHERE x=E'alpha\' LIMIT' ORDER BY id"#, Postgres).unwrap();
         assert!(!c.limit && c.order_by);
+    }
+
+    #[test]
+    fn line_comments_end_where_the_server_ends_them() {
+        // PostgreSQL and SQL Server end `--` at a lone CR, so the LIMIT is code.
+        for dialect in [Postgres, SqlServer] {
+            assert!(clauses("WHERE x = 1 -- c\rLIMIT 5", dialect).unwrap().limit);
+        }
+        // MySQL and SQLite end it only at LF: the LIMIT is inside the comment.
+        for dialect in [MySql, Sqlite] {
+            assert!(!clauses("WHERE x = 1 -- c\rLIMIT 5", dialect).unwrap().limit);
+        }
+        // Unverified: Oracle/Db2 lone CR, SQL Server other line breaks.
+        for dialect in [Oracle, Db2] {
+            assert!(clauses("WHERE x = 1 -- c\rLIMIT 5", dialect).is_none());
+        }
+        assert!(clauses("WHERE x = 1 -- c\u{b}LIMIT 5", SqlServer).is_none());
+        assert!(clauses("WHERE x = 1 --c\nLIMIT 5", MySql).is_none());
+    }
+
+    #[test]
+    fn quotes_follow_the_provider() {
+        assert!(!clauses("WHERE `a LIMIT` = 1", MySql).unwrap().limit);
+        assert!(!clauses("WHERE [a LIMIT] = 1", SqlServer).unwrap().limit);
+        assert!(clauses("WHERE `a` = 1", SqlServer).is_none());
+        assert!(clauses("WHERE [a] = 1", Db2).is_none());
+        assert!(clauses("WHERE x = q'[it's]' LIMIT 1", Oracle).is_none());
+        assert!(clauses("WHERE $t$ x $t$ = 1", MySql).is_none());
+        assert!(clauses("WHERE x = 1 \0LIMIT 1", Postgres).is_none());
+        assert!(clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", Oracle).is_none());
+        assert!(
+            clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", SqlServer)
+                .unwrap()
+                .limit
+                == false
+        );
     }
 }

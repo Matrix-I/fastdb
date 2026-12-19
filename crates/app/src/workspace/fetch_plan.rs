@@ -35,7 +35,10 @@ impl Workspace {
 
         let filter = tab.filter_sql.trim();
         let f_upper = filter.to_uppercase();
-        let clauses = sql_intel::filter_clauses(filter);
+        let clauses = sql_intel::filter_clauses(
+            filter,
+            super::sql_script::script_dialect(self.tab_provider(tab_idx)),
+        );
         let has_order = clauses
             .as_ref()
             .map(|c| c.order_by)
