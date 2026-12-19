@@ -933,7 +933,7 @@ mod tests {
             match provider {
                 DbDriverKind::MySql | DbDriverKind::MariaDb => {
                     assert!(sql.starts_with("INSERT INTO `sch\"```"));
-                    assert!(sql.contains("VALUES (CONVERT(X'4f275265696c6c795c70617468"));
+                    assert!(sql.contains("VALUES ((_utf8mb4 X'4F275265696C6C795C70617468"));
                 }
                 DbDriverKind::SqlServer => {
                     assert!(sql.contains("([a\"`]]], [nullable]) VALUES (N'O''Reilly\\path"))
@@ -963,7 +963,7 @@ mod tests {
         grid.selection
             .set_range(GridCoord { row: 0, col: 0 }, GridCoord { row: 1, col: 1 });
         let snapshot = SelectionSnapshot::capture(&grid).unwrap();
-        let mysql_values = "(CONVERT(X'433a5c' USING utf8mb4), CONVERT(X'615c2762' USING utf8mb4))";
+        let mysql_values = "((_utf8mb4 X'433A5C'), (_utf8mb4 X'615C2762'))";
         for (provider, first_values) in [
             (DbDriverKind::MySql, mysql_values),
             (DbDriverKind::MariaDb, mysql_values),

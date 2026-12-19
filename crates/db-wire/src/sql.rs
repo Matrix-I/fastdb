@@ -59,16 +59,23 @@ impl SqlDialect {
     }
 }
 
-/// A MySQL/MariaDB text value as UTF-8 hex, which does not depend on NO_BACKSLASH_ESCAPES or
-/// the connection encoding.
+/// A MySQL/MariaDB text value as a UTF-8 hex string, which does not depend on
+/// NO_BACKSLASH_ESCAPES or the connection encoding. The `_utf8mb4` introducer makes it a
+/// coercible character string (MySQL "Character Set Introducers", "Collation Coercibility in
+/// Expressions"), so a compared column's collation wins instead of raising "Illegal mix of
+/// collations" as `CONVERT(.. USING utf8mb4)` does against a column with another utf8mb4
+/// collation. The parentheses keep a neighbouring identifier character from joining the
+/// introducer.
 pub(crate) fn mysql_hex_literal(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(value.len() * 2);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut literal = String::with_capacity(value.len() * 2 + 14);
+    literal.push_str("(_utf8mb4 X'");
     for byte in value.as_bytes() {
-        hex.push(char::from(HEX[(byte >> 4) as usize]));
-        hex.push(char::from(HEX[(byte & 15) as usize]));
+        literal.push(char::from(HEX[(byte >> 4) as usize]));
+        literal.push(char::from(HEX[(byte & 15) as usize]));
     }
-    format!("CONVERT(X'{hex}' USING utf8mb4)")
+    literal.push_str("')");
+    literal
 }
 /// A PostgreSQL `E'...'` literal, read the same with or without standard_conforming_strings.
 pub(crate) fn postgres_escape_literal(value: &str) -> String {
@@ -488,9 +495,9 @@ mod tests {
                 .plan_sql("`users`", &pager, &[], SqlDialect(DbDriverKind::MySql))
                 .unwrap(),
             [
-                "INSERT INTO `users` (`username`) VALUES (CONVERT(X'6e65775c75736572' USING utf8mb4));",
+                "INSERT INTO `users` (`username`) VALUES ((_utf8mb4 X'6E65775C75736572'));",
                 "INSERT INTO `users` () VALUES ();",
-                "DELETE FROM `users` WHERE `id` = CONVERT(X'3433' USING utf8mb4) AND `username` IS NULL;",
+                "DELETE FROM `users` WHERE `id` = (_utf8mb4 X'3433') AND `username` IS NULL;",
             ]
         );
     }
@@ -553,12 +560,12 @@ mod tests {
     fn backslash_literals_read_the_same_in_every_server_mode() {
         let literal = |kind, value| SqlDialect(kind).literal(Some(value));
         for kind in [DbDriverKind::MySql, DbDriverKind::MariaDb] {
-            assert_eq!(literal(kind, "C:\\"), "CONVERT(X'433a5c' USING utf8mb4)");
+            assert_eq!(literal(kind, "C:\\"), "(_utf8mb4 X'433A5C')");
             assert_eq!(
                 literal(kind, "it's\\text"),
-                "CONVERT(X'697427735c74657874' USING utf8mb4)"
+                "(_utf8mb4 X'697427735C74657874')"
             );
-            assert_eq!(literal(kind, "nul\0"), "CONVERT(X'6e756c00' USING utf8mb4)");
+            assert_eq!(literal(kind, "nul\0"), "(_utf8mb4 X'6E756C00')");
             assert_eq!(literal(kind, "it's é"), "'it''s é'");
         }
         assert_eq!(
