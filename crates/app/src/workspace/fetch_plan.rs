@@ -262,7 +262,7 @@ mod tests {
             assert_eq!(pager.total_rows(), 3);
         });
         for provider in [Postgres, MySql, Sqlite, SqlServer, Oracle, Db2] {
-            for filter in ["id > 0 /* note", "name = 'abc"] {
+            for filter in ["id > 0 /* note", "name = 'abc", "id > 0 /* see /* old note"] {
                 assert!(
                     filter_refusal(filter, provider).is_some(),
                     "{provider:?} {filter}"

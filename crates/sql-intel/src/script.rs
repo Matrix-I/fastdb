@@ -654,9 +654,18 @@ pub fn read_filter(sql: &str, dialect: ScriptDialect) -> FilterReading {
         // The scan reaches the end only when nothing before it was refused; the end is
         // trusted only if every token up to it reads as the server reads it.
         Err(error) if error.unterminated => {
-            let Ok(scanned) = scan(true) else {
+            let Ok(mut scanned) = scan(true) else {
                 return FilterReading::Unknown;
             };
+            // A block comment with no `*/` at all runs to the end however the server nests,
+            // so only the tokens before it need a known reading.
+            if scanned.last().is_some_and(|last| {
+                last.kind == Kind::Comment
+                    && last.text.starts_with("/*")
+                    && !last.text[2..].contains("*/")
+            }) {
+                scanned.pop();
+            }
             return if filter_lexing_unknown(sql, &scanned, dialect) {
                 FilterReading::Unknown
             } else {
@@ -1110,6 +1119,12 @@ mod filter_clause_tests {
         // Nesting servers keep the comment open; elsewhere the first `*/` may close it.
         assert_eq!(read_filter("x = 1 /* a /* b */", SqlServer), Unterminated);
         assert_eq!(read_filter("x = 1 /* a /* b */", Sqlite), Unknown);
+        // A comment with no `*/` at all is open on every server, nesting or not.
+        for dialect in [MySql, Sqlite, Oracle, Db2, SqlServer, Postgres] {
+            let open = "id > 0 /* see /* old note";
+            assert_eq!(read_filter(open, dialect), Unterminated, "{dialect:?}");
+        }
+        assert_eq!(read_filter("x = q'[it's]' /* a /* b", Oracle), Unknown);
         // The lexing before the open token is unknown, so its end is too.
         assert_eq!(read_filter("x = q'[it's]'", Oracle), Unknown);
         assert_eq!(read_filter("x = `a` + 'b", SqlServer), Unknown);
