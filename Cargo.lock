@@ -1623,6 +1623,7 @@ dependencies = [
  "russh-keys",
  "security-framework 3.7.0",
  "serde_json",
+ "sql-intel",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

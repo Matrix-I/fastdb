@@ -902,6 +902,11 @@ mod tests {
             postgres_oid_query("a'b", "t\"x"),
             r#"SELECT '"a''b"."t""x"'::regclass::oid::text"#
         );
+        // A backslash is read the same with or without standard_conforming_strings.
+        assert_eq!(
+            postgres_oid_query("a\\b", "t"),
+            r#"SELECT E'"a\\b"."t"'::regclass::oid::text"#
+        );
     }
 
     #[test]

@@ -107,54 +107,6 @@ impl GridSelection {
         }
         out
     }
-
-    /// Formats selected cells as SQL INSERT statement
-    /// Reads through the infallible `with_row`, so rows on an unreadable page show as NULL; code that copies rows elsewhere must use `try_with_row`.
-    pub fn to_sql_insert(&self, table_name: &str, pager: &QueryResultPager) -> String {
-        let Some((min_r, max_r, min_c, max_c)) = self.bounding_box() else {
-            return String::new();
-        };
-
-        let col_names: Vec<&str> = (min_c..=max_c)
-            .map(|c| {
-                pager
-                    .columns
-                    .get(c)
-                    .map(|col| col.name.as_str())
-                    .unwrap_or("col")
-            })
-            .collect();
-
-        let mut out = format!(
-            "INSERT INTO \"{table_name}\" ({}) VALUES\n",
-            col_names.join(", ")
-        );
-
-        for r in min_r..=max_r {
-            out.push_str("  (");
-            pager.with_row(r, |row| {
-                for c in min_c..=max_c {
-                    if c > min_c {
-                        out.push_str(", ");
-                    }
-                    if let Some(cell) = row.cell(c) {
-                        let s = String::from_utf8_lossy(cell);
-                        out.push('\'');
-                        out.push_str(&s.replace('\'', "''"));
-                        out.push('\'');
-                    } else {
-                        out.push_str("NULL");
-                    }
-                }
-            });
-            if r == max_r {
-                out.push_str(");\n");
-            } else {
-                out.push_str("),\n");
-            }
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -223,11 +175,5 @@ mod tests {
             .map(|r| format!("{},,,\u{FFFD}a\n", text(r)))
             .collect();
         assert_eq!(sel.to_csv(&pager), csv);
-        let mut sql = String::from("INSERT INTO \"t\" (text, null, empty, bad) VALUES\n");
-        for r in 0..400u64 {
-            sql.push_str(&format!("  ('{}', NULL, '', '\u{FFFD}a')", text(r)));
-            sql.push_str(if r == 399 { ";\n" } else { ",\n" });
-        }
-        assert_eq!(sel.to_sql_insert("t", &pager), sql);
     }
 }
