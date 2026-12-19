@@ -8,7 +8,8 @@ use super::script_tools::tool;
 use super::*;
 use sql_intel::{
     AtSignMode, ParamBinding, ParamDialect, ParamType, ScannerStyle, StringEscapes,
-    distinct_parameter_names, extract_parameters_with_dialect, substitute_parameters_with_dialect,
+    distinct_parameter_names, extract_parameters_with_dialect, format_param_value,
+    substitute_parameters_with_dialect,
 };
 
 const OMITTED_STATEMENT: &str = "-- statement with bound values omitted";
@@ -51,21 +52,54 @@ pub(super) fn build_redactions(
 }
 
 /// Collects non-empty bound values from `bindings` (ignoring NULL parameters) so
-/// error redaction can scrub echoed literals without touching SQL keywords.
-pub(super) fn collect_bound_values(bindings: &[ParamInputState]) -> Vec<String> {
+/// error redaction can scrub echoed literals without touching SQL keywords. The literal
+/// written into the SQL is collected too, since a server echoes that form rather than the
+/// typed value (for example a MySQL `(_utf8mb4 X'..')` hex string).
+pub(super) fn collect_bound_values(
+    bindings: &[ParamInputState],
+    dialect: ParamDialect,
+) -> Vec<String> {
     let mut values = Vec::new();
+    let mut push = |candidate: &str| {
+        if !candidate.is_empty() && !values.iter().any(|known| known == candidate) {
+            values.push(candidate.to_owned());
+        }
+    };
     for binding in bindings {
         if binding.param_type == ParamType::Null {
             continue;
         }
-        for candidate in [&binding.value_text, &binding.value_text.trim().to_owned()] {
-            if !candidate.is_empty() && !values.contains(candidate) {
-                values.push(candidate.clone());
+        push(&binding.value_text);
+        push(binding.value_text.trim());
+        // Other types are written as numbers or keywords (`TRUE`), which must stay readable.
+        if !matches!(binding.param_type, ParamType::String | ParamType::Date) {
+            continue;
+        }
+        let Ok(literal) = format_param_value(binding.param_type, &binding.value_text, dialect)
+        else {
+            continue;
+        };
+        push(&literal);
+        if let Some(hex) = literal
+            .strip_prefix("(_utf8mb4 X'")
+            .and_then(|rest| rest.strip_suffix("')"))
+        {
+            push(hex);
+            // MySQL and MariaDB cut the text after "near" to 80 characters (ER_PARSE_ERROR
+            // `%-.80s`), so an echo may hold only the start of the hex digits. Scrub every
+            // start long enough not to match unrelated words; shorter ones reveal under 4 bytes.
+            for len in (MIN_ECHOED_HEX_DIGITS..hex.len().min(PARSE_ERROR_ECHO_CHARS + 1)).rev() {
+                push(&hex[..len]);
             }
         }
     }
     values
 }
+
+/// Characters of statement text a MySQL/MariaDB syntax error repeats after "near".
+const PARSE_ERROR_ECHO_CHARS: usize = 80;
+/// Shortest start of a hex string value that redaction scrubs (4 bytes of the value).
+const MIN_ECHOED_HEX_DIGITS: usize = 8;
 
 pub(super) fn param_dialect(provider: DbDriverKind) -> ParamDialect {
     let at_sign = match provider {
@@ -255,7 +289,7 @@ impl Workspace {
         let explain_analyze = modal.explain_analyze;
         let substituted_sql = modal.preview_sql.clone();
         let original_sql = modal.original_sql.clone();
-        let bound_values = collect_bound_values(&modal.bindings);
+        let bound_values = collect_bound_values(&modal.bindings, modal.dialect);
 
         // Save parameter bindings in tab session
         if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) {
@@ -728,7 +762,10 @@ mod tests {
                 value_history: LineHistory::default(),
             },
         ];
-        let values = collect_bound_values(&bindings);
+        let values = collect_bound_values(
+            &bindings,
+            super::param_dialect(db_wire::DbDriverKind::Postgres),
+        );
         assert_eq!(values, vec![SECRET.to_owned()]);
         let rules = RedactionRules {
             statements: Vec::new(),
@@ -881,6 +918,71 @@ mod tests {
             modal.update_preview();
             assert_eq!(modal.preview_sql, expected, "{provider:?}");
         }
+    }
+
+    #[test]
+    fn only_string_and_date_literals_are_collected_for_redaction() {
+        let input = |param_type, value: &str| ParamInputState {
+            name: "p".into(),
+            param_type,
+            value_text: value.into(),
+            value_caret: 0,
+            value_anchor: None,
+            value_history: LineHistory::default(),
+        };
+        let bindings = vec![
+            input(ParamType::Boolean, "yes"),
+            input(ParamType::Integer, "-5"),
+            input(ParamType::String, "it's"),
+            input(ParamType::Date, "2024-01-02"),
+        ];
+        let values = collect_bound_values(
+            &bindings,
+            super::param_dialect(db_wire::DbDriverKind::MySql),
+        );
+        // `TRUE` and `(-5)` would scrub SQL keywords and numbers from every error message.
+        assert_eq!(
+            values,
+            vec!["yes", "-5", "it's", "'it''s'", "2024-01-02", "'2024-01-02'"]
+        );
+    }
+
+    #[test]
+    fn mysql_hex_string_values_are_redacted_from_server_echoes() {
+        let value = r"C:\private\qa_hidden_binding_w04\a path long enough to be cut by the echo";
+        let bindings = vec![ParamInputState {
+            name: "p".into(),
+            param_type: ParamType::String,
+            value_text: value.into(),
+            value_caret: 0,
+            value_anchor: None,
+            value_history: LineHistory::default(),
+        }];
+        let dialect = super::param_dialect(db_wire::DbDriverKind::MySql);
+        let literal = sql_intel::format_param_value(ParamType::String, value, dialect).unwrap();
+        let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(literal, format!("(_utf8mb4 X'{hex}')"));
+        let rules = RedactionRules {
+            statements: Vec::new(),
+            values: collect_bound_values(&bindings, dialect),
+        };
+        // MySQL and MariaDB echo at most 80 characters after "near" (ER_PARSE_ERROR `%-.80s`),
+        // starting at the token where parsing failed.
+        let statement = format!("SELECT {literal} FROM");
+        for from in ["(_utf8mb4", "X'"] {
+            let at = statement.find(from).unwrap();
+            for width in [80, 40, 20] {
+                let echoed: String = statement[at..].chars().take(width).collect();
+                let error = format!(
+                    "You have an error in your SQL syntax; check the manual near '{echoed}' at line 1"
+                );
+                let redacted = redact_error(&error, &rules);
+                assert!(!redacted.contains(&hex[..8]), "{redacted}");
+            }
+        }
+        let full = format!("Incorrect value {literal} and '{hex}'");
+        let redacted = redact_error(&full, &rules);
+        assert!(!redacted.contains(&hex[..8]), "{redacted}");
     }
 
     #[test]

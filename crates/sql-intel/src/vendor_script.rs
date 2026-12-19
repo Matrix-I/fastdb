@@ -67,7 +67,10 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
                 if new_delimiter.is_empty()
                     || new_delimiter.len() > 16
                     || !new_delimiter.bytes().all(|b| {
-                        b.is_ascii_punctuation() && !matches!(b, b'\'' | b'"' | b'`' | b'\\')
+                        // Bound values are written in parentheses (hex strings, negative
+                        // numbers), so a parenthesis delimiter could end a statement inside one.
+                        b.is_ascii_punctuation()
+                            && !matches!(b, b'\'' | b'"' | b'`' | b'\\' | b'(' | b')')
                     })
                     || new_delimiter.starts_with('#')
                     // The parameter scanner reads a comment opener inside the delimiter as a
@@ -77,7 +80,7 @@ fn split_impl(sql: &str, dialect: ScriptDialect, selected: bool) -> Result<Vec<S
                         .any(|opener| new_delimiter.contains(opener))
                     || (dialect == ScriptDialect::MySql && new_delimiter.contains('#'))
                 {
-                    return Err("Use a delimiter of 1–16 punctuation bytes without quotes, backslashes or comment markers".into());
+                    return Err("Use a delimiter of 1–16 punctuation bytes without quotes, backslashes, parentheses or comment markers".into());
                 }
                 delimiter = new_delimiter.into();
                 i = end;

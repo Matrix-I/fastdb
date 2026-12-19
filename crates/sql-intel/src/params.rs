@@ -1841,6 +1841,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn delimiters_with_parentheses_are_refused_because_bound_values_use_them() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // Hex string values and negative numbers are written in parentheses, so a `)` delimiter
+        // would end the statement inside a value that the template shows as one placeholder.
+        let template = "DELIMITER )\nSELECT :p, :n)\n";
+        let sql = substitute_parameters_with_dialect(
+            template,
+            &[
+                bind(":p", ParamType::String, r"a\b"),
+                bind(":n", ParamType::Integer, "-1"),
+            ],
+            MYSQL,
+        )
+        .unwrap();
+        for script in [template, sql.as_str()] {
+            assert!(split(script, ScriptDialect::MySql).is_err(), "{script:?}");
+        }
+        for (script, dialect) in [
+            ("DELIMITER (\nSELECT 1(\n", ScriptDialect::MySql),
+            ("DELIMITER $)\nSELECT 1$)\n", ScriptDialect::MySql),
+            ("--#SET TERMINATOR )\nVALUES 1)\n", ScriptDialect::Db2),
+            ("--#SET TERMINATOR (\nVALUES 1(\n", ScriptDialect::Db2),
+        ] {
+            assert!(split(script, dialect).is_err(), "{script:?}");
+        }
+    }
+
     const OTHER_LINE_BREAKS: [&str; 5] = ["\x0b", "\x0c", "\u{85}", "\u{2028}", "\u{2029}"];
 
     #[test]
