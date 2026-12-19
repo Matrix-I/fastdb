@@ -9,14 +9,43 @@
 use std::collections::HashSet;
 
 /// MySQL/MariaDB reserve @names for server session variables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AtSignMode {
+    #[default]
     BindParameter,
     ServerVariable,
 }
 
+/// How a backslash inside a plain `'...'` or `"..."` literal is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StringEscapes {
+    /// Backslash is an ordinary character; only PostgreSQL `E'...'` honours it.
+    #[default]
+    Standard,
+    /// MySQL/MariaDB default: backslash escapes the next byte in `'...'` and `"..."`.
+    /// `NO_BACKSLASH_ESCAPES` is not detected.
+    Backslash,
+}
+
+/// Per-provider lexical rules shared by parameter detection and substitution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ParamDialect {
+    pub at_sign: AtSignMode,
+    pub string_escapes: StringEscapes,
+}
+
 pub fn extract_parameters_with_at_sign(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
-    scan_parameters(sql, mode)
+    scan_parameters(
+        sql,
+        ParamDialect {
+            at_sign: mode,
+            ..ParamDialect::default()
+        },
+    )
+}
+
+pub fn extract_parameters_with_dialect(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
+    scan_parameters(sql, dialect)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +111,7 @@ pub struct ParamBinding {
 /// String literals (`'...'`, `$$...$$`) and comments (`--...`, `/*...*/`) are ignored.
 /// PostgreSQL type casts (`::type`) are not treated as parameters.
 pub fn extract_parameters(sql: &str) -> Vec<SqlParameter> {
-    scan_parameters(sql, AtSignMode::BindParameter)
+    scan_parameters(sql, ParamDialect::default())
 }
 
 /// True when the quote at `quote_at` directly follows a standalone `E`/`e` word, which makes
@@ -95,7 +124,9 @@ fn follows_standalone_e(b: &[u8], quote_at: usize) -> bool {
         && (quote_at == 1 || !is_word_byte(b[quote_at - 2]))
 }
 
-fn scan_parameters(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
+fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
+    let mode = dialect.at_sign;
+    let backslash_escapes = dialect.string_escapes == StringEscapes::Backslash;
     let mut params = Vec::new();
     let b = sql.as_bytes();
     let len = b.len();
@@ -139,11 +170,12 @@ fn scan_parameters(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
 
         // Quoted string literal: `'...'`
         if b[i] == b'\'' {
-            let escape_string = follows_standalone_e(b, i);
+            let escape_string = backslash_escapes || follows_standalone_e(b, i);
             i += 1;
             while i < len {
                 if escape_string && b[i] == b'\\' {
-                    // PostgreSQL E'...': a backslash consumes the next byte (`\'`, `\\`).
+                    // PostgreSQL E'...' and MySQL strings: a backslash consumes the next byte
+                    // (`\'`, `\\`).
                     i = (i + 2).min(len);
                 } else if b[i] == b'\'' {
                     i += 1;
@@ -159,12 +191,15 @@ fn scan_parameters(sql: &str, mode: AtSignMode) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Quoted identifier: `"..."` or `` `...` ``
+        // Quoted identifier: `"..."` or `` `...` ``; under MySQL rules `"..."` is a string.
         if b[i] == b'"' || b[i] == b'`' {
             let q = b[i];
+            let escapes = backslash_escapes && q == b'"';
             i += 1;
             while i < len {
-                if b[i] == q {
+                if escapes && b[i] == b'\\' {
+                    i = (i + 2).min(len);
+                } else if b[i] == q {
                     i += 1;
                     if i < len && b[i] == q {
                         i += 1;
@@ -381,7 +416,23 @@ pub fn substitute_parameters_with_at_sign(
     bindings: &[ParamBinding],
     mode: AtSignMode,
 ) -> Result<String, String> {
-    let params = extract_parameters_with_at_sign(sql, mode);
+    substitute_parameters_with_dialect(
+        sql,
+        bindings,
+        ParamDialect {
+            at_sign: mode,
+            ..ParamDialect::default()
+        },
+    )
+}
+
+/// Detection and replacement must share the same lexical rules.
+pub fn substitute_parameters_with_dialect(
+    sql: &str,
+    bindings: &[ParamBinding],
+    dialect: ParamDialect,
+) -> Result<String, String> {
+    let params = extract_parameters_with_dialect(sql, dialect);
     if params.is_empty() {
         return Ok(sql.to_string());
     }
@@ -629,6 +680,60 @@ mod tests {
             substitute_parameters(sql, &bindings).unwrap(),
             r"SELECT E'it\'s :name', 7"
         );
+    }
+
+    const MYSQL: ParamDialect = ParamDialect {
+        at_sign: AtSignMode::ServerVariable,
+        string_escapes: StringEscapes::Backslash,
+    };
+
+    fn names(sql: &str, dialect: ParamDialect) -> Vec<String> {
+        extract_parameters_with_dialect(sql, dialect)
+            .into_iter()
+            .map(|p| p.name)
+            .collect()
+    }
+
+    #[test]
+    fn mysql_backslash_quote_does_not_expose_literal_text_as_parameter() {
+        assert!(names(r"SELECT 'it\'s :x'", MYSQL).is_empty());
+        assert!(names(r#"SELECT "it\"s :x""#, MYSQL).is_empty());
+    }
+
+    #[test]
+    fn mysql_backslash_quote_does_not_hide_following_parameter() {
+        assert_eq!(names(r"SELECT 'a\'' , :p", MYSQL), vec![":p"]);
+        assert_eq!(names(r#"SELECT "a\"" , :p"#, MYSQL), vec![":p"]);
+        assert_eq!(names(r"SELECT 'a\\' , :p", MYSQL), vec![":p"]);
+    }
+
+    #[test]
+    fn mysql_substitution_leaves_literal_untouched() {
+        let sql = r"SELECT 'it\'s :x', :y";
+        let bindings = [ParamBinding {
+            name: ":y".into(),
+            param_type: ParamType::Integer,
+            value: "1".into(),
+        }];
+        assert_eq!(
+            substitute_parameters_with_dialect(sql, &bindings, MYSQL).unwrap(),
+            r"SELECT 'it\'s :x', 1"
+        );
+    }
+
+    #[test]
+    fn standard_dialects_keep_backslash_literal_in_plain_and_double_quoted_strings() {
+        for dialect in [
+            ParamDialect::default(),
+            ParamDialect {
+                at_sign: AtSignMode::ServerVariable,
+                string_escapes: StringEscapes::Standard,
+            },
+        ] {
+            assert_eq!(names(r"SELECT 'a\' , :p", dialect), vec![":p"]);
+            assert_eq!(names(r#"SELECT "a\" , :p"#, dialect), vec![":p"]);
+            assert_eq!(names(r"SELECT 'it\'s :x'", dialect), vec![":x"]);
+        }
     }
 
     #[test]
