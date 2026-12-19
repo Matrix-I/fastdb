@@ -307,31 +307,12 @@ impl Workspace {
                                 .into_any_element()
                         }
                         DataViewMode::Text => {
-                            let tab = &self.tabs[active_tab_idx];
-                            let tab_id = tab.id;
-                            // The Copy button uses the same lines, so an unreadable page shows an
-                            // error line here and fails the copy instead of copying NULLs.
-                            let text_result = if let Some(ref pager) = tab.current_result.grid.pager {
-                                format_text_presentation(
-                                    pager,
-                                    &tab.current_result.grid.changeset,
-                                    tab.current_result.grid.display_columns(),
-                                    tab.current_result.grid.row_count() as usize,
-                                )
-                            } else {
-                                Ok(Vec::new())
-                            };
-                            let (text_lines, text_copy) = match text_result {
-                                Ok(lines) => {
-                                    let copy = lines.join("\n");
-                                    (lines, Ok(copy))
-                                }
-                                Err(error) => (vec![format!("Cannot read the result: {error}")], Err(error)),
-                            };
-
-                            let total_rows = tab.current_result.grid.row_count();
-                            let max_line_len = text_lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-                            let table_width_px = (max_line_len as f32 * 7.5 + 40.0).max(100.0);
+                            let tab_id = self.tabs[active_tab_idx].id;
+                            let result = &mut self.tabs[active_tab_idx].current_result;
+                            let text_view = result.text_view.get(&result.grid);
+                            let table_width_px = text_view.width_px;
+                            let total_rows = result.grid.row_count();
+                            let copy_source = text_view.clone();
 
                             let header = div()
                                 .flex()
@@ -366,7 +347,7 @@ impl Workspace {
                                         .hover(|s| s.bg(theme.bg_surface_hover))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.clipboard_request_id += 1;
-                                            let outcome = copy_outcome(text_copy.as_ref().map(|text| Some(text.clone())));
+                                            let outcome = copy_outcome(copy_source.copy.as_ref().map(|text| Some(text.to_string())));
                                             if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                                                 outcome.apply(&mut tab.export.message, cx);
                                             }
@@ -375,7 +356,7 @@ impl Workspace {
                                         .child("📋 Copy"),
                                 );
 
-                            let text_body = if text_lines.is_empty() {
+                            let text_body = if text_view.body.is_empty() {
                                 div()
                                     .p_3()
                                     .text_size(px(12.0))
@@ -383,7 +364,7 @@ impl Workspace {
                                     .child("(No query result data to display in text mode)")
                                     .into_any_element()
                             } else {
-                                text_table_body(text_lines.join("\n"), table_width_px)
+                                text_table_body(text_view.body.clone().into(), table_width_px)
                                     .text_color(theme.text_primary)
                                     .into_any_element()
                             };
@@ -480,7 +461,7 @@ const MONO_FONT: &str = "Menlo";
 const MONO_FONT: &str = "DejaVu Sans Mono";
 
 /// Shared by table tabs and SQL result panels through `render_data_panel`.
-pub(super) fn text_table_body(text: String, width: f32) -> gpui::Div {
+pub(super) fn text_table_body(text: SharedString, width: f32) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -495,6 +476,8 @@ pub(super) fn text_table_body(text: String, width: f32) -> gpui::Div {
         .child(text)
 }
 pub const MAX_TEXT_COLUMN_WIDTH: usize = 255;
+/// Rows the text presentation formats; the rest are only reachable through Grid view.
+pub(super) const MAX_TEXT_ROWS: usize = 2000;
 
 pub(super) fn format_text_presentation(
     pager: &db_wire::QueryResultPager,
@@ -516,7 +499,7 @@ pub(super) fn format_text_presentation(
         return Ok(Vec::new());
     }
 
-    let num_rows = row_count.min(2000);
+    let num_rows = row_count.min(MAX_TEXT_ROWS);
 
     let headers: Vec<&str> = columns
         .iter()

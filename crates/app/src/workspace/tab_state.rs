@@ -75,6 +75,8 @@ const SCRIPT_RESULT_LIMIT: usize = 20;
 
 pub(crate) struct ResultState {
     pub(crate) grid: VirtualDataGrid,
+    /// Text view output, rebuilt only when the grid's inputs to it change
+    pub(crate) text_view: super::text_view_cache::TextViewCache,
     pub(crate) fetch: FetchState,
     /// Statement used by fetch next for a script result.
     pub(crate) script_sql: Option<String>,
@@ -92,6 +94,7 @@ impl ResultState {
     fn empty(grid: VirtualDataGrid, fetch_size: usize) -> Self {
         Self {
             grid,
+            text_view: Default::default(),
             fetch: FetchState {
                 size: fetch_size,
                 size_text: fetch_size.to_string(),
