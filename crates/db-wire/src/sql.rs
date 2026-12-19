@@ -76,15 +76,44 @@ pub(crate) fn postgres_escape_literal(value: &str) -> String {
 }
 /// A `'...'` literal with `'` doubled (`N'...'` on SQL Server).
 pub(crate) fn quoted_literal(kind: DbDriverKind, value: &str) -> String {
-    format!(
-        "{}'{}'",
-        if kind == DbDriverKind::SqlServer {
-            "N"
-        } else {
-            ""
-        },
-        value.replace('\'', "''")
-    )
+    let quote = |part: &str| {
+        format!(
+            "{}'{}'",
+            if kind == DbDriverKind::SqlServer {
+                "N"
+            } else {
+                ""
+            },
+            part.replace('\'', "''")
+        )
+    };
+    if kind != DbDriverKind::SqlServer {
+        return quote(value);
+    }
+    // SQL Server drops a backslash followed by LF or CRLF inside a string constant (Microsoft
+    // docs, "Backslash (Line Continuation) (Transact-SQL)"), so the literal is closed after such
+    // a backslash and the parts are concatenated. The first part is cast to NVARCHAR(MAX) so
+    // the concatenation is not truncated at 8000 bytes.
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, _) in value.match_indices('\\') {
+        let rest = &value[index + 1..];
+        if rest.starts_with('\n') || rest.starts_with("\r\n") {
+            parts.push(&value[start..=index]);
+            start = index + 1;
+        }
+    }
+    if parts.is_empty() {
+        return quote(value);
+    }
+    parts.push(&value[start..]);
+    let mut literal = format!("(CAST({} AS NVARCHAR(MAX))", quote(parts[0]));
+    for part in &parts[1..] {
+        literal.push_str(" + ");
+        literal.push_str(&quote(part));
+    }
+    literal.push(')');
+    literal
 }
 pub fn quote_ident(kind: DbDriverKind, name: &str) -> String {
     SqlDialect(kind).quote_ident(name)
@@ -548,6 +577,25 @@ mod tests {
             literal(DbDriverKind::SqlServer, "it's\\text"),
             "N'it''s\\text'"
         );
+        // SQL Server drops a backslash followed by LF or CRLF (Microsoft docs, "Backslash
+        // (Line Continuation)"); a lone CR does not continue the literal.
+        for (value, expected) in [
+            (
+                "C:\\\r\nD:\\",
+                "(CAST(N'C:\\' AS NVARCHAR(MAX)) + N'\r\nD:\\')",
+            ),
+            (
+                "a\\\nb\\\nc",
+                "(CAST(N'a\\' AS NVARCHAR(MAX)) + N'\nb\\' + N'\nc')",
+            ),
+            ("it's\\\rx", "N'it''s\\\rx'"),
+        ] {
+            assert_eq!(
+                literal(DbDriverKind::SqlServer, value),
+                expected,
+                "{value:?}"
+            );
+        }
     }
     #[test]
     fn invalid_cell_indexes_do_not_generate_a_write() {
