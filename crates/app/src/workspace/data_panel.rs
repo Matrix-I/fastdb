@@ -113,7 +113,7 @@ impl Workspace {
                             if t.record_view.as_ref().is_some_and(|view| view.compact) {
                                 t.leave_record_view();
                             }
-                            t.view_mode = DataViewMode::Text;
+                            t.set_view_mode(DataViewMode::Text);
                         }
                     }),
                     cx,

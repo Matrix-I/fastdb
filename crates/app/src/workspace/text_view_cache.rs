@@ -257,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_page_shows_the_error_and_stays_cached_until_the_key_changes() {
+    fn an_unreadable_page_shows_the_error_and_stays_cached() {
         let pager = Arc::new(
             QueryResultPager::new(vec![ColumnMeta::new("text", DataType::Text)])
                 .unwrap()
