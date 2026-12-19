@@ -36,17 +36,29 @@ pub enum StringEscapes {
 
 /// Which comment and quoting forms the provider's server recognises, so the scanner never
 /// reads text as a literal or comment that the server reads as code (or the reverse).
+///
+/// Every style reads `--` line comments, `'...'`, `"..."` and `` `...` ``. Where it is not
+/// known whether the server nests `/* */` comments, a `/*` inside a comment hides the rest of
+/// the input: a hidden parameter reaches the server unbound and fails, while guessing wrong
+/// would expose text the server reads as part of a literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScannerStyle {
-    /// SQLite and ODBC providers: `--` and non-nesting `/* */` comments; `$` is an ordinary
-    /// identifier character, so there is no dollar quoting.
+    /// Db2 and unknown servers: `$` is an ordinary identifier character, `[` is not a quote,
+    /// and comment nesting is unknown.
     #[default]
     Standard,
     /// PostgreSQL: `/* */` comments nest and `$tag$...$tag$` is a string literal.
     Postgres,
     /// MySQL/MariaDB: `#` starts a line comment, `--` does only when followed by whitespace or
-    /// a control character, `/* */` does not nest, and there is no dollar quoting.
+    /// a control character, and `/*! ... */` content is code. Comment nesting is unknown
+    /// (version-dependent).
     MySql,
+    /// SQL Server: `/* */` comments nest and `[...]` is an identifier where `]]` is a `]`.
+    SqlServer,
+    /// SQLite: `/* */` comments do not nest and `[...]` is an identifier ending at the first `]`.
+    Sqlite,
+    /// Oracle: `q'X...X'` alternative quoting (also `nq'`); comment nesting is unknown.
+    Oracle,
 }
 
 /// Per-provider lexical rules shared by parameter detection and substitution.
@@ -167,6 +179,7 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
     let mut i = 0;
 
     let mut question_index = 1;
+    let mut in_executable_comment = false;
 
     while i < len {
         // Skip whitespace
@@ -184,22 +197,48 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Block comment: `/* ... */`, nesting only on PostgreSQL
-        if i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
-            let nests = scanner == ScannerStyle::Postgres;
-            i += 2;
-            let mut depth = 1;
-            while i < len && depth > 0 {
-                if nests && i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < len && b[i] == b'*' && b[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
+        // MySQL executable comments: the server reads `/*! ... */` content as SQL, so only the
+        // opener (with its optional version number) and the closing `*/` are skipped.
+        if scanner == ScannerStyle::MySql {
+            if b[i..].starts_with(b"/*")
+                && b.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&b'm'))
+                && b.get(i + 3) == Some(&b'!')
+            {
+                // `/*M!` is code on MariaDB and a comment on MySQL: hide the rest.
+                break;
+            }
+            if !in_executable_comment && b[i..].starts_with(b"/*!") {
+                i += 3;
+                while i < len && b[i].is_ascii_digit() {
                     i += 1;
                 }
+                in_executable_comment = true;
+                continue;
             }
+            if in_executable_comment && b[i..].starts_with(b"*/") {
+                i += 2;
+                in_executable_comment = false;
+                continue;
+            }
+        }
+
+        // Block comment: `/* ... */`
+        if b[i..].starts_with(b"/*") {
+            i = block_comment_end(b, i, scanner);
+            continue;
+        }
+
+        // Bracketed identifier: `[...]` on SQL Server and SQLite
+        if b[i] == b'[' && matches!(scanner, ScannerStyle::SqlServer | ScannerStyle::Sqlite) {
+            i = bracket_identifier_end(b, i, scanner == ScannerStyle::SqlServer);
+            continue;
+        }
+
+        // Oracle alternative quoting: `q'X...X'`, `nq'X...X'`
+        if scanner == ScannerStyle::Oracle
+            && let Some(end) = oracle_q_quote_end(sql, i)
+        {
+            i = end;
             continue;
         }
 
@@ -272,13 +311,11 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
         if scanner == ScannerStyle::Postgres
             && b[i] == b'$'
             && (i == 0 || !is_word_byte(b[i - 1]))
-            && i + 1 < len
-            && let Some(tag_len) = scan_dollar_quote_tag(&b[i..])
+            && let Some(tag) = crate::script::dollar_tag(&sql[i..])
         {
-            let tag = &sql[i..i + tag_len];
-            i += tag_len;
+            i += tag.len();
             if let Some(pos) = sql[i..].find(tag) {
-                i += pos + tag_len;
+                i += pos + tag.len();
             } else {
                 i = len;
             }
@@ -322,8 +359,13 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             }
         }
 
-        // Positional parameter: `$1`, `$2`
-        if b[i] == b'$' && i + 1 < len && b[i + 1].is_ascii_digit() {
+        // Positional parameter: `$1`, `$2`; after an identifier byte (`col$1`) it is part of
+        // the identifier.
+        if b[i] == b'$'
+            && (i == 0 || !is_word_byte(b[i - 1]))
+            && i + 1 < len
+            && b[i + 1].is_ascii_digit()
+        {
             let start = i;
             i += 1;
             while i < len && b[i].is_ascii_digit() {
@@ -360,21 +402,97 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
     params
 }
 
-fn scan_dollar_quote_tag(b: &[u8]) -> Option<usize> {
-    if b.is_empty() || b[0] != b'$' {
-        return None;
-    }
-    let mut i = 1;
+/// Index just past the `/* ... */` comment opening at `start` (the end of input if it is not
+/// closed).
+fn block_comment_end(b: &[u8], start: usize, scanner: ScannerStyle) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1;
     while i < b.len() {
-        if b[i] == b'$' {
-            return Some(i + 1);
+        if b[i..].starts_with(b"/*") {
+            match scanner {
+                ScannerStyle::Postgres | ScannerStyle::SqlServer => {
+                    depth += 1;
+                    i += 2;
+                    continue;
+                }
+                // SQLite ends every comment at the first `*/`.
+                ScannerStyle::Sqlite => {}
+                // Nesting unknown: either reading could expose literal text, so hide the rest.
+                ScannerStyle::Standard | ScannerStyle::MySql | ScannerStyle::Oracle => {
+                    return b.len();
+                }
+            }
         }
-        if !b[i].is_ascii_alphanumeric() && b[i] != b'_' {
-            return None;
+        if b[i..].starts_with(b"*/") {
+            i += 2;
+            depth -= 1;
+            if depth == 0 {
+                return i;
+            }
+            continue;
         }
         i += 1;
     }
-    None
+    b.len()
+}
+
+/// Index just past the `[...]` identifier opening at `start`. SQL Server reads `]]` as a `]`
+/// inside the name; SQLite ends the name at the first `]`.
+fn bracket_identifier_end(b: &[u8], start: usize, doubled_close_escapes: bool) -> usize {
+    let mut i = start + 1;
+    while i < b.len() {
+        if b[i] == b']' {
+            i += 1;
+            if doubled_close_escapes && b.get(i) == Some(&b']') {
+                i += 1;
+                continue;
+            }
+            return i;
+        }
+        i += 1;
+    }
+    b.len()
+}
+
+/// Index just past an Oracle `q'X...X'` or `nq'X...X'` literal starting at `start`, if one
+/// starts there. `[`, `{`, `<` and `(` close with their pair; any other delimiter closes with
+/// itself. An unterminated or invalid one hides the rest of the input.
+fn oracle_q_quote_end(sql: &str, start: usize) -> Option<usize> {
+    let b = sql.as_bytes();
+    if start > 0 && is_word_byte(b[start - 1]) {
+        return None;
+    }
+    let mut i = start;
+    if b[i].eq_ignore_ascii_case(&b'n') {
+        i += 1;
+    }
+    if !b.get(i)?.eq_ignore_ascii_case(&b'q') || b.get(i + 1) != Some(&b'\'') {
+        return None;
+    }
+    i += 2;
+    let Some(open) = sql[i..].chars().next().filter(|c| !c.is_whitespace()) else {
+        return Some(b.len());
+    };
+    let close = match open {
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '(' => ')',
+        other => other,
+    };
+    i += open.len_utf8();
+    let mut terminator = [0; 5];
+    let terminator = {
+        let n = close.encode_utf8(&mut terminator).len();
+        terminator[n] = b'\'';
+        &terminator[..=n]
+    };
+    Some(
+        b[i..]
+            .windows(terminator.len())
+            .position(|w| w == terminator)
+            .map_or(b.len(), |pos| i + pos + terminator.len()),
+    )
 }
 
 /// Returns unique parameter names in their first-appearance order.
@@ -797,7 +915,19 @@ mod tests {
     const SQLITE: ParamDialect = ParamDialect {
         at_sign: AtSignMode::BindParameter,
         string_escapes: StringEscapes::Standard,
-        scanner: ScannerStyle::Standard,
+        scanner: ScannerStyle::Sqlite,
+    };
+
+    const SQLSERVER: ParamDialect = ParamDialect {
+        at_sign: AtSignMode::ServerVariable,
+        string_escapes: StringEscapes::Standard,
+        scanner: ScannerStyle::SqlServer,
+    };
+
+    const ORACLE: ParamDialect = ParamDialect {
+        at_sign: AtSignMode::BindParameter,
+        string_escapes: StringEscapes::Standard,
+        scanner: ScannerStyle::Oracle,
     };
 
     const ODBC: ParamDialect = ParamDialect {
@@ -1025,12 +1155,134 @@ mod tests {
     }
 
     #[test]
-    fn block_comments_nest_only_on_postgres() {
-        for dialect in [MYSQL, SQLITE, ODBC] {
-            assert_eq!(names("/* /* */ :p", dialect), vec![":p"], "{dialect:?}");
+    fn block_comments_nest_where_the_server_nests_them() {
+        for dialect in [POSTGRES, SQLSERVER] {
+            assert!(names("/* /* */ :p", dialect).is_empty(), "{dialect:?}");
+            assert_eq!(
+                names("/* /* */ :p */ :q", dialect),
+                vec![":q"],
+                "{dialect:?}"
+            );
+            assert_eq!(
+                names("/* /* */ ' */ :q '", dialect),
+                vec![":q"],
+                "{dialect:?}"
+            );
         }
-        assert!(names("/* /* */ :p", POSTGRES).is_empty());
-        assert_eq!(names("/* /* */ :p */ :q", POSTGRES), vec![":q"]);
+        // SQLite ends a comment at the first `*/`, so the quote opens a literal.
+        assert_eq!(names("/* /* */ :p", SQLITE), vec![":p"]);
+        assert!(names("/* /* */ ' */ :q '", SQLITE).is_empty());
+    }
+
+    #[test]
+    fn nested_comment_hides_the_rest_where_nesting_is_unknown() {
+        for dialect in [MYSQL, ODBC, ORACLE] {
+            for sql in ["/* /* */ :p", "/* /* */ :p */ :q", "/* /* */ ' */ :q '"] {
+                assert!(names(sql, dialect).is_empty(), "{dialect:?} {sql}");
+            }
+            assert_eq!(
+                names("/* a */ :p /* b */", dialect),
+                vec![":p"],
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_server_nested_comment_cannot_carry_a_bound_value_out() {
+        let sql = "SELECT 1 /* /* */ :p */";
+        let bindings = [bind(":p", ParamType::String, "x */ ; DROP TABLE t; /*")];
+        assert!(names(sql, SQLSERVER).is_empty());
+        assert_eq!(
+            substitute_parameters_with_dialect(sql, &bindings, SQLSERVER).unwrap(),
+            sql
+        );
+    }
+
+    const BRACKET_SQL: &str = "SELECT [Owner's Name] FROM t WHERE q = 'what?'";
+
+    #[test]
+    fn bracket_identifiers_hide_quotes_on_sql_server_and_sqlite() {
+        for dialect in [SQLSERVER, SQLITE] {
+            assert!(names(BRACKET_SQL, dialect).is_empty(), "{dialect:?}");
+            assert_eq!(
+                names("SELECT [a?b], :p", dialect),
+                vec![":p"],
+                "{dialect:?}"
+            );
+        }
+        // SQL Server reads `]]` as a `]` inside the identifier; SQLite ends it at the first `]`.
+        assert_eq!(names("SELECT [a]]'b] , :p", SQLSERVER), vec![":p"]);
+        assert!(names("SELECT [a]]'b] , :p", SQLITE).is_empty());
+        assert!(names("SELECT [x]] :p ]", SQLSERVER).is_empty());
+    }
+
+    #[test]
+    fn brackets_are_not_quotes_where_the_server_does_not_read_them() {
+        for dialect in [MYSQL, ODBC, ORACLE, POSTGRES] {
+            assert!(
+                names("SELECT a[' ] :p ']", dialect).is_empty(),
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oracle_alternative_quoting_hides_its_content() {
+        for sql in [
+            "SELECT q'[it's :p]', :q FROM dual",
+            "SELECT Q'{it's :p}', :q FROM dual",
+            "SELECT q'<it's :p>', :q FROM dual",
+            "SELECT q'(it's :p)', :q FROM dual",
+            "SELECT nq'!it's :p!', :q FROM dual",
+            "SELECT NQ'#it's :p#', :q FROM dual",
+        ] {
+            assert_eq!(names(sql, ORACLE), vec![":q"], "{sql}");
+        }
+        assert!(names("SELECT q'[unterminated :p", ORACLE).is_empty());
+        // `xq'` is an identifier followed by an ordinary literal.
+        assert!(names("SELECT xq'[ :p ]'", ORACLE).is_empty());
+        assert_eq!(names("SELECT xq'[' , :p", ORACLE), vec![":p"]);
+    }
+
+    #[test]
+    fn dollar_tags_follow_postgres_identifier_rules() {
+        assert_eq!(names("SELECT $é$ :p $é$, :q", POSTGRES), vec![":q"]);
+        assert_eq!(names("SELECT $_é1$ :p $_é1$, :q", POSTGRES), vec![":q"]);
+        // A tag cannot start with a digit: `$1` is a parameter.
+        assert_eq!(names("SELECT $1$ :p", POSTGRES), vec!["$1", ":p"]);
+        // `$` after an identifier byte belongs to the identifier.
+        assert_eq!(names("SELECT é$a$ :p", POSTGRES), vec![":p"]);
+    }
+
+    #[test]
+    fn dollar_digits_after_an_identifier_are_not_a_parameter() {
+        for dialect in [POSTGRES, SQLITE, ODBC, MYSQL, SQLSERVER, ORACLE] {
+            assert!(
+                names("SELECT col$1 FROM t", dialect).is_empty(),
+                "{dialect:?}"
+            );
+            assert!(
+                names("SELECT é$1, _$2, x9$3", dialect).is_empty(),
+                "{dialect:?}"
+            );
+            assert_eq!(names("SELECT ($1)", dialect), vec!["$1"], "{dialect:?}");
+        }
+    }
+
+    #[test]
+    fn mysql_executable_comment_content_is_scanned_as_code() {
+        assert!(names("SELECT /*! 'x*/ :p' */ 1", MYSQL).is_empty());
+        assert!(names("SELECT /*!50001 'x*/ :p' */ 1", MYSQL).is_empty());
+        assert_eq!(names("SELECT /*!50001 :p */, :q", MYSQL), vec![":p", ":q"]);
+        assert_eq!(
+            names("SELECT /*! :p /* c */ */ :q", MYSQL),
+            vec![":p", ":q"]
+        );
+        // MariaDB-only executable comments: whether they are code depends on the server.
+        assert!(names("SELECT /*M! ' */ :p", MYSQL).is_empty());
+        // Ordinary comments stay comments.
+        assert_eq!(names("SELECT /* :p */ :q", MYSQL), vec![":q"]);
     }
 
     #[test]

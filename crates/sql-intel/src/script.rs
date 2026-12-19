@@ -332,12 +332,15 @@ fn continues_execute_statement(previous: &str, word: &str) -> bool {
     ) || (word == "UPDATE" && previous == "KEY")
 }
 
-fn dollar_tag(sql: &str) -> Option<&str> {
-    let end = sql[1..].find('$')? + 1;
+/// PostgreSQL's dollar-quote opener at the start of `sql`:
+/// `\$([A-Za-z\x80-\xFF_][A-Za-z\x80-\xFF_0-9]*)?\$`. Shared with the bind-parameter scanner so
+/// both read the same literals. The caller checks that `$` does not continue an identifier.
+pub(crate) fn dollar_tag(sql: &str) -> Option<&str> {
+    let end = sql.get(1..)?.find('$')? + 1;
     let tag = &sql[1..end];
+    let tag_char = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
     (tag.is_empty()
-        || (tag.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
+        || (tag.starts_with(tag_char) && tag.chars().all(|c| tag_char(c) || c.is_ascii_digit())))
     .then_some(&sql[..=end])
 }
 
@@ -701,6 +704,16 @@ mod tests {
         assert!(split_script("select 'a\\'; select 2").is_err());
         assert!(split_script("create trigger t begin select 1; end;").is_err());
     }
+    #[test]
+    fn dollar_tags_follow_postgres_identifier_rules() {
+        assert_eq!(
+            split_script("SELECT $é$a;b$é$; SELECT 1;").unwrap(),
+            vec!["SELECT $é$a;b$é$;", "SELECT 1;"]
+        );
+        // A tag cannot start with a digit, so `$1$` quotes nothing.
+        assert_eq!(split_script("SELECT $1$; SELECT 2;").unwrap().len(), 2);
+    }
+
     #[test]
     fn formatting_keeps_all_tokens_and_is_idempotent() {
         let sql = "select  a::int, 'hello  world' from t -- keep this\nwhere a>=1 and name=E'hello' order by a; select 2;";

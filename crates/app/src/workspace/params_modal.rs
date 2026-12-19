@@ -86,10 +86,10 @@ pub(super) fn param_dialect(provider: DbDriverKind) -> ParamDialect {
     let scanner = match provider {
         DbDriverKind::MySql | DbDriverKind::MariaDb => ScannerStyle::MySql,
         DbDriverKind::Postgres => ScannerStyle::Postgres,
-        DbDriverKind::SqlServer
-        | DbDriverKind::Oracle
-        | DbDriverKind::Db2
-        | DbDriverKind::Sqlite => ScannerStyle::Standard,
+        DbDriverKind::SqlServer => ScannerStyle::SqlServer,
+        DbDriverKind::Sqlite => ScannerStyle::Sqlite,
+        DbDriverKind::Oracle => ScannerStyle::Oracle,
+        DbDriverKind::Db2 => ScannerStyle::Standard,
     };
     ParamDialect {
         at_sign,
