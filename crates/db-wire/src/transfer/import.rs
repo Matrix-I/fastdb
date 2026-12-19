@@ -252,6 +252,7 @@ async fn read_source(
     let mut source = None;
     let mut read_rows: u64 = 0;
     let mut record_num: u64 = 0;
+    let mut completed = false;
     while let Ok(event) = event_rx.recv_async().await {
         if *cancel.cancel.borrow() {
             query_task.abort();
@@ -282,6 +283,7 @@ async fn read_source(
                     sender,
                 )
                 .await?;
+                completed = true;
                 break;
             }
             crate::StreamEvent::Error(err) => return Err(anyhow!(err)),
@@ -295,6 +297,10 @@ async fn read_source(
             return Err(anyhow!("Source query task failed: {join_err}"));
         }
         _ => {}
+    }
+    // A stream that ends early must not commit a partial result as a complete transfer
+    if !completed && !*cancel.cancel.borrow() {
+        return Err(anyhow!("Query stream closed before completion"));
     }
     let _ = sender.send_async(Ok(None)).await;
     Ok(())
@@ -353,7 +359,9 @@ async fn run_transfer(
         // A panicked reader drops the channel, so the receiver's "closed channel" is only a
         // symptom; the panic is the real cause
         Ok(Err(join_err)) if !join_err.is_cancelled() => {
-            outcome.error = Some(anyhow!("Source reader task failed: {join_err}"));
+            if reader_failure_is_the_cause(&outcome) {
+                outcome.error = Some(anyhow!("Source reader task failed: {join_err}"));
+            }
             None
         }
         Ok(Err(join_err)) => Some(anyhow!("Source reader task failed: {join_err}")),
@@ -363,6 +371,16 @@ async fn run_transfer(
         outcome.cleanup_error = reader_error;
     }
     outcome
+}
+
+/// Whether a panicked reader should become the transfer's error: not when an earlier
+/// destination error or an unknown commit already explains the outcome, nor when the run
+/// already committed; a closed channel is only the symptom of the reader dying.
+fn reader_failure_is_the_cause(outcome: &ImportOutcome) -> bool {
+    match &outcome.error {
+        Some(error) => error.downcast_ref::<flume::RecvError>().is_some(),
+        None => !outcome.commit_unknown && outcome.progress.committed_batches == 0,
+    }
 }
 
 async fn run_import(
@@ -614,7 +632,7 @@ mod tests {
     use crate::{
         ColumnMeta, SqliteDriver,
         transfer::{
-            export::tests::BrokenSpillSource,
+            export::tests::{BrokenSpillSource, SilentSource},
             mapping::{ColumnMapping, Conversion},
         },
     };
@@ -736,5 +754,78 @@ mod tests {
             );
             assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
         });
+    }
+
+    #[test]
+    fn transfer_fails_when_the_source_stream_ends_without_completion() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let settings = ImportSettings {
+                schema: "main".into(),
+                table: "items".into(),
+                expected_object_id: None,
+                csv: Default::default(),
+                mapping: Mapping::new(
+                    1,
+                    vec![ColumnMapping {
+                        source: 0,
+                        target: ColumnMeta::new("val", DataType::Text),
+                        conversion: Conversion::Text,
+                    }],
+                )
+                .unwrap(),
+                commit: CommitPolicy::Atomic,
+                skip_invalid_values: false,
+            };
+
+            let outcome = run_table_transfer(
+                Arc::new(SilentSource),
+                "SELECT val FROM items".into(),
+                dest,
+                settings,
+                Arc::default(),
+            )
+            .await;
+
+            let error = outcome
+                .error
+                .as_ref()
+                .expect("an unfinished source is an error");
+            assert!(
+                format!("{error:#}").contains("Query stream closed before completion"),
+                "{error:#}"
+            );
+            assert_eq!(outcome.progress.committed, 0);
+        });
+    }
+
+    #[test]
+    fn a_reader_panic_does_not_hide_an_earlier_error_or_a_commit() {
+        let outcome =
+            |error: Option<anyhow::Error>, commit_unknown, committed_batches| ImportOutcome {
+                progress: ImportProgress {
+                    committed_batches,
+                    ..Default::default()
+                },
+                error,
+                commit_unknown,
+                ..Default::default()
+            };
+        assert!(reader_failure_is_the_cause(&outcome(None, false, 0)));
+        assert!(reader_failure_is_the_cause(&outcome(
+            Some(anyhow::Error::new(flume::RecvError::Disconnected)),
+            false,
+            0
+        )));
+        assert!(!reader_failure_is_the_cause(&outcome(
+            Some(anyhow!("destination write failed")),
+            false,
+            0
+        )));
+        assert!(!reader_failure_is_the_cause(&outcome(None, true, 0)));
+        assert!(!reader_failure_is_the_cause(&outcome(None, false, 1)));
     }
 }
