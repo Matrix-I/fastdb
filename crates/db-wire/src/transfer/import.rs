@@ -238,6 +238,24 @@ async fn drain_stream_rows(
     Ok(())
 }
 
+/// The source query task. Dropping it stops the query, as cancelling the transfer does.
+struct SourceQuery(tokio::task::JoinHandle<Result<()>>);
+
+impl SourceQuery {
+    /// Stops the query and waits until its future is dropped, so no driver work outlives the
+    /// reader. The wait ends at the task's next yield point.
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for SourceQuery {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Streams the source query into `sender`, ending with the end-of-source marker only when the
 /// whole result was read; every failure is returned for the caller to forward.
 async fn read_source(
@@ -247,15 +265,16 @@ async fn read_source(
     sender: &flume::Sender<Record>,
 ) -> Result<()> {
     let (event_tx, event_rx) = flume::bounded(32);
-    let query_task =
-        tokio::spawn(async move { source_driver.execute_streaming(&source_sql, event_tx).await });
+    let mut query = SourceQuery(tokio::spawn(async move {
+        source_driver.execute_streaming(&source_sql, event_tx).await
+    }));
     let mut source = None;
     let mut read_rows: u64 = 0;
     let mut record_num: u64 = 0;
     let mut completed = false;
     while let Ok(event) = event_rx.recv_async().await {
         if *cancel.cancel.borrow() {
-            query_task.abort();
+            query.0.abort();
             break;
         }
         match event {
@@ -286,12 +305,15 @@ async fn read_source(
                 completed = true;
                 break;
             }
-            crate::StreamEvent::Error(err) => return Err(anyhow!(err)),
+            crate::StreamEvent::Error(err) => {
+                query.stop().await;
+                return Err(anyhow!(err));
+            }
             _ => {}
         }
     }
     // A driver may fail without a StreamEvent::Error; that must not look like a normal end
-    match query_task.await {
+    match (&mut query.0).await {
         Ok(Err(error)) => return Err(error.context("Source query failed")),
         Err(join_err) if !join_err.is_cancelled() => {
             return Err(anyhow!("Source query task failed: {join_err}"));
@@ -808,6 +830,131 @@ mod tests {
                 "{error:#}"
             );
             assert_eq!(outcome.progress.committed, 0);
+        });
+    }
+
+    /// A source that streams `rows` copies of `value`, optionally reports a stream error, and
+    /// then never finishes on its own; `released` turns true once its query future is dropped
+    struct StallingSource {
+        rows: usize,
+        value: &'static str,
+        error: Option<&'static str>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct Released(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StallingSource {
+        fn new(rows: usize, value: &'static str, error: Option<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                rows,
+                value,
+                error,
+                released: Arc::default(),
+            })
+        }
+
+        fn released(&self) -> bool {
+            self.released.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseDriver for StallingSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(
+            &self,
+            _: &str,
+            tx: flume::Sender<crate::StreamEvent>,
+        ) -> Result<()> {
+            let _released = Released(self.released.clone());
+            let pager = Arc::new(mem_engine::QueryResultPager::new(vec![ColumnMeta::new(
+                "val",
+                DataType::Text,
+            )])?);
+            for _ in 0..self.rows {
+                pager.append_row([Some(self.value.as_bytes().to_vec())])?;
+            }
+            let total_rows = pager.total_rows();
+            tx.send_async(crate::StreamEvent::SchemaReady(pager))
+                .await?;
+            if total_rows > 0 {
+                tx.send_async(crate::StreamEvent::PageAppended { total_rows })
+                    .await?;
+            }
+            if let Some(error) = self.error {
+                tx.send_async(crate::StreamEvent::Error(error.into()))
+                    .await?;
+            }
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<crate::TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    fn text_column_settings() -> ImportSettings {
+        ImportSettings {
+            schema: "main".into(),
+            table: "items".into(),
+            expected_object_id: None,
+            csv: Default::default(),
+            mapping: Mapping::new(
+                1,
+                vec![ColumnMapping {
+                    source: 0,
+                    target: ColumnMeta::new("val", DataType::Text),
+                    conversion: Conversion::Text,
+                }],
+            )
+            .unwrap(),
+            commit: CommitPolicy::Atomic,
+            skip_invalid_values: false,
+        }
+    }
+
+    #[test]
+    fn a_source_stream_error_stops_the_source_query_and_keeps_its_message() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let source = StallingSource::new(0, "", Some("source boom"));
+
+            let outcome = run_table_transfer(
+                source.clone(),
+                "SELECT val FROM items".into(),
+                dest,
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            let error = outcome.error.as_ref().expect("the source error");
+            assert_eq!(format!("{error:#}"), "source boom");
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
+            assert!(
+                source.released(),
+                "the source query task is not left running"
+            );
         });
     }
 
