@@ -105,6 +105,33 @@ pub(super) fn filter_code(filter: &str, provider: DbDriverKind) -> &str {
     sql_intel::vendor_script::skip_leading_comments(filter, dialect).unwrap_or(filter)
 }
 
+/// The clause keyword the filter starts with, after its leading comments, as a whole word
+/// (`having_children` is a condition, not `HAVING`). Where the provider's comment reading is
+/// unknown the comments are not skipped, so the filter reads as a condition.
+pub(super) fn leading_clause(filter: &str, provider: DbDriverKind) -> Option<&'static str> {
+    let dialect = super::sql_script::script_dialect(provider);
+    fn skip(text: &str, dialect: sql_intel::vendor_script::ScriptDialect) -> &str {
+        sql_intel::vendor_script::skip_leading_comments(text, dialect).unwrap_or(text)
+    }
+    fn word(text: &str) -> (String, &str) {
+        let end = text
+            .find(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+            .unwrap_or(text.len());
+        (text[..end].to_ascii_uppercase(), &text[end..])
+    }
+    let (first, rest) = word(skip(filter.trim(), dialect));
+    match first.as_str() {
+        "WHERE" => Some("WHERE"),
+        "HAVING" => Some("HAVING"),
+        "LIMIT" => Some("LIMIT"),
+        "OFFSET" => Some("OFFSET"),
+        "FETCH" => Some("FETCH"),
+        "ORDER" if word(skip(rest, dialect)).0 == "BY" => Some("ORDER BY"),
+        "GROUP" if word(skip(rest, dialect)).0 == "BY" => Some("GROUP BY"),
+        _ => None,
+    }
+}
+
 /// Why a table tab's filter cannot be fetched, checked before its first and every next page.
 /// A filter ending inside a comment or literal would swallow the appended order and page
 /// suffix (SQLite ends an open block comment at the end of input), so every page would read
@@ -132,13 +159,11 @@ fn filtered_select(
     order_suffix: &str,
     limit_suffix: &str,
 ) -> String {
-    let upper = filter_code(filter, provider).to_uppercase();
-    let clause_start = [
-        "WHERE", "ORDER BY", "GROUP BY", "HAVING", "LIMIT", "OFFSET", "FETCH",
-    ]
-    .iter()
-    .any(|keyword| upper.starts_with(keyword));
-    let keyword = if clause_start { "" } else { "WHERE " };
+    let keyword = if leading_clause(filter, provider).is_some() {
+        ""
+    } else {
+        "WHERE "
+    };
     let tail = format!("{order_suffix}{limit_suffix}");
     let separator = if tail.is_empty() { "" } else { "\n" };
     format!("SELECT * FROM {target} {keyword}{filter}{separator}{tail};")
@@ -310,6 +335,42 @@ mod tests {
             filtered_select(Sqlite, "t", "-- c\rWHERE x = 1\nx = 2", "", ""),
             "SELECT * FROM t WHERE -- c\rWHERE x = 1\nx = 2;"
         );
+    }
+
+    #[test]
+    fn only_a_whole_clause_keyword_starts_the_filter_clause() {
+        for clause in [
+            "WHERE x = 1",
+            "where(x = 1)",
+            "ORDER BY id",
+            "order\n  by id",
+            "GROUP BY id",
+            "HAVING count(*) > 1",
+            "LIMIT 5",
+            "OFFSET 5",
+            "FETCH FIRST 5 ROWS ONLY",
+        ] {
+            assert_eq!(
+                filtered_select(Postgres, "t", clause, "", ""),
+                format!("SELECT * FROM t {clause};")
+            );
+        }
+        // Columns that merely start with a keyword are conditions, not clauses.
+        for condition in [
+            "having_children",
+            "where_flag = 1",
+            "order_id > 5",
+            "group_id = 2",
+            "limit_x < 3",
+            "offset_ms = 0",
+            "fetched",
+            "ORDER BYTES = 1",
+        ] {
+            assert_eq!(
+                filtered_select(Postgres, "t", condition, "", " LIMIT 200"),
+                format!("SELECT * FROM t WHERE {condition}\n LIMIT 200;")
+            );
+        }
     }
 
     #[test]
