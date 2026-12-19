@@ -38,20 +38,12 @@ impl SqlDialect {
                 if matches!(self.0, DbDriverKind::MySql | DbDriverKind::MariaDb)
                     && v.contains(['\\', '\0']) =>
             {
-                crate::filter::value_literal(self.0, v)
+                mysql_hex_literal(v)
             }
             Some(v) if self.0 == DbDriverKind::Postgres && v.contains('\\') => {
-                crate::filter::value_literal(self.0, v)
+                postgres_escape_literal(v)
             }
-            Some(v) => format!(
-                "{}'{}'",
-                if self.0 == DbDriverKind::SqlServer {
-                    "N"
-                } else {
-                    ""
-                },
-                v.replace('\'', "''")
-            ),
+            Some(v) => quoted_literal(self.0, v),
         }
     }
     pub fn default_insert(self, target: &str) -> anyhow::Result<String> {
@@ -67,6 +59,33 @@ impl SqlDialect {
     }
 }
 
+/// A MySQL/MariaDB text value as UTF-8 hex, which does not depend on NO_BACKSLASH_ESCAPES or
+/// the connection encoding.
+pub(crate) fn mysql_hex_literal(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(value.len() * 2);
+    for byte in value.as_bytes() {
+        hex.push(char::from(HEX[(byte >> 4) as usize]));
+        hex.push(char::from(HEX[(byte & 15) as usize]));
+    }
+    format!("CONVERT(X'{hex}' USING utf8mb4)")
+}
+/// A PostgreSQL `E'...'` literal, read the same with or without standard_conforming_strings.
+pub(crate) fn postgres_escape_literal(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+/// A `'...'` literal with `'` doubled (`N'...'` on SQL Server).
+pub(crate) fn quoted_literal(kind: DbDriverKind, value: &str) -> String {
+    format!(
+        "{}'{}'",
+        if kind == DbDriverKind::SqlServer {
+            "N"
+        } else {
+            ""
+        },
+        value.replace('\'', "''")
+    )
+}
 pub fn quote_ident(kind: DbDriverKind, name: &str) -> String {
     SqlDialect(kind).quote_ident(name)
 }
