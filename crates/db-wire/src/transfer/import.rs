@@ -359,9 +359,7 @@ async fn run_transfer(
         // A panicked reader drops the channel, so the receiver's "closed channel" is only a
         // symptom; the panic is the real cause
         Ok(Err(join_err)) if !join_err.is_cancelled() => {
-            if reader_failure_is_the_cause(&outcome) {
-                outcome.error = Some(anyhow!("Source reader task failed: {join_err}"));
-            }
+            record_reader_panic(&mut outcome, &join_err);
             None
         }
         Ok(Err(join_err)) => Some(anyhow!("Source reader task failed: {join_err}")),
@@ -371,6 +369,17 @@ async fn run_transfer(
         outcome.cleanup_error = reader_error;
     }
     outcome
+}
+
+/// Files a reader panic as the transfer error when it is the cause, otherwise as the cleanup
+/// error (never replacing one already set), so it is not dropped.
+fn record_reader_panic(outcome: &mut ImportOutcome, panic: &dyn std::fmt::Display) {
+    let error = anyhow!("Source reader task failed: {panic}");
+    if reader_failure_is_the_cause(outcome) {
+        outcome.error = Some(error);
+    } else if outcome.cleanup_error.is_none() {
+        outcome.cleanup_error = Some(error);
+    }
 }
 
 /// Whether a panicked reader should become the transfer's error: not when an earlier
@@ -827,5 +836,29 @@ mod tests {
         )));
         assert!(!reader_failure_is_the_cause(&outcome(None, true, 0)));
         assert!(!reader_failure_is_the_cause(&outcome(None, false, 1)));
+    }
+
+    #[test]
+    fn a_reader_panic_that_is_not_the_cause_lands_in_cleanup_error() {
+        let mut outcome = ImportOutcome {
+            error: Some(anyhow!("destination write failed")),
+            ..Default::default()
+        };
+        record_reader_panic(&mut outcome, &"boom");
+        assert!(format!("{:#}", outcome.error.as_ref().unwrap()).contains("destination write"));
+        assert!(format!("{:#}", outcome.cleanup_error.as_ref().unwrap()).contains("boom"));
+
+        let mut outcome = ImportOutcome {
+            error: Some(anyhow!("destination write failed")),
+            cleanup_error: Some(anyhow!("finish failed")),
+            ..Default::default()
+        };
+        record_reader_panic(&mut outcome, &"boom");
+        assert!(format!("{:#}", outcome.cleanup_error.as_ref().unwrap()).contains("finish failed"));
+
+        let mut outcome = ImportOutcome::default();
+        record_reader_panic(&mut outcome, &"boom");
+        assert!(format!("{:#}", outcome.error.as_ref().unwrap()).contains("boom"));
+        assert!(outcome.cleanup_error.is_none());
     }
 }
