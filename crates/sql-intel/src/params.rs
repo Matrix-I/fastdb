@@ -20,7 +20,7 @@ pub enum AtSignMode {
 /// string values are written as literals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StringEscapes {
-    /// Backslash is an ordinary character (SQLite, ODBC providers); only `E'...'` honours it.
+    /// Backslash is an ordinary character (SQLite, ODBC providers).
     /// Values are written as `'...'` with `'` doubled and backslashes kept as-is.
     #[default]
     Standard,
@@ -47,11 +47,13 @@ pub enum ScannerStyle {
     /// and comment nesting is unknown.
     #[default]
     Standard,
-    /// PostgreSQL: `/* */` comments nest and `$tag$...$tag$` is a string literal.
+    /// PostgreSQL: `/* */` comments nest, `$tag$...$tag$` is a string literal, `E'...'` honours
+    /// backslash escapes, and `--` comments end at `\r` as well as `\n`.
     Postgres,
     /// MySQL/MariaDB: `#` starts a line comment, `--` does only when followed by whitespace or
-    /// a control character, and `/*! ... */` content is code. Comment nesting is unknown
-    /// (version-dependent).
+    /// a control character, and `/*! ... */` content is code. A versioned `/*!NNNNN` comment is
+    /// code or a comment depending on the server version, so it hides the rest of the input.
+    /// Comment nesting is unknown (version-dependent).
     MySql,
     /// SQL Server: `/* */` comments nest and `[...]` is an identifier where `]]` is a `]`.
     SqlServer,
@@ -142,8 +144,9 @@ pub fn extract_parameters(sql: &str) -> Vec<SqlParameter> {
 }
 
 /// True when the quote at `quote_at` directly follows a standalone `E`/`e` word, which makes
-/// it a PostgreSQL escape string. Mirrors `explicit_e` in `script.rs`: the `E` must not be the
-/// tail of a longer word (letters, digits, `_`, `$`, non-ASCII) and no space may separate it.
+/// it a PostgreSQL escape string (other servers read an identifier and a plain literal).
+/// Mirrors `explicit_e` in `script.rs`: the `E` must not be the tail of a longer word (letters,
+/// digits, `_`, `$`, non-ASCII) and no space may separate it.
 fn follows_standalone_e(b: &[u8], quote_at: usize) -> bool {
     quote_at >= 1
         && b[quote_at - 1].eq_ignore_ascii_case(&b'e')
@@ -188,17 +191,19 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Line comment: `--`, and `#` on MySQL
+        // Line comment: `--`, and `#` on MySQL. PostgreSQL also ends it at `\r` (scan.l:
+        // `non_newline [^\n\r]`); SQLite ends it only at `\n`.
         if let Some(opener) = line_comment_start(&b[i..], scanner) {
             i += opener;
-            while i < len && b[i] != b'\n' {
+            while i < len && b[i] != b'\n' && !(scanner == ScannerStyle::Postgres && b[i] == b'\r')
+            {
                 i += 1;
             }
             continue;
         }
 
         // MySQL executable comments: the server reads `/*! ... */` content as SQL, so only the
-        // opener (with its optional version number) and the closing `*/` are skipped.
+        // opener and the closing `*/` are skipped.
         if scanner == ScannerStyle::MySql {
             if b[i..].starts_with(b"/*")
                 && b.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&b'm'))
@@ -208,10 +213,12 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
                 break;
             }
             if !in_executable_comment && b[i..].starts_with(b"/*!") {
-                i += 3;
-                while i < len && b[i].is_ascii_digit() {
-                    i += 1;
+                if b.get(i + 3).is_some_and(u8::is_ascii_digit) {
+                    // `/*!NNNNN` is code only from that server version on (and fewer than five
+                    // digits make an ordinary comment): hide the rest.
+                    break;
                 }
+                i += 3;
                 in_executable_comment = true;
                 continue;
             }
@@ -244,7 +251,8 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
 
         // Quoted string literal: `'...'`
         if b[i] == b'\'' {
-            let escape_string = backslash_escapes || follows_standalone_e(b, i);
+            let escape_string = backslash_escapes
+                || (scanner == ScannerStyle::Postgres && follows_standalone_e(b, i));
             i += 1;
             while i < len {
                 if escape_string && b[i] == b'\\' {
@@ -868,28 +876,35 @@ mod tests {
             .collect()
     }
 
+    fn pg_spans(sql: &str) -> Vec<(String, usize, usize)> {
+        extract_parameters_with_dialect(sql, POSTGRES)
+            .into_iter()
+            .map(|p| (p.name, p.start_byte, p.end_byte))
+            .collect()
+    }
+
     #[test]
     fn e_string_backslash_quote_does_not_expose_literal_text_as_parameter() {
-        assert!(spans(r"SELECT E'it\'s :name'").is_empty());
-        assert!(spans(r"SELECT e'it\'s :name'").is_empty());
+        assert!(pg_spans(r"SELECT E'it\'s :name'").is_empty());
+        assert!(pg_spans(r"SELECT e'it\'s :name'").is_empty());
     }
 
     #[test]
     fn e_string_backslash_quote_does_not_hide_following_parameters() {
         let sql = r"SELECT E'it\'s', :id";
         let start = sql.find(":id").unwrap();
-        assert_eq!(spans(sql), vec![(":id".to_string(), start, start + 3)]);
+        assert_eq!(pg_spans(sql), vec![(":id".to_string(), start, start + 3)]);
 
         let sql = r"SELECT E'a\'b' WHERE x = $1";
         let start = sql.find("$1").unwrap();
-        assert_eq!(spans(sql), vec![("$1".to_string(), start, start + 2)]);
+        assert_eq!(pg_spans(sql), vec![("$1".to_string(), start, start + 2)]);
     }
 
     #[test]
     fn e_string_double_backslash_and_doubled_quote_are_handled() {
         let sql = r"SELECT E'a\\', E'b''c\'d', :p";
         let start = sql.find(":p").unwrap();
-        assert_eq!(spans(sql), vec![(":p".to_string(), start, start + 2)]);
+        assert_eq!(pg_spans(sql), vec![(":p".to_string(), start, start + 2)]);
     }
 
     #[test]
@@ -901,7 +916,7 @@ mod tests {
             value: "7".into(),
         }];
         assert_eq!(
-            substitute_parameters(sql, &bindings).unwrap(),
+            substitute_parameters_with_dialect(sql, &bindings, POSTGRES).unwrap(),
             r"SELECT E'it\'s :name', 7"
         );
     }
@@ -1002,7 +1017,7 @@ mod tests {
         ] {
             let start = sql.find(":p").unwrap();
             assert_eq!(
-                spans(sql),
+                pg_spans(sql),
                 vec![(":p".to_string(), start, start + 2)],
                 "{sql}"
             );
@@ -1274,7 +1289,6 @@ mod tests {
     fn mysql_executable_comment_content_is_scanned_as_code() {
         assert!(names("SELECT /*! 'x*/ :p' */ 1", MYSQL).is_empty());
         assert!(names("SELECT /*!50001 'x*/ :p' */ 1", MYSQL).is_empty());
-        assert_eq!(names("SELECT /*!50001 :p */, :q", MYSQL), vec![":p", ":q"]);
         assert_eq!(
             names("SELECT /*! :p /* c */ */ :q", MYSQL),
             vec![":p", ":q"]
@@ -1283,6 +1297,71 @@ mod tests {
         assert!(names("SELECT /*M! ' */ :p", MYSQL).is_empty());
         // Ordinary comments stay comments.
         assert_eq!(names("SELECT /* :p */ :q", MYSQL), vec![":q"]);
+    }
+
+    const E_PREFIX_SQL: &str = r"SELECT e'a\'' :p ' FROM t";
+
+    #[test]
+    fn e_prefix_opens_an_escape_string_only_on_postgres() {
+        // Elsewhere `e` is an identifier and `'a\'' :p '` one plain literal (`''` is a quote).
+        for dialect in [SQLITE, SQLSERVER, ODBC, ORACLE] {
+            assert!(names(E_PREFIX_SQL, dialect).is_empty(), "{dialect:?}");
+        }
+        // PostgreSQL reads `E'a\''` as a closed literal, so `:p` is code.
+        assert_eq!(names(E_PREFIX_SQL, POSTGRES), vec![":p"]);
+        // MySQL reads the backslash in every literal, with or without the `e`.
+        assert_eq!(names(E_PREFIX_SQL, MYSQL), vec![":p"]);
+    }
+
+    #[test]
+    fn sqlite_e_prefix_cannot_carry_a_bound_value_out_of_the_literal() {
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        let sql = substitute_parameters_with_dialect(E_PREFIX_SQL, &bindings, SQLITE).unwrap();
+        assert_eq!(sql, E_PREFIX_SQL);
+        assert_eq!(
+            crate::vendor_script::split(&sql, crate::vendor_script::ScriptDialect::Sqlite).unwrap(),
+            vec![E_PREFIX_SQL.to_string()]
+        );
+    }
+
+    #[test]
+    fn mysql_versioned_executable_comment_hides_the_rest() {
+        // Below the version the server reads a comment, at or above it code: either reading
+        // could be the server's, so nothing after the opener is bound.
+        for sql in [
+            "SELECT 1 /*!99999 :p */",
+            "SELECT /*!50001 :p */, :q",
+            "SELECT /*!100100 :p */ :q",
+            "SELECT /*!1 :p */ :q",
+            "SELECT /*!99999 ' */ :p '",
+        ] {
+            assert!(names(sql, MYSQL).is_empty(), "{sql}");
+        }
+        assert_eq!(names("SELECT :a /*!80000 :p */", MYSQL), vec![":a"]);
+        let sql = "SELECT 1 /*!99999 :p */";
+        let bindings = [bind(":p", ParamType::String, "*/ ; DROP TABLE t; /*")];
+        assert_eq!(
+            substitute_parameters_with_dialect(sql, &bindings, MYSQL).unwrap(),
+            sql
+        );
+    }
+
+    const CR_COMMENT_SQL: &str = "SELECT 'a' -- c\r'\n, :p, ' -- d\r' x\n-- e\r'";
+
+    #[test]
+    fn postgres_line_comment_ends_at_a_carriage_return() {
+        // PostgreSQL: `-- c` ends at `\r`, so `'\n, :p, '` is a literal.
+        assert!(names(CR_COMMENT_SQL, POSTGRES).is_empty());
+        let bindings = [bind(":p", ParamType::String, "; DROP TABLE t; --")];
+        assert_eq!(
+            substitute_parameters_with_dialect(CR_COMMENT_SQL, &bindings, POSTGRES).unwrap(),
+            CR_COMMENT_SQL
+        );
+        assert_eq!(names("SELECT 1 -- c\r:p", POSTGRES), vec![":p"]);
+        // SQLite ends a `--` comment only at `\n` (tokenize.c); other providers are unchanged.
+        for dialect in [SQLITE, MYSQL, SQLSERVER, ODBC, ORACLE] {
+            assert_eq!(names(CR_COMMENT_SQL, dialect), vec![":p"], "{dialect:?}");
+        }
     }
 
     #[test]
