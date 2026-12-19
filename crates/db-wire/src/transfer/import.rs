@@ -193,6 +193,7 @@ pub async fn run_table_transfer(
     }
 }
 
+/// Sends the rows the source has appended up to `total_rows`; false once the writer is gone.
 async fn drain_stream_rows(
     source: Option<&TransferSource>,
     total_rows: u64,
@@ -200,7 +201,7 @@ async fn drain_stream_rows(
     record_num: &mut u64,
     cancel: &ImportControl,
     sender: &flume::Sender<Record>,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(source) = source {
         let pager = &source.pager;
         let num_cols = usize::from(pager.num_cols());
@@ -231,39 +232,71 @@ async fn drain_stream_rows(
                 .await
                 .is_err()
             {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Streams the source query into `sender`, ending with the end-of-source marker only when the
-/// whole result was read; every failure is returned for the caller to forward.
-async fn read_source(
-    source_driver: Arc<dyn DatabaseDriver>,
-    source_sql: String,
+/// The source query task. Dropping it stops the query, as cancelling the transfer does.
+struct SourceQuery(tokio::task::JoinHandle<Result<()>>);
+
+impl SourceQuery {
+    /// Stops the query task and waits until its future is dropped. The caller drops the event
+    /// receiver first: abort cannot interrupt a driver blocked on a full event channel inside
+    /// poll, but a dropped receiver fails that send. Blocking workers a driver spawned itself
+    /// (SQLite, ODBC) are not stopped by this and may keep running after the task ends.
+    async fn stop(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+}
+
+impl Drop for SourceQuery {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How the source event stream ended.
+enum SourceEnd {
+    Completed,
+    /// The driver closed the stream, or the transfer was cancelled
+    Closed,
+    /// The writer finished or failed, so nothing reads the remaining rows
+    WriterGone,
+}
+
+async fn read_events(
+    event_rx: &flume::Receiver<crate::StreamEvent>,
+    writer_done: &mut tokio::sync::oneshot::Receiver<()>,
+    query: &SourceQuery,
     cancel: &ImportControl,
     sender: &flume::Sender<Record>,
-) -> Result<()> {
-    let (event_tx, event_rx) = flume::bounded(32);
-    let query_task =
-        tokio::spawn(async move { source_driver.execute_streaming(&source_sql, event_tx).await });
+) -> Result<SourceEnd> {
     let mut source = None;
     let mut read_rows: u64 = 0;
     let mut record_num: u64 = 0;
-    let mut completed = false;
-    while let Ok(event) = event_rx.recv_async().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = &mut *writer_done => return Ok(SourceEnd::WriterGone),
+            event = event_rx.recv_async() => match event {
+                Ok(event) => event,
+                Err(_) => return Ok(SourceEnd::Closed),
+            },
+        };
         if *cancel.cancel.borrow() {
-            query_task.abort();
-            break;
+            query.0.abort();
+            return Ok(SourceEnd::Closed);
         }
         match event {
             crate::StreamEvent::SchemaReady(pager) => {
                 source = Some(TransferSource::new(pager));
             }
             crate::StreamEvent::PageAppended { total_rows } => {
-                drain_stream_rows(
+                if !drain_stream_rows(
                     source.as_ref(),
                     total_rows,
                     &mut read_rows,
@@ -271,10 +304,13 @@ async fn read_source(
                     cancel,
                     sender,
                 )
-                .await?;
+                .await?
+                {
+                    return Ok(SourceEnd::WriterGone);
+                }
             }
             crate::StreamEvent::Completed { total_rows, .. } => {
-                drain_stream_rows(
+                if !drain_stream_rows(
                     source.as_ref(),
                     total_rows,
                     &mut read_rows,
@@ -282,16 +318,65 @@ async fn read_source(
                     cancel,
                     sender,
                 )
-                .await?;
-                completed = true;
-                break;
+                .await?
+                {
+                    return Ok(SourceEnd::WriterGone);
+                }
+                return Ok(SourceEnd::Completed);
             }
             crate::StreamEvent::Error(err) => return Err(anyhow!(err)),
             _ => {}
         }
     }
+}
+
+/// Streams the source query into `sender`, ending with the end-of-source marker only when the
+/// whole result was read; every failure is sent down `sender` so it becomes the transfer's main
+/// error instead of the receiver seeing the channel close. The query stops as soon as it fails
+/// or `writer_done` resolves, instead of being read to the end.
+async fn read_source(
+    source_driver: Arc<dyn DatabaseDriver>,
+    source_sql: String,
+    cancel: &ImportControl,
+    sender: &flume::Sender<Record>,
+    mut writer_done: tokio::sync::oneshot::Receiver<()>,
+) {
+    let (event_tx, event_rx) = flume::bounded(32);
+    let query = SourceQuery(tokio::spawn(async move {
+        source_driver.execute_streaming(&source_sql, event_tx).await
+    }));
+    let end = read_events(&event_rx, &mut writer_done, &query, cancel, sender).await;
+    // Every path below waits for the query task, and only the receiver going away releases a
+    // driver blocked sending an event
+    drop(event_rx);
+    let result = match end {
+        Ok(SourceEnd::WriterGone) => {
+            query.stop().await;
+            return;
+        }
+        Err(error) => {
+            // Stop the query at once: the send can wait on a busy writer while an async driver
+            // keeps pulling rows. The writer still gets the cause before the reader waits for
+            // the query to end.
+            query.0.abort();
+            let _ = sender.send_async(Err(error)).await;
+            query.stop().await;
+            return;
+        }
+        Ok(SourceEnd::Completed) => finish_source(query, true, cancel).await,
+        Ok(SourceEnd::Closed) => finish_source(query, false, cancel).await,
+    };
+    let _ = sender.send_async(result.map(|()| None)).await;
+}
+
+/// Waits for a query whose stream ended, failing the transfer unless the whole result was read.
+async fn finish_source(
+    mut query: SourceQuery,
+    completed: bool,
+    cancel: &ImportControl,
+) -> Result<()> {
     // A driver may fail without a StreamEvent::Error; that must not look like a normal end
-    match query_task.await {
+    match (&mut query.0).await {
         Ok(Err(error)) => return Err(error.context("Source query failed")),
         Err(join_err) if !join_err.is_cancelled() => {
             return Err(anyhow!("Source query task failed: {join_err}"));
@@ -302,7 +387,6 @@ async fn read_source(
     if !completed && !*cancel.cancel.borrow() {
         return Err(anyhow!("Query stream closed before completion"));
     }
-    let _ = sender.send_async(Ok(None)).await;
     Ok(())
 }
 
@@ -327,13 +411,10 @@ async fn run_transfer(
         }
     };
     let (sender, records) = flume::bounded(1);
+    let (writer_done_tx, writer_done) = tokio::sync::oneshot::channel();
     let cancel = control.clone();
-    let reader = crate::get_runtime().spawn(async move {
-        // A source failure travels down the channel so it becomes the transfer's main error
-        // instead of the receiver seeing the channel close
-        if let Err(error) = read_source(source_driver, source_sql, &cancel, &sender).await {
-            let _ = sender.send_async(Err(error)).await;
-        }
+    let mut reader = crate::get_runtime().spawn(async move {
+        read_source(source_driver, source_sql, &cancel, &sender, writer_done).await;
     });
 
     if let Err(error) = import(
@@ -348,13 +429,15 @@ async fn run_transfer(
         outcome.error = Some(error);
     }
     drop(records);
+    // Whatever ended the write, the rest of the source is not needed
+    drop(writer_done_tx);
     control.progress.send_replace(outcome.progress);
     outcome.cancelled = *control.cancel.borrow();
     outcome.cleanup_error = match tokio::time::timeout(CLEANUP_TIMEOUT, session.0.finish()).await {
         Ok(result) => result.err(),
         Err(_) => Some(anyhow!("Transfer session cleanup timed out")),
     };
-    let reader_error = match tokio::time::timeout(CLEANUP_TIMEOUT, reader).await {
+    let reader_error = match tokio::time::timeout(CLEANUP_TIMEOUT, &mut reader).await {
         Ok(Ok(())) => None,
         // A panicked reader drops the channel, so the receiver's "closed channel" is only a
         // symptom; the panic is the real cause
@@ -363,7 +446,11 @@ async fn run_transfer(
             None
         }
         Ok(Err(join_err)) => Some(anyhow!("Source reader task failed: {join_err}")),
-        Err(_) => Some(anyhow!("Source reader cleanup timed out")),
+        Err(_) => {
+            // Dropping the reader's future also stops its source query
+            reader.abort();
+            Some(anyhow!("Source reader cleanup timed out"))
+        }
     };
     if outcome.cleanup_error.is_none() {
         outcome.cleanup_error = reader_error;
@@ -808,6 +895,480 @@ mod tests {
                 "{error:#}"
             );
             assert_eq!(outcome.progress.committed, 0);
+        });
+    }
+
+    /// A source that streams `rows` copies of `value`, optionally reports a stream error, and
+    /// then never finishes on its own; `released` turns true once its query future is dropped
+    struct StallingSource {
+        rows: usize,
+        value: &'static str,
+        error: Option<&'static str>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct Released(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl StallingSource {
+        fn new(rows: usize, value: &'static str, error: Option<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                rows,
+                value,
+                error,
+                released: Arc::default(),
+            })
+        }
+
+        fn released(&self) -> bool {
+            self.released.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseDriver for StallingSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(
+            &self,
+            _: &str,
+            tx: flume::Sender<crate::StreamEvent>,
+        ) -> Result<()> {
+            let _released = Released(self.released.clone());
+            let pager = Arc::new(mem_engine::QueryResultPager::new(vec![ColumnMeta::new(
+                "val",
+                DataType::Text,
+            )])?);
+            for _ in 0..self.rows {
+                pager.append_row([Some(self.value.as_bytes().to_vec())])?;
+            }
+            let total_rows = pager.total_rows();
+            tx.send_async(crate::StreamEvent::SchemaReady(pager))
+                .await?;
+            if total_rows > 0 {
+                tx.send_async(crate::StreamEvent::PageAppended { total_rows })
+                    .await?;
+            }
+            if let Some(error) = self.error {
+                tx.send_async(crate::StreamEvent::Error(error.into()))
+                    .await?;
+            }
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<crate::TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    fn text_column_settings() -> ImportSettings {
+        ImportSettings {
+            schema: "main".into(),
+            table: "items".into(),
+            expected_object_id: None,
+            csv: Default::default(),
+            mapping: Mapping::new(
+                1,
+                vec![ColumnMapping {
+                    source: 0,
+                    target: ColumnMeta::new("val", DataType::Text),
+                    conversion: Conversion::Text,
+                }],
+            )
+            .unwrap(),
+            commit: CommitPolicy::Atomic,
+            skip_invalid_values: false,
+        }
+    }
+
+    #[test]
+    fn a_failed_write_stops_the_source_query_and_reports_the_write_error() {
+        // One batch fills and fails while the source still has rows left to send, and again
+        // when it has sent them all and is waiting on a query that has not finished
+        for rows in [3 * MAX_BATCH_ROWS, MAX_BATCH_ROWS] {
+            crate::get_runtime().block_on(async {
+                let dest = Arc::new(SqliteDriver::new_memory());
+                dest.execute_schema_ddl("CREATE TABLE items (val TEXT CHECK (val <> 'bad'))")
+                    .await
+                    .unwrap();
+                let source = StallingSource::new(rows, "bad", None);
+
+                let outcome = run_table_transfer(
+                    source.clone(),
+                    "SELECT val FROM items".into(),
+                    dest.clone(),
+                    text_column_settings(),
+                    Arc::default(),
+                )
+                .await;
+
+                let error = outcome.error.as_ref().expect("the write error");
+                assert!(format!("{error:#}").contains("CHECK"), "{error:#}");
+                assert!(outcome.cleanup_error.is_none(), "{rows}: {outcome:?}");
+                assert!(source.released(), "{rows}: the source query is stopped");
+                assert_eq!(outcome.progress.committed, 0);
+                let (_, written, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
+                assert_eq!(written, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn a_source_stream_error_stops_the_source_query_and_keeps_its_message() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let source = StallingSource::new(0, "", Some("source boom"));
+
+            let outcome = run_table_transfer(
+                source.clone(),
+                "SELECT val FROM items".into(),
+                dest,
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            let error = outcome.error.as_ref().expect("the source error");
+            assert_eq!(format!("{error:#}"), "source boom");
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
+            assert!(
+                source.released(),
+                "the source query task is not left running"
+            );
+        });
+    }
+
+    /// A source that sends its events with blocking sends inside poll, as `RowSink::finish` and
+    /// `report_error` do, so it stays blocked on a full event channel until the receiver is
+    /// dropped. With `broken`, its rows sit on spilled pages that cannot be read back.
+    struct BlockingSource {
+        rows: usize,
+        value: &'static str,
+        broken: bool,
+        events: usize,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl BlockingSource {
+        fn new(rows: usize, value: &'static str, broken: bool, events: usize) -> Arc<Self> {
+            Arc::new(Self {
+                rows,
+                value,
+                broken,
+                events,
+                released: Arc::default(),
+            })
+        }
+
+        fn released(&self) -> bool {
+            self.released.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseDriver for BlockingSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(
+            &self,
+            _: &str,
+            tx: flume::Sender<crate::StreamEvent>,
+        ) -> Result<()> {
+            let _released = Released(self.released.clone());
+            let mut pager =
+                mem_engine::QueryResultPager::new(vec![ColumnMeta::new("val", DataType::Text)])?;
+            if self.broken {
+                pager = pager.with_max_resident_pages(2);
+            }
+            for row in 0..self.rows {
+                let value = if self.broken {
+                    format!("{row:06}-{}", "x".repeat(1024))
+                } else {
+                    self.value.to_owned()
+                };
+                pager.append_row([Some(value.into_bytes())])?;
+            }
+            if self.broken {
+                pager.break_spill_file_for_test()?;
+            }
+            let total_rows = pager.total_rows();
+            // `block_in_place` keeps the other tasks of this worker running, as a driver
+            // blocked on one of the runtime's other workers would. A send fails only once the
+            // receiver is dropped; the driver then just ends.
+            let send = |event| tokio::task::block_in_place(|| tx.send(event)).is_ok();
+            if !send(crate::StreamEvent::SchemaReady(Arc::new(pager))) {
+                return Ok(());
+            }
+            for _ in 0..self.events {
+                if !send(crate::StreamEvent::PageAppended { total_rows }) {
+                    return Ok(());
+                }
+            }
+            send(crate::StreamEvent::Completed {
+                total_rows,
+                elapsed_ms: 0,
+            });
+            Ok(())
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<crate::TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    /// More events than the reader's event channel holds, so the source blocks on a send
+    const BLOCKING_EVENTS: usize = 100;
+
+    #[test]
+    fn a_failed_write_stops_a_source_blocked_on_a_full_event_channel() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT CHECK (val <> 'bad'))")
+                .await
+                .unwrap();
+            let source = BlockingSource::new(3 * MAX_BATCH_ROWS, "bad", false, BLOCKING_EVENTS);
+
+            let outcome = run_table_transfer(
+                source.clone(),
+                "SELECT val FROM items".into(),
+                dest.clone(),
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            let error = outcome.error.as_ref().expect("the write error");
+            assert!(format!("{error:#}").contains("CHECK"), "{error:#}");
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
+            assert!(source.released(), "the source query is stopped");
+            let (_, written, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
+            assert_eq!(written, 0);
+        });
+    }
+
+    #[test]
+    fn an_unreadable_source_page_is_the_error_even_when_the_source_is_blocked() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let source = BlockingSource::new(300, "", true, BLOCKING_EVENTS);
+
+            let outcome = run_table_transfer(
+                source.clone(),
+                "SELECT val FROM items".into(),
+                dest.clone(),
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            let error = outcome.error.as_ref().expect("the source error");
+            assert!(format!("{error:#}").contains("row 0"), "{error:#}");
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
+            assert!(source.released(), "the source query is stopped");
+            let (_, written, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
+            assert_eq!(written, 0);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_read_stops_a_source_blocked_on_a_full_event_channel() {
+        crate::get_runtime().block_on(async {
+            let source = BlockingSource::new(1, "x", false, BLOCKING_EVENTS);
+            let control = ImportControl::default();
+            control.cancel();
+            let (sender, _records) = flume::bounded(1);
+            let (_writer_done_tx, writer_done) = tokio::sync::oneshot::channel();
+
+            // Only a bound on the hang this test is about; a passing run returns at once
+            let read = tokio::time::timeout(
+                CLEANUP_TIMEOUT,
+                read_source(
+                    source.clone(),
+                    String::new(),
+                    &control,
+                    &sender,
+                    writer_done,
+                ),
+            )
+            .await;
+
+            assert!(read.is_ok(), "the cancelled reader returns");
+            assert!(source.released(), "the source query is stopped");
+        });
+    }
+
+    /// A source that sends its rows, then either Completed or an Error, and then never
+    /// finishes; `released` resolves once its query future is dropped
+    struct ParkedSource {
+        rows: usize,
+        error: Option<&'static str>,
+        released: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    struct ReleasedSignal(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for ReleasedSignal {
+        fn drop(&mut self) {
+            if let Some(signal) = self.0.take() {
+                let _ = signal.send(());
+            }
+        }
+    }
+
+    impl ParkedSource {
+        fn new(
+            rows: usize,
+            error: Option<&'static str>,
+        ) -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+            let (released, on_release) = tokio::sync::oneshot::channel();
+            let source = Arc::new(Self {
+                rows,
+                error,
+                released: std::sync::Mutex::new(Some(released)),
+            });
+            (source, on_release)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabaseDriver for ParkedSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(
+            &self,
+            _: &str,
+            tx: flume::Sender<crate::StreamEvent>,
+        ) -> Result<()> {
+            let _released = ReleasedSignal(self.released.lock().unwrap().take());
+            let pager = Arc::new(mem_engine::QueryResultPager::new(vec![ColumnMeta::new(
+                "val",
+                DataType::Text,
+            )])?);
+            for _ in 0..self.rows {
+                pager.append_row([Some(b"bad".to_vec())])?;
+            }
+            let total_rows = pager.total_rows();
+            tx.send_async(crate::StreamEvent::SchemaReady(pager))
+                .await?;
+            let last = match self.error {
+                Some(error) => crate::StreamEvent::Error(error.into()),
+                None => crate::StreamEvent::Completed {
+                    total_rows,
+                    elapsed_ms: 0,
+                },
+            };
+            tx.send_async(last).await?;
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<crate::TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_reader_stuck_after_cleanup_timeout_is_aborted_with_its_source_query() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT CHECK (val <> 'bad'))")
+                .await
+                .unwrap();
+            // The write fails after the reader has read Completed, so it waits on a query that
+            // never ends instead of watching the writer, and only the cleanup timeout ends it
+            let (source, on_release) = ParkedSource::new(MAX_BATCH_ROWS, None);
+
+            let outcome = run_table_transfer(
+                source,
+                "SELECT val FROM items".into(),
+                dest,
+                text_column_settings(),
+                Arc::default(),
+            )
+            .await;
+
+            let cleanup = outcome
+                .cleanup_error
+                .as_ref()
+                .expect("a reader cleanup error");
+            assert!(
+                format!("{cleanup:#}").contains("Source reader cleanup timed out"),
+                "{cleanup:#}"
+            );
+            // Only a bound on the leak this test is about; a passing run is released at once
+            let released = tokio::time::timeout(CLEANUP_TIMEOUT, on_release).await;
+            assert!(
+                matches!(released, Ok(Ok(()))),
+                "the timed-out reader's source query is dropped"
+            );
+        });
+    }
+
+    #[test]
+    fn a_source_error_stops_the_query_before_the_writer_takes_the_error() {
+        crate::get_runtime().block_on(async {
+            let (source, on_release) = ParkedSource::new(0, Some("source boom"));
+            let (sender, records) = flume::bounded(1);
+            // A full record channel holds the reader on its error send, as a busy writer does
+            sender.send(Ok(None)).unwrap();
+            let (_writer_done_tx, writer_done) = tokio::sync::oneshot::channel();
+            let reader = tokio::spawn(async move {
+                let control = ImportControl::default();
+                read_source(source, String::new(), &control, &sender, writer_done).await;
+            });
+
+            // Only a bound on the wait this test is about; a passing run is released at once
+            let released = tokio::time::timeout(CLEANUP_TIMEOUT, on_release).await;
+            assert!(
+                matches!(released, Ok(Ok(()))),
+                "the source query stops while the writer is busy"
+            );
+            assert!(matches!(records.recv_async().await, Ok(Ok(None))));
+            let error = records
+                .recv_async()
+                .await
+                .unwrap()
+                .err()
+                .expect("the source error");
+            assert_eq!(format!("{error:#}"), "source boom");
+            reader.await.unwrap();
         });
     }
 
