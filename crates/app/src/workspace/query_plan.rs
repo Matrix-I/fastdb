@@ -57,8 +57,12 @@ fn plan_keyword(mut sql: &str, kind: DbDriverKind) -> String {
                 return String::new();
             };
             sql = &sql[end..];
-        } else if let Some(comment) = sql.strip_prefix("/*") {
-            sql = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else if sql.starts_with("/*") {
+            // Nesting follows the server; where it is unknown no keyword is read.
+            let Ok(end) = sql_intel::vendor_script::block_comment_end(sql, 0, dialect) else {
+                return String::new();
+            };
+            sql = &sql[end..];
         } else {
             return sql
                 .split(|ch: char| !ch.is_ascii_alphabetic())
@@ -375,6 +379,19 @@ mod tests {
             super::plan_keyword("-- c\u{b}SELECT 1", DbDriverKind::SqlServer),
             ""
         );
+    }
+
+    #[test]
+    fn plan_keyword_nests_block_comments_where_the_server_does() {
+        // SQL Server nests block comments: the statement is DROP, not SELECT.
+        let hidden = "/* a /* b */ SELECT 1 */ DROP TABLE t";
+        assert!(plan_statement(DbDriverKind::SqlServer, hidden, false).is_err());
+        let select = "/* a /* b */ DROP TABLE t */ SELECT 1";
+        assert!(plan_statement(DbDriverKind::SqlServer, select, false).is_ok());
+        // Nesting is not established elsewhere: no keyword rather than a guess.
+        for kind in [DbDriverKind::MySql, DbDriverKind::Sqlite] {
+            assert_eq!(super::plan_keyword("/* a /* b */ SELECT 1", kind), "");
+        }
     }
 
     #[test]
