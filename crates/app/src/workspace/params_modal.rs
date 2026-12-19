@@ -7,8 +7,8 @@
 use super::script_tools::tool;
 use super::*;
 use sql_intel::{
-    AtSignMode, ParamBinding, ParamType, distinct_parameter_names, extract_parameters_with_at_sign,
-    substitute_parameters_with_at_sign,
+    AtSignMode, ParamBinding, ParamDialect, ParamType, ScannerStyle, StringEscapes,
+    distinct_parameter_names, extract_parameters_with_dialect, substitute_parameters_with_dialect,
 };
 
 const OMITTED_STATEMENT: &str = "-- statement with bound values omitted";
@@ -67,12 +67,34 @@ pub(super) fn collect_bound_values(bindings: &[ParamInputState]) -> Vec<String> 
     values
 }
 
-pub(super) fn at_sign_mode(provider: DbDriverKind) -> AtSignMode {
-    match provider {
+pub(super) fn param_dialect(provider: DbDriverKind) -> ParamDialect {
+    let at_sign = match provider {
         DbDriverKind::MySql | DbDriverKind::MariaDb | DbDriverKind::SqlServer => {
             AtSignMode::ServerVariable
         }
         _ => AtSignMode::BindParameter,
+    };
+    // MySQL's default; a session with NO_BACKSLASH_ESCAPES or ANSI_QUOTES is not detected.
+    let string_escapes = match provider {
+        DbDriverKind::MySql | DbDriverKind::MariaDb => StringEscapes::Backslash,
+        DbDriverKind::Postgres => StringEscapes::PostgresEscapeStrings,
+        DbDriverKind::SqlServer
+        | DbDriverKind::Oracle
+        | DbDriverKind::Db2
+        | DbDriverKind::Sqlite => StringEscapes::Standard,
+    };
+    let scanner = match provider {
+        DbDriverKind::MySql | DbDriverKind::MariaDb => ScannerStyle::MySql,
+        DbDriverKind::Postgres => ScannerStyle::Postgres,
+        DbDriverKind::SqlServer => ScannerStyle::SqlServer,
+        DbDriverKind::Sqlite => ScannerStyle::Sqlite,
+        DbDriverKind::Oracle => ScannerStyle::Oracle,
+        DbDriverKind::Db2 => ScannerStyle::Standard,
+    };
+    ParamDialect {
+        at_sign,
+        string_escapes,
+        scanner,
     }
 }
 
@@ -87,7 +109,7 @@ pub struct ParamInputState {
 }
 
 pub struct ParameterBindingModal {
-    at_sign_mode: AtSignMode,
+    dialect: ParamDialect,
     pub tab_id: u64,
     pub original_sql: String,
     pub is_explain: bool,
@@ -108,8 +130,8 @@ impl ParameterBindingModal {
         saved_params: &std::collections::HashMap<String, (ParamType, String)>,
         provider: DbDriverKind,
     ) -> Self {
-        let at_sign_mode = at_sign_mode(provider);
-        let params = extract_parameters_with_at_sign(&sql, at_sign_mode);
+        let dialect = param_dialect(provider);
+        let params = extract_parameters_with_dialect(&sql, dialect);
         let names = distinct_parameter_names(&params);
 
         let mut bindings = Vec::new();
@@ -131,7 +153,7 @@ impl ParameterBindingModal {
         }
 
         let mut modal = Self {
-            at_sign_mode,
+            dialect,
             tab_id,
             original_sql: sql,
             is_explain,
@@ -158,11 +180,8 @@ impl ParameterBindingModal {
             })
             .collect();
 
-        match substitute_parameters_with_at_sign(
-            &self.original_sql,
-            &param_bindings,
-            self.at_sign_mode,
-        ) {
+        match substitute_parameters_with_dialect(&self.original_sql, &param_bindings, self.dialect)
+        {
             Ok(sql) => {
                 self.preview_sql = sql;
                 self.error_message = None;
@@ -810,6 +829,55 @@ mod tests {
             }
             owner.close();
         });
+    }
+
+    #[test]
+    fn only_mysql_family_providers_read_backslash_escapes_in_string_literals() {
+        let sql = r"SELECT 'it\'s :x', :y";
+        let names = |provider| {
+            ParameterBindingModal::new(1, sql.into(), false, false, &HashMap::new(), provider)
+                .bindings
+                .into_iter()
+                .map(|binding| binding.name)
+                .collect::<Vec<_>>()
+        };
+        for provider in [db_wire::DbDriverKind::MySql, db_wire::DbDriverKind::MariaDb] {
+            assert_eq!(names(provider), vec![":y"]);
+        }
+        for provider in [
+            db_wire::DbDriverKind::Postgres,
+            db_wire::DbDriverKind::Sqlite,
+            db_wire::DbDriverKind::SqlServer,
+        ] {
+            // The backslash is literal, so the literal ends at `\'` and `:x` is a parameter.
+            assert_eq!(names(provider), vec![":x"]);
+        }
+    }
+
+    #[test]
+    fn modal_preview_writes_backslashes_with_each_providers_literal_rule() {
+        use db_wire::DbDriverKind::*;
+        for (provider, expected) in [
+            (MySql, r"SELECT 'C:\\dir O''Connor'"),
+            (MariaDb, r"SELECT 'C:\\dir O''Connor'"),
+            (Postgres, r"SELECT E'C:\\dir O''Connor'"),
+            (Sqlite, r"SELECT 'C:\dir O''Connor'"),
+            (SqlServer, r"SELECT 'C:\dir O''Connor'"),
+            (Oracle, r"SELECT 'C:\dir O''Connor'"),
+            (Db2, r"SELECT 'C:\dir O''Connor'"),
+        ] {
+            let mut modal = ParameterBindingModal::new(
+                1,
+                "SELECT :p".into(),
+                false,
+                false,
+                &HashMap::new(),
+                provider,
+            );
+            modal.bindings[0].value_text = r"C:\dir O'Connor".into();
+            modal.update_preview();
+            assert_eq!(modal.preview_sql, expected, "{provider:?}");
+        }
     }
 
     #[test]

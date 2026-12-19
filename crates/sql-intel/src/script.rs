@@ -19,14 +19,17 @@ struct Token<'a> {
 fn tokens(sql: &str) -> Result<Vec<Token<'_>>, String> {
     tokens_policy(sql, false)
 }
-fn tokens_policy(sql: &str, escaped_e_strings: bool) -> Result<Vec<Token<'_>>, String> {
-    scan_tokens(sql, escaped_e_strings, false)
+/// `postgres` reads `E''` strings and ends `--` comments at `\r` as well as `\n`, as the
+/// PostgreSQL server does (scan.l: `non_newline [^\n\r]`).
+fn tokens_policy(sql: &str, postgres: bool) -> Result<Vec<Token<'_>>, String> {
+    scan_tokens(sql, postgres, false, postgres)
 }
 
 fn scan_tokens(
     sql: &str,
     escaped_e_strings: bool,
     boundaries_only: bool,
+    cr_ends_line_comment: bool,
 ) -> Result<Vec<Token<'_>>, String> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
@@ -43,7 +46,7 @@ fn scan_tokens(
         }
         if b[i..].starts_with(b"--") {
             kind = Kind::Comment;
-            while i < b.len() && b[i] != b'\n' {
+            while i < b.len() && b[i] != b'\n' && !(cr_ends_line_comment && b[i] == b'\r') {
                 i += 1;
             }
         } else if b[i..].starts_with(b"/*") {
@@ -151,7 +154,7 @@ fn scan_tokens(
 pub(crate) fn execute_statement_ranges(sql: &str) -> Vec<(usize, usize)> {
     // Boundary mode retains incomplete tokens instead of returning syntax errors.
     let scanned =
-        scan_tokens(sql, true, true).expect("boundary-only scanning accepts incomplete SQL");
+        scan_tokens(sql, true, true, false).expect("boundary-only scanning accepts incomplete SQL");
     let significant: Vec<_> = scanned
         .into_iter()
         .filter(|token| token.kind != Kind::Comment)
@@ -332,12 +335,15 @@ fn continues_execute_statement(previous: &str, word: &str) -> bool {
     ) || (word == "UPDATE" && previous == "KEY")
 }
 
-fn dollar_tag(sql: &str) -> Option<&str> {
-    let end = sql[1..].find('$')? + 1;
+/// PostgreSQL's dollar-quote opener at the start of `sql`:
+/// `\$([A-Za-z\x80-\xFF_][A-Za-z\x80-\xFF_0-9]*)?\$`. Shared with the bind-parameter scanner so
+/// both read the same literals. The caller checks that `$` does not continue an identifier.
+pub(crate) fn dollar_tag(sql: &str) -> Option<&str> {
+    let end = sql.get(1..)?.find('$')? + 1;
     let tag = &sql[1..end];
+    let tag_char = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
     (tag.is_empty()
-        || (tag.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
+        || (tag.starts_with(tag_char) && tag.chars().all(|c| tag_char(c) || c.is_ascii_digit())))
     .then_some(&sql[..=end])
 }
 
@@ -501,7 +507,7 @@ pub struct FilterClauses {
     pub fetch: bool,
 }
 pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
-    let scanned = tokens_policy(sql, true).ok()?;
+    let scanned = scan_tokens(sql, true, false, false).ok()?;
     let mut clauses = FilterClauses::default();
     let mut depth = 0;
     let mut previous = String::new();
@@ -535,8 +541,9 @@ pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
     Some(clauses)
 }
 
-/// `postgres` marks the PostgreSQL session paths: they allow transaction control and
-/// read `E''` strings, whose backslash escapes do not depend on session settings
+/// `postgres` marks the PostgreSQL session paths: they allow transaction control,
+/// read `E''` strings, whose backslash escapes do not depend on session settings, and end
+/// `--` comments at `\r`
 fn split_script_policy(sql: &str, postgres: bool) -> Result<Vec<String>, String> {
     let tokens = tokens_policy(sql, postgres)?;
     let mut start = 0;
@@ -702,6 +709,16 @@ mod tests {
         assert!(split_script("create trigger t begin select 1; end;").is_err());
     }
     #[test]
+    fn dollar_tags_follow_postgres_identifier_rules() {
+        assert_eq!(
+            split_script("SELECT $é$a;b$é$; SELECT 1;").unwrap(),
+            vec!["SELECT $é$a;b$é$;", "SELECT 1;"]
+        );
+        // A tag cannot start with a digit, so `$1$` quotes nothing.
+        assert_eq!(split_script("SELECT $1$; SELECT 2;").unwrap().len(), 2);
+    }
+
+    #[test]
     fn formatting_keeps_all_tokens_and_is_idempotent() {
         let sql = "select  a::int, 'hello  world' from t -- keep this\nwhere a>=1 and name=E'hello' order by a; select 2;";
         let formatted = format_sql(sql).unwrap();
@@ -790,6 +807,26 @@ mod persistent_tests {
         );
         assert_eq!(session_transaction_transition("SELECT 'BEGIN'"), None);
         assert!(split_session_script("SELECT ';'; SELECT $$BEGIN; END$$").is_ok());
+    }
+
+    #[test]
+    fn postgres_scripts_end_line_comments_at_a_carriage_return() {
+        assert_eq!(
+            split_session_script("SELECT 1 -- c\r; SELECT 2").unwrap(),
+            vec!["SELECT 1 -- c\r;".to_string(), "SELECT 2".to_string()]
+        );
+        assert_eq!(
+            split_script_with_transactions("SELECT 1 -- c\r; SELECT 2")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            split_session_script("SELECT 1 -- c\r'\n; SELECT 2 '").unwrap(),
+            vec!["SELECT 1 -- c\r'\n; SELECT 2 '".to_string()]
+        );
+        // Provider-neutral paths keep ending `--` comments at `\n` only.
+        assert_eq!(split_script("SELECT 1 -- c\r; SELECT 2").unwrap().len(), 1);
     }
 }
 
