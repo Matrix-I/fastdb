@@ -14,7 +14,9 @@ pub(super) fn split_selected_for_provider(
     sql_intel::vendor_script::split_selection(sql, script_dialect(provider))
 }
 
-pub(super) fn script_dialect(provider: db_wire::DbDriverKind) -> sql_intel::vendor_script::ScriptDialect {
+pub(super) fn script_dialect(
+    provider: db_wire::DbDriverKind,
+) -> sql_intel::vendor_script::ScriptDialect {
     use db_wire::DbDriverKind::*;
     use sql_intel::vendor_script::ScriptDialect;
     match provider {

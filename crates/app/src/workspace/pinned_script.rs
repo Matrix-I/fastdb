@@ -291,7 +291,10 @@ impl Workspace {
             ScriptEvent::Stream(event) => {
                 if matches!(event, StreamEvent::Completed { .. })
                     && let Some(sql) = &tab.current_result.script_sql
-                    && let Some(state) = sql_intel::session_transaction_transition(sql)
+                    && let Some(state) = sql_intel::session_transaction_transition(
+                        sql,
+                        provider == DbDriverKind::Postgres,
+                    )
                 {
                     tab.transaction_state = state.into();
                 }

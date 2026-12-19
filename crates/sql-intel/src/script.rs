@@ -486,9 +486,11 @@ pub fn split_session_script(sql: &str) -> Result<Vec<String>, String> {
     Ok(statements)
 }
 
-/// State changes apply only after PostgreSQL acknowledges successful execution.
-pub fn session_transaction_transition(sql: &str) -> Option<&'static str> {
-    let scanned = tokens(sql).ok()?;
+/// State changes apply only after the server acknowledges successful execution. `postgres`
+/// lexes as the PostgreSQL server does (`-- c\rBEGIN` begins a transaction); other providers
+/// use the provider-neutral rules.
+pub fn session_transaction_transition(sql: &str, postgres: bool) -> Option<&'static str> {
+    let scanned = tokens_policy(sql, postgres).ok()?;
     let words: Vec<_> = scanned
         .iter()
         .filter(|t| t.kind != Kind::Comment)
@@ -810,10 +812,16 @@ mod persistent_tests {
             assert!(split_session_script(sql).is_err(), "{sql}");
         }
         assert_eq!(
-            session_transaction_transition("/* comment */ ROLLBACK TO s"),
+            session_transaction_transition("/* comment */ ROLLBACK TO s", true),
             Some("In transaction")
         );
-        assert_eq!(session_transaction_transition("SELECT 'BEGIN'"), None);
+        assert_eq!(session_transaction_transition("SELECT 'BEGIN'", true), None);
+        // PostgreSQL ends a `--` comment at a lone CR, so BEGIN is code there.
+        assert_eq!(
+            session_transaction_transition("-- c\rBEGIN", true),
+            Some("In transaction")
+        );
+        assert_eq!(session_transaction_transition("-- c\rBEGIN", false), None);
         assert!(split_session_script("SELECT ';'; SELECT $$BEGIN; END$$").is_ok());
     }
 

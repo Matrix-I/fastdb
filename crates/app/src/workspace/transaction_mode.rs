@@ -21,7 +21,7 @@ pub(super) fn script_control(
     let control = db_wire::script::ScriptControl::with_timeout(timeout);
     if manual && provider == DbDriverKind::Sqlite {
         control.with_native_manual_transactions(|sql| {
-            sql_intel::session_transaction_transition(sql).is_none()
+            sql_intel::session_transaction_transition(sql, false).is_none()
         })
     } else {
         control
@@ -47,7 +47,9 @@ pub(super) fn manual_statements(
         if sql.trim().is_empty() {
             continue;
         }
-        if let Some(transition) = sql_intel::session_transaction_transition(&sql) {
+        if let Some(transition) =
+            sql_intel::session_transaction_transition(&sql, provider == DbDriverKind::Postgres)
+        {
             state = Some(transition == "In transaction");
         } else {
             match state {
