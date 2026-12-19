@@ -98,13 +98,6 @@ fn filter_paging(filter: &str, provider: DbDriverKind) -> (bool, bool) {
         })
 }
 
-/// The filter after its leading comments, so a clause keyword behind them is still found. Where
-/// the provider's comment reading is unknown the whole filter is used, as before.
-pub(super) fn filter_code(filter: &str, provider: DbDriverKind) -> &str {
-    let dialect = super::sql_script::script_dialect(provider);
-    sql_intel::vendor_script::skip_leading_comments(filter, dialect).unwrap_or(filter)
-}
-
 /// The clause keyword the filter starts with, after its leading comments, as a whole word
 /// (`having_children` is a condition, not `HAVING`). Where the provider's comment reading is
 /// unknown the comments are not skipped, so the filter reads as a condition.

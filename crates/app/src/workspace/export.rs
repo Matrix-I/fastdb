@@ -61,10 +61,12 @@ pub(super) fn table_source_sql(
         },
     );
     let filter = filter.trim();
-    let upper = super::fetch_plan::filter_code(filter, provider).to_uppercase();
     if filter.is_empty() {
         format!("SELECT {list} FROM {target}")
-    } else if upper.starts_with("WHERE ") || upper.starts_with("ORDER BY ") {
+    } else if matches!(
+        super::fetch_plan::leading_clause(filter, provider),
+        Some("WHERE" | "ORDER BY")
+    ) {
         format!("SELECT {list} FROM {target} {filter}")
     } else {
         format!("SELECT {list} FROM {target} WHERE {filter}")
@@ -605,6 +607,23 @@ mod tests {
                 "/* c */ WHERE id > 1"
             ),
             "SELECT * FROM \"t\" /* c */ WHERE id > 1"
+        );
+    }
+
+    #[test]
+    fn table_sources_read_whole_clause_keywords() {
+        let pg = DbDriverKind::Postgres;
+        assert_eq!(
+            table_source_sql(pg, "t", None, "WHERE\nid > 1"),
+            "SELECT * FROM t WHERE\nid > 1"
+        );
+        assert_eq!(
+            table_source_sql(pg, "t", None, "ORDER\tBY id"),
+            "SELECT * FROM t ORDER\tBY id"
+        );
+        assert_eq!(
+            table_source_sql(pg, "t", None, "where_flag = 1"),
+            "SELECT * FROM t WHERE where_flag = 1"
         );
     }
 
