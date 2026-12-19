@@ -202,7 +202,16 @@ mod tests {
         pager.append_row([None::<&str>]).unwrap();
         pager.append_row([Some("")]).unwrap();
         let mut bytes = Vec::new();
-        export_to_sql_inserts("order", &pager, &mut bytes, 2).unwrap();
+        let sqlite = SqlDialect(DbDriverKind::Sqlite);
+        export_to_sql_inserts_for_target(
+            &sqlite.quote_ident("order"),
+            sqlite,
+            &pager,
+            &mut bytes,
+            2,
+            3,
+        )
+        .unwrap();
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch("CREATE TABLE \"order\" (\"select\" TEXT)")

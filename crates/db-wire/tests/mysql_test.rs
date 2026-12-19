@@ -194,6 +194,130 @@ fn value_edits_preserve_binary_and_text_across_backslash_modes() {
     });
 }
 
+/// Runs one statement on a pinned session; a driver failure or an error event is the error.
+async fn try_execute(
+    session: &dyn db_wire::script::ScriptSession,
+    sql: &str,
+) -> Result<Option<Arc<db_wire::QueryResultPager>>, String> {
+    let (tx, rx) = flume::unbounded();
+    let result = tokio::time::timeout(Duration::from_secs(15), session.execute_streaming(sql, tx))
+        .await
+        .expect("statement timed out");
+    let mut pager = None;
+    for event in rx.drain() {
+        match event {
+            StreamEvent::SchemaReady(ready) => pager = Some(ready),
+            StreamEvent::Error(error) => return Err(error),
+            _ => {}
+        }
+    }
+    result.map_err(|error| format!("{error:#}"))?;
+    Ok(pager)
+}
+
+#[test]
+fn bound_string_values_read_the_same_in_every_sql_mode() {
+    let Some(config) = test_config() else {
+        return;
+    };
+    // The MySQL/MariaDB parameter dialect of the app's prompt (params_modal::param_dialect).
+    let dialect = sql_intel::ParamDialect {
+        at_sign: sql_intel::AtSignMode::ServerVariable,
+        string_escapes: sql_intel::StringEscapes::Backslash,
+        scanner: sql_intel::ScannerStyle::MySql,
+    };
+    let bind = |template: &str, value: &str| {
+        let bindings = [sql_intel::ParamBinding {
+            name: ":p".into(),
+            param_type: sql_intel::ParamType::String,
+            value: value.into(),
+        }];
+        let sql =
+            sql_intel::substitute_parameters_with_dialect(template, &bindings, dialect).unwrap();
+        // Run script splits the bound text first, so every value must pass the splitter too.
+        let mut statements =
+            sql_intel::vendor_script::split(&sql, sql_intel::vendor_script::ScriptDialect::MySql)
+                .unwrap();
+        assert_eq!(statements.len(), 1, "{sql:?}");
+        statements.remove(0)
+    };
+    let values = [
+        r"C:\dir",
+        r"a\'b",
+        r"ends\",
+        "nul\0byte",
+        r"名前 \ é",
+        "O'Connor \"quoted\" || x",
+    ];
+    db_wire::get_runtime().block_on(async {
+        let driver = MySqlDriver::new(config);
+        // Pool checkout resets session state; keep the mode on one pinned session.
+        let session = driver.open_script_session().await.unwrap();
+        let session = session.as_ref();
+        for mode in [
+            "",
+            "NO_BACKSLASH_ESCAPES",
+            "ANSI_QUOTES",
+            "PIPES_AS_CONCAT",
+            "NO_BACKSLASH_ESCAPES,ANSI_QUOTES,PIPES_AS_CONCAT",
+        ] {
+            try_execute(session, &format!("SET SESSION sql_mode='{mode}'"))
+                .await
+                .unwrap();
+            for value in values {
+                let sql = bind("SELECT HEX(:p), :p, CHARSET(:p)", value);
+                let pager = try_execute(session, &sql).await.unwrap().unwrap();
+                let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+                assert_eq!(cell_text(&pager, 0, 0).as_deref(), Some(hex.as_str()), "{mode} {sql}");
+                assert_eq!(pager.get_cell(0, 1).unwrap(), value.as_bytes(), "{mode} {sql}");
+                assert_eq!(cell_text(&pager, 0, 2).as_deref(), Some("utf8mb4"), "{mode} {sql}");
+            }
+        }
+        try_execute(session, "SET SESSION sql_mode=DEFAULT").await.unwrap();
+
+        // A hex string value takes utf8mb4's default collation, a plain literal the connection's.
+        let pager = try_execute(
+            session,
+            "SELECT @@collation_connection, COLLATION(_utf8mb4 X'61')",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let connection = cell_text(&pager, 0, 0).unwrap();
+        let hex_default = cell_text(&pager, 0, 1).unwrap();
+        let literals = try_execute(session, &bind("SELECT :p = ''", r"a\b")).await;
+        if connection == hex_default {
+            assert_eq!(cell_text(&literals.unwrap().unwrap(), 0, 0).as_deref(), Some("0"));
+        } else {
+            let Err(error) = literals else {
+                panic!("comparing two literals of different collations succeeded");
+            };
+            assert!(error.contains("Illegal mix of collations"), "{error}");
+        }
+        // Against a column, the column's collation wins whatever the connection uses.
+        try_execute(
+            session,
+            "CREATE TEMPORARY TABLE bound_value_collation (v VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)",
+        )
+        .await
+        .unwrap();
+        try_execute(session, &bind("INSERT INTO bound_value_collation VALUES (:p)", r"a\b"))
+            .await
+            .unwrap();
+        let pager = try_execute(
+            session,
+            &bind("SELECT COUNT(*) FROM bound_value_collation WHERE v = :p", r"a\b"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cell_text(&pager, 0, 0).as_deref(), Some("1"));
+        try_execute(session, "DROP TEMPORARY TABLE bound_value_collation")
+            .await
+            .unwrap();
+    });
+}
+
 #[test]
 fn mysql_table_save_roundtrips_exact_binary() {
     let Some(config) = test_config() else {
@@ -535,5 +659,132 @@ fn mysql_read_only_constraints_preserve_native_order_actions_and_checks() {
         assert_eq!(find("named_fk", "UNIQUE").columns, ["c"]);
         assert!(find("named_fk", "CHECK").columns.is_empty());
         assert!(find("named_fk", "CHECK").definition.contains("CHECK"));
+    });
+}
+
+// Backslash text keys: copied/exported INSERTs, grid edits and Criteria filters write text
+// containing `\` as `(_utf8mb4 X'..')`, which must read the same in every sql_mode and compare
+// against key columns of any collation or character set.
+
+#[test]
+fn backslash_text_keys_round_trip_across_collations_and_backslash_modes() {
+    let Some(config) = test_config() else {
+        return;
+    };
+    async fn execute(
+        session: &dyn db_wire::script::ScriptSession,
+        sql: &str,
+    ) -> Option<Arc<db_wire::QueryResultPager>> {
+        let (tx, rx) = flume::unbounded();
+        tokio::time::timeout(Duration::from_secs(15), session.execute_streaming(sql, tx))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        rx.drain().find_map(|event| match event {
+            StreamEvent::SchemaReady(pager) => Some(pager),
+            _ => None,
+        })
+    }
+    const SELECT: &str =
+        "SELECT id, k_unicode, k_general, k_latin, note FROM backslash_keys ORDER BY id";
+    let dialect = db_wire::sql::SqlDialect(DbDriverKind::MySql);
+    let values = ["1", "C:\\", "a\\'b", "x\\é", "é\\"];
+    db_wire::get_runtime().block_on(async {
+        let driver = MySqlDriver::new(config);
+        // Pool checkout resets session state; keep mode and temporary table on one pinned session.
+        let session = driver.open_script_session().await.unwrap();
+        execute(
+            session.as_ref(),
+            "CREATE TEMPORARY TABLE backslash_keys (id INTEGER PRIMARY KEY, \
+             k_unicode VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci, \
+             k_general VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, \
+             k_latin VARCHAR(64) CHARACTER SET latin1, \
+             note VARCHAR(64) CHARACTER SET utf8mb4)",
+        )
+        .await;
+        for mode in ["", "NO_BACKSLASH_ESCAPES"] {
+            execute(session.as_ref(), &format!("SET SESSION sql_mode='{mode}'")).await;
+            execute(session.as_ref(), "DELETE FROM backslash_keys").await;
+
+            // The export (and Copy as SQL INSERT) text stores exactly the copied values.
+            let source = db_wire::QueryResultPager::new(
+                ["id", "k_unicode", "k_general", "k_latin", "note"]
+                    .into_iter()
+                    .map(|name| db_wire::ColumnMeta::new(name, db_wire::DataType::Text))
+                    .collect(),
+            )
+            .unwrap();
+            source.append_row(values.map(Some)).unwrap();
+            let mut insert = Vec::new();
+            db_wire::export::export_to_sql_inserts_for_target(
+                "backslash_keys",
+                dialect,
+                &source,
+                &mut insert,
+                1,
+                1,
+            )
+            .unwrap();
+            execute(session.as_ref(), std::str::from_utf8(&insert).unwrap()).await;
+            let stored = execute(session.as_ref(), SELECT).await.unwrap();
+            assert_eq!(stored.total_rows(), 1, "{mode}");
+            for (col, value) in values.iter().enumerate() {
+                assert_eq!(
+                    cell_text(&stored, 0, col).as_deref(),
+                    Some(*value),
+                    "{mode} {col}"
+                );
+            }
+
+            // Grid edits find the row by each key column, whatever its collation.
+            for key in 1..=3 {
+                let pager = execute(session.as_ref(), SELECT).await.unwrap();
+                let note = format!("updated by {key}");
+                let mut edits = db_wire::sql::RowChanges::default();
+                edits.changes.insert((0, 4), Some(note.clone()));
+                for statement in edits
+                    .plan_sql("backslash_keys", &pager, &[key], dialect)
+                    .unwrap()
+                {
+                    execute(session.as_ref(), &statement).await;
+                }
+                let stored = execute(session.as_ref(), SELECT).await.unwrap();
+                assert_eq!(cell_text(&stored, 0, 4), Some(note), "{mode} key {key}");
+            }
+
+            // Criteria filters match the row on each key column.
+            for (key, name) in [(1, "k_unicode"), (2, "k_general"), (3, "k_latin")] {
+                let filter = db_wire::filter::FilterSpec {
+                    criteria: vec![db_wire::filter::Criterion {
+                        column: name.into(),
+                        op: db_wire::filter::FilterOp::Equal,
+                        value: values[key].into(),
+                    }],
+                    ..Default::default()
+                };
+                let clause = filter
+                    .sql(DbDriverKind::MySql, &[name.to_string()])
+                    .unwrap();
+                let found = execute(
+                    session.as_ref(),
+                    &format!("SELECT id FROM backslash_keys {clause}"),
+                )
+                .await
+                .unwrap();
+                assert_eq!(found.total_rows(), 1, "{mode} {clause}");
+            }
+
+            let pager = execute(session.as_ref(), SELECT).await.unwrap();
+            let mut edits = db_wire::sql::RowChanges::default();
+            edits.deleted_rows.insert(0);
+            for statement in edits
+                .plan_sql("backslash_keys", &pager, &[3], dialect)
+                .unwrap()
+            {
+                execute(session.as_ref(), &statement).await;
+            }
+            let remaining = execute(session.as_ref(), SELECT).await.unwrap();
+            assert_eq!(remaining.total_rows(), 0, "{mode}");
+        }
     });
 }
