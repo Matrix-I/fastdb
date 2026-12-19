@@ -161,6 +161,11 @@ impl Workspace {
             }
         }
         self.input.is_fetch_size_focused = false;
+        if let Some(error) = self.table_filter_refusal(index) {
+            self.tabs[index].current_result.last_error = Some(error.into());
+            cx.notify();
+            return;
+        }
         let (sql, paged) = self.build_fetch_query(index, 0);
         self.start_query(index, sql, paged, false, cx);
     }
@@ -246,6 +251,14 @@ impl Workspace {
             return;
         }
         let offset = tab.loaded_rows();
+        if let Some(error) = self.table_filter_refusal(self.active_tab) {
+            let result = &mut self.tabs[self.active_tab].current_result;
+            // Auto fetch retries from render while scrolled to the bottom; wait for a scroll.
+            result.grid.auto_fetch_paused.set(true);
+            result.last_error = Some(error.into());
+            cx.notify();
+            return;
+        }
         let (sql, paged) = self.build_fetch_query(self.active_tab, offset);
         self.start_query(self.active_tab, sql, paged, true, cx);
     }

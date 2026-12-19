@@ -25,7 +25,31 @@ fn tokens(sql: &str) -> Result<Vec<Token<'_>>, String> {
 /// backtick as an operator character and `[`/`]` as ordinary characters, as the PostgreSQL
 /// server does (scan.l: `non_newline [^\n\r]`, `op_chars`, `self`).
 fn tokens_policy(sql: &str, postgres: bool) -> Result<Vec<Token<'_>>, String> {
-    scan_tokens(sql, postgres, false, postgres, !postgres, None)
+    scan_tokens(sql, postgres, false, postgres, !postgres, None).map_err(|error| error.message)
+}
+
+/// Why `scan_tokens` stopped; `unterminated` marks input that ends inside a comment, literal
+/// or quoted identifier.
+#[derive(Debug)]
+struct ScanError {
+    message: String,
+    unterminated: bool,
+}
+
+impl From<&str> for ScanError {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.into(),
+            unterminated: false,
+        }
+    }
+}
+
+fn unterminated(message: &str) -> ScanError {
+    ScanError {
+        message: message.into(),
+        unterminated: true,
+    }
 }
 
 fn scan_tokens(
@@ -35,7 +59,7 @@ fn scan_tokens(
     cr_ends_line_comment: bool,
     vendor_identifier_quotes: bool,
     backslash_reading: Option<ScriptDialect>,
-) -> Result<Vec<Token<'_>>, String> {
+) -> Result<Vec<Token<'_>>, ScanError> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -70,7 +94,7 @@ fn scan_tokens(
                 }
             }
             if depth != 0 && !boundaries_only {
-                return Err("Unterminated SQL comment".into());
+                return Err(unterminated("Unterminated SQL comment"));
             }
         } else if matches!(b[i], b'\'' | b'"')
             || (vendor_identifier_quotes && matches!(b[i], b'`' | b'['))
@@ -88,7 +112,7 @@ fn scan_tokens(
                     if boundaries_only {
                         break;
                     }
-                    return Err("Unterminated SQL literal or identifier".into());
+                    return Err(unterminated("Unterminated SQL literal or identifier"));
                 }
                 if b[i] == b'\\' && matches!(quote, b'\'' | b'`' | b'"') {
                     if explicit_e {
@@ -97,7 +121,7 @@ fn scan_tokens(
                                 i = b.len();
                                 break;
                             }
-                            return Err("Unterminated E string escape".into());
+                            return Err(unterminated("Unterminated E string escape"));
                         }
                         i += 2;
                         continue;
@@ -109,7 +133,7 @@ fn scan_tokens(
                         continue;
                     }
                     if let Some(dialect) = backslash_reading {
-                        i += backslash_run(b, i, quote, dialect)?;
+                        i += backslash_run(b, i, quote, dialect).map_err(ScanError::from)?;
                         continue;
                     }
                     return Err("Script splitting/formatting does not support backslashes in string literals; execute the selected statement instead".into());
@@ -134,7 +158,7 @@ fn scan_tokens(
             } else if boundaries_only {
                 i = b.len();
             } else {
-                return Err("Unterminated dollar-quoted SQL literal".into());
+                return Err(unterminated("Unterminated dollar-quoted SQL literal"));
             }
         } else if b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] >= 128 {
             kind = Kind::Word;
@@ -169,7 +193,12 @@ fn scan_tokens(
 /// escape the next byte or not depending on a session setting: both readings end the literal
 /// at the same quote unless an odd run of backslashes stands right before a quote, which is
 /// refused. PostgreSQL identifiers and MySQL backtick identifiers never escape.
-fn backslash_run(b: &[u8], i: usize, quote: u8, dialect: ScriptDialect) -> Result<usize, String> {
+fn backslash_run(
+    b: &[u8],
+    i: usize,
+    quote: u8,
+    dialect: ScriptDialect,
+) -> Result<usize, &'static str> {
     use ScriptDialect::*;
     let run = b[i..].iter().take_while(|&&byte| byte == b'\\').count();
     let session_dependent = match dialect {
@@ -178,14 +207,14 @@ fn backslash_run(b: &[u8], i: usize, quote: u8, dialect: ScriptDialect) -> Resul
         SqlServer => {
             let rest = &b[i + 1..];
             if rest.starts_with(b"\n") || rest.starts_with(b"\r\n") {
-                return Err("A backslash before a line break continues a SQL Server string".into());
+                return Err("A backslash before a line break continues a SQL Server string");
             }
             false
         }
         Sqlite | Oracle | Db2 => false,
     };
     if session_dependent && run % 2 == 1 && b.get(i + run) == Some(&quote) {
-        return Err("A backslash before a quote depends on the session's escape setting".into());
+        return Err("A backslash before a quote depends on the session's escape setting");
     }
     Ok(if dialect == SqlServer { 1 } else { run })
 }
@@ -590,21 +619,54 @@ pub struct FilterClauses {
     pub offset: bool,
     pub fetch: bool,
 }
+/// How a table filter reads on `dialect`'s server.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FilterReading {
+    Read(FilterClauses),
+    /// The text ends inside a comment, literal or quoted identifier.
+    Unterminated,
+    /// The server's reading is not known.
+    Unknown,
+}
+
 /// Lexes as `dialect`'s server does and returns `None` where that reading is unknown, so a
 /// caller never trusts a clause it may have misplaced.
 pub fn filter_clauses(sql: &str, dialect: ScriptDialect) -> Option<FilterClauses> {
+    match read_filter(sql, dialect) {
+        FilterReading::Read(clauses) => Some(clauses),
+        FilterReading::Unterminated | FilterReading::Unknown => None,
+    }
+}
+
+/// `filter_clauses`, telling an unterminated filter apart from an unknown reading.
+pub fn read_filter(sql: &str, dialect: ScriptDialect) -> FilterReading {
     use ScriptDialect::*;
     if sql.contains('\0') {
-        return None;
+        return FilterReading::Unknown;
     }
-    let scanned = match dialect {
-        Postgres => scan_tokens(sql, true, false, true, false, Some(dialect)),
-        SqlServer => scan_tokens(sql, false, false, true, true, Some(dialect)),
-        _ => scan_tokens(sql, false, false, false, true, Some(dialect)),
-    }
-    .ok()?;
+    let scan = |boundaries_only| match dialect {
+        Postgres => scan_tokens(sql, true, boundaries_only, true, false, Some(dialect)),
+        SqlServer => scan_tokens(sql, false, boundaries_only, true, true, Some(dialect)),
+        _ => scan_tokens(sql, false, boundaries_only, false, true, Some(dialect)),
+    };
+    let scanned = match scan(false) {
+        Ok(scanned) => scanned,
+        // The scan reaches the end only when nothing before it was refused; the end is
+        // trusted only if every token up to it reads as the server reads it.
+        Err(error) if error.unterminated => {
+            let Ok(scanned) = scan(true) else {
+                return FilterReading::Unknown;
+            };
+            return if filter_lexing_unknown(sql, &scanned, dialect) {
+                FilterReading::Unknown
+            } else {
+                FilterReading::Unterminated
+            };
+        }
+        Err(_) => return FilterReading::Unknown,
+    };
     if filter_lexing_unknown(sql, &scanned, dialect) {
-        return None;
+        return FilterReading::Unknown;
     }
     let mut clauses = FilterClauses::default();
     let mut depth = 0;
@@ -636,7 +698,7 @@ pub fn filter_clauses(sql: &str, dialect: ScriptDialect) -> Option<FilterClauses
             previous.clear();
         }
     }
-    Some(clauses)
+    FilterReading::Read(clauses)
 }
 
 /// `postgres` marks the PostgreSQL session paths: they allow transaction control,
@@ -1025,6 +1087,33 @@ mod filter_clause_tests {
         // SQL Server nests block comments, so the whole text is one comment.
         let nested = clauses("WHERE x = 1 /* a /* b */ LIMIT 1 */", SqlServer).unwrap();
         assert!(!nested.limit);
+    }
+
+    #[test]
+    fn a_filter_ending_inside_a_comment_or_literal_is_unterminated() {
+        use super::{FilterReading::*, read_filter};
+        for dialect in [Postgres, MySql, Sqlite, SqlServer, Oracle, Db2] {
+            assert_eq!(
+                read_filter("x = 1 /* note", dialect),
+                Unterminated,
+                "{dialect:?}"
+            );
+            assert_eq!(
+                read_filter("x = 'abc", dialect),
+                Unterminated,
+                "{dialect:?}"
+            );
+            assert!(matches!(read_filter("x = 1 /* note */", dialect), Read(_)));
+        }
+        assert_eq!(read_filter("x = $t$ abc", Postgres), Unterminated);
+        assert_eq!(read_filter(r"x = E'abc\", Postgres), Unterminated);
+        // Nesting servers keep the comment open; elsewhere the first `*/` may close it.
+        assert_eq!(read_filter("x = 1 /* a /* b */", SqlServer), Unterminated);
+        assert_eq!(read_filter("x = 1 /* a /* b */", Sqlite), Unknown);
+        // The lexing before the open token is unknown, so its end is too.
+        assert_eq!(read_filter("x = q'[it's]'", Oracle), Unknown);
+        assert_eq!(read_filter("x = `a` + 'b", SqlServer), Unknown);
+        assert_eq!(read_filter("x = 'a\\\nb", SqlServer), Unknown);
     }
 
     #[test]

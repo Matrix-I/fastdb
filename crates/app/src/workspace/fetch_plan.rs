@@ -92,6 +92,25 @@ fn filter_paging(filter: &str, provider: DbDriverKind) -> (bool, bool) {
         })
 }
 
+/// Why a table tab's filter cannot be fetched, checked before its first and every next page.
+/// A filter ending inside a comment or literal would swallow the appended order and page
+/// suffix (SQLite ends an open block comment at the end of input), so every page would read
+/// the whole table.
+fn filter_refusal(filter: &str, provider: DbDriverKind) -> Option<&'static str> {
+    let dialect = super::sql_script::script_dialect(provider);
+    (sql_intel::read_filter(filter.trim(), dialect) == sql_intel::FilterReading::Unterminated)
+        .then_some("The filter ends inside an unterminated comment, string or quoted name; close it before running")
+}
+
+impl Workspace {
+    /// `filter_refusal` for a table tab; script tabs have no filter.
+    pub(super) fn table_filter_refusal(&self, tab_idx: usize) -> Option<&'static str> {
+        let tab = self.tabs.get(tab_idx)?;
+        tab.table_name.as_ref()?;
+        filter_refusal(&tab.filter_sql, self.tab_provider(tab_idx))
+    }
+}
+
 /// The suffixes start on a new line so a filter ending in a line comment cannot comment them out.
 fn filtered_select(target: &str, filter: &str, order_suffix: &str, limit_suffix: &str) -> String {
     let upper = filter.to_uppercase();
@@ -185,7 +204,7 @@ mod provider_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_paging, filtered_select};
+    use super::{filter_paging, filter_refusal, filtered_select};
     use db_wire::DbDriverKind::*;
 
     #[test]
@@ -202,6 +221,40 @@ mod tests {
         }
         assert_eq!(filter_paging("x = 1 LIMIT 5", Postgres), (false, true));
         assert_eq!(filter_paging("ORDER BY id", Postgres), (true, false));
+    }
+
+    #[test]
+    fn a_filter_ending_inside_a_comment_or_literal_is_refused() {
+        // SQLite ends an open block comment at the end of input, so the page suffix would be
+        // swallowed and every page would read the whole table.
+        use db_wire::{DatabaseDriver, SqliteDriver};
+        let sql = filtered_select("t", "id > 0 /* note", "", " LIMIT 1");
+        db_wire::get_runtime().block_on(async {
+            let driver = SqliteDriver::new_memory();
+            driver
+                .execute_query("CREATE TABLE t (id INTEGER)")
+                .await
+                .unwrap();
+            driver
+                .execute_query("INSERT INTO t VALUES (1), (2), (3)")
+                .await
+                .unwrap();
+            let (pager, _, _) = driver.execute_query(&sql).await.unwrap();
+            assert_eq!(pager.total_rows(), 3);
+        });
+        for provider in [Postgres, MySql, Sqlite, SqlServer, Oracle, Db2] {
+            for filter in ["id > 0 /* note", "name = 'abc"] {
+                assert!(
+                    filter_refusal(filter, provider).is_some(),
+                    "{provider:?} {filter}"
+                );
+            }
+            assert_eq!(filter_refusal("id > 0 /* note */", provider), None);
+            assert_eq!(filter_refusal("", provider), None);
+        }
+        // An unknown reading is left to the server.
+        assert_eq!(filter_refusal("x = q'[it's]'", Oracle), None);
+        assert_eq!(filter_refusal("x = 1 /* a /* b */", Sqlite), None);
     }
 
     #[test]
