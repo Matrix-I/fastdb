@@ -31,22 +31,19 @@ impl SqlDialect {
     pub fn literal(self, value: Option<&str>) -> String {
         match value {
             None => "NULL".into(),
-            Some(v) => {
-                let v = if matches!(self.0, DbDriverKind::MySql | DbDriverKind::MariaDb) {
-                    v.replace('\\', "\\\\")
-                } else {
-                    v.into()
-                };
-                format!(
-                    "{}'{}'",
-                    if self.0 == DbDriverKind::SqlServer {
-                        "N"
-                    } else {
-                        ""
-                    },
-                    v.replace('\'', "''")
-                )
+            // A backslash in a plain literal reads differently with MySQL's
+            // NO_BACKSLASH_ESCAPES or PostgreSQL's standard_conforming_strings, which the
+            // client cannot see; these forms read the same in every server mode.
+            Some(v)
+                if matches!(self.0, DbDriverKind::MySql | DbDriverKind::MariaDb)
+                    && v.contains(['\\', '\0']) =>
+            {
+                mysql_hex_literal(v)
             }
+            Some(v) if self.0 == DbDriverKind::Postgres && v.contains('\\') => {
+                postgres_escape_literal(v)
+            }
+            Some(v) => quoted_literal(self.0, v),
         }
     }
     pub fn default_insert(self, target: &str) -> anyhow::Result<String> {
@@ -62,6 +59,69 @@ impl SqlDialect {
     }
 }
 
+/// A MySQL/MariaDB text value as a UTF-8 hex string, which does not depend on
+/// NO_BACKSLASH_ESCAPES or the connection encoding. The `_utf8mb4` introducer makes it a
+/// coercible character string (MySQL "Character Set Introducers", "Collation Coercibility in
+/// Expressions"), so a compared column's collation wins instead of raising "Illegal mix of
+/// collations" as `CONVERT(.. USING utf8mb4)` does against a column with another utf8mb4
+/// collation. The parentheses keep a neighbouring identifier character from joining the
+/// introducer.
+pub(crate) fn mysql_hex_literal(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut literal = String::with_capacity(value.len() * 2 + 14);
+    literal.push_str("(_utf8mb4 X'");
+    for byte in value.as_bytes() {
+        literal.push(char::from(HEX[(byte >> 4) as usize]));
+        literal.push(char::from(HEX[(byte & 15) as usize]));
+    }
+    literal.push_str("')");
+    literal
+}
+/// A PostgreSQL `E'...'` literal, read the same with or without standard_conforming_strings.
+pub(crate) fn postgres_escape_literal(value: &str) -> String {
+    format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+/// A `'...'` literal with `'` doubled (`N'...'` on SQL Server).
+pub(crate) fn quoted_literal(kind: DbDriverKind, value: &str) -> String {
+    let quote = |part: &str| {
+        format!(
+            "{}'{}'",
+            if kind == DbDriverKind::SqlServer {
+                "N"
+            } else {
+                ""
+            },
+            part.replace('\'', "''")
+        )
+    };
+    if kind != DbDriverKind::SqlServer {
+        return quote(value);
+    }
+    // SQL Server drops a backslash followed by LF or CRLF inside a string constant (Microsoft
+    // docs, "Backslash (Line Continuation) (Transact-SQL)"), so the literal is closed after such
+    // a backslash and the parts are concatenated. The first part is cast to NVARCHAR(MAX) so
+    // the concatenation is not truncated at 8000 bytes.
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, _) in value.match_indices('\\') {
+        let rest = &value[index + 1..];
+        if rest.starts_with('\n') || rest.starts_with("\r\n") {
+            parts.push(&value[start..=index]);
+            start = index + 1;
+        }
+    }
+    if parts.is_empty() {
+        return quote(value);
+    }
+    parts.push(&value[start..]);
+    let mut literal = format!("(CAST({} AS NVARCHAR(MAX))", quote(parts[0]));
+    for part in &parts[1..] {
+        literal.push_str(" + ");
+        literal.push_str(&quote(part));
+    }
+    literal.push(')');
+    literal
+}
 pub fn quote_ident(kind: DbDriverKind, name: &str) -> String {
     SqlDialect(kind).quote_ident(name)
 }
@@ -435,9 +495,9 @@ mod tests {
                 .plan_sql("`users`", &pager, &[], SqlDialect(DbDriverKind::MySql))
                 .unwrap(),
             [
-                "INSERT INTO `users` (`username`) VALUES (CONVERT(X'6e65775c75736572' USING utf8mb4));",
+                "INSERT INTO `users` (`username`) VALUES ((_utf8mb4 X'6E65775C75736572'));",
                 "INSERT INTO `users` () VALUES ();",
-                "DELETE FROM `users` WHERE `id` = CONVERT(X'3433' USING utf8mb4) AND `username` IS NULL;",
+                "DELETE FROM `users` WHERE `id` = (_utf8mb4 X'3433') AND `username` IS NULL;",
             ]
         );
     }
@@ -460,7 +520,7 @@ mod tests {
                 _ => assert_eq!(quoted, "\"a`\"\"]b\""),
             }
             assert_eq!(d.literal(None), "NULL");
-            assert!(d.literal(Some("it's\\text")).contains("it''s"));
+            assert!(d.literal(Some("it's text")).contains("it''s"));
             assert_eq!(
                 d.default_insert("t").is_err(),
                 matches!(kind, DbDriverKind::Oracle | DbDriverKind::Db2)
@@ -495,6 +555,54 @@ mod tests {
             SqlDialect(DbDriverKind::SqlServer).literal(Some("Tiếng Việt")),
             "N'Tiếng Việt'"
         );
+    }
+    #[test]
+    fn backslash_literals_read_the_same_in_every_server_mode() {
+        let literal = |kind, value| SqlDialect(kind).literal(Some(value));
+        for kind in [DbDriverKind::MySql, DbDriverKind::MariaDb] {
+            assert_eq!(literal(kind, "C:\\"), "(_utf8mb4 X'433A5C')");
+            assert_eq!(
+                literal(kind, "it's\\text"),
+                "(_utf8mb4 X'697427735C74657874')"
+            );
+            assert_eq!(literal(kind, "nul\0"), "(_utf8mb4 X'6E756C00')");
+            assert_eq!(literal(kind, "it's é"), "'it''s é'");
+        }
+        assert_eq!(
+            literal(DbDriverKind::Postgres, "it's\\text"),
+            "E'it''s\\\\text'"
+        );
+        assert_eq!(literal(DbDriverKind::Postgres, "it's"), "'it''s'");
+        for kind in [
+            DbDriverKind::Sqlite,
+            DbDriverKind::Oracle,
+            DbDriverKind::Db2,
+        ] {
+            assert_eq!(literal(kind, "it's\\text"), "'it''s\\text'");
+        }
+        assert_eq!(
+            literal(DbDriverKind::SqlServer, "it's\\text"),
+            "N'it''s\\text'"
+        );
+        // SQL Server drops a backslash followed by LF or CRLF (Microsoft docs, "Backslash
+        // (Line Continuation)"); a lone CR does not continue the literal.
+        for (value, expected) in [
+            (
+                "C:\\\r\nD:\\",
+                "(CAST(N'C:\\' AS NVARCHAR(MAX)) + N'\r\nD:\\')",
+            ),
+            (
+                "a\\\nb\\\nc",
+                "(CAST(N'a\\' AS NVARCHAR(MAX)) + N'\nb\\' + N'\nc')",
+            ),
+            ("it's\\\rx", "N'it''s\\\rx'"),
+        ] {
+            assert_eq!(
+                literal(DbDriverKind::SqlServer, value),
+                expected,
+                "{value:?}"
+            );
+        }
     }
     #[test]
     fn invalid_cell_indexes_do_not_generate_a_write() {
