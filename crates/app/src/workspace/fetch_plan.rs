@@ -33,14 +33,15 @@ impl Workspace {
 
         let target = SqlDialect(self.tab_provider(tab_idx)).qualified_table(schema, table);
 
-        let filter = tab.filter_sql.trim();
+        let (filter, ordering) = tab.table_fetch_source(offset);
+        let filter = filter.trim();
         let (has_order, has_limit) = filter_paging(filter, self.tab_provider(tab_idx));
         // A filter that orders or limits its rows itself already ends the statement,
         // so the header ordering cannot be appended after it
         let order_suffix = if has_order || has_limit {
             String::new()
         } else {
-            let mut keys = tab.current_result.grid.ordering.clone();
+            let mut keys = ordering.to_vec();
             if !keys.is_empty()
                 && let Some(columns) = self
                     .tab_session(tab_idx)
@@ -125,7 +126,8 @@ pub(super) fn leading_clause(filter: &str, provider: DbDriverKind) -> Option<&'s
     }
 }
 
-/// Why a table tab's filter cannot be fetched, checked before its first and every next page.
+/// Why a table tab's filter cannot be fetched, checked before its first page; next pages read
+/// the filter that passed this check (`TabState::table_fetch_source`).
 /// A filter ending inside a comment or literal would swallow the appended order and page
 /// suffix (SQLite ends an open block comment at the end of input), so every page would read
 /// the whole table.
