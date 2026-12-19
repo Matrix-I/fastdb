@@ -28,6 +28,11 @@ pub(super) fn script_control(
     }
 }
 
+/// The tab's transaction state after `sql` runs, read with the provider's own lexing.
+pub(super) fn transaction_transition(provider: DbDriverKind, sql: &str) -> Option<&'static str> {
+    sql_intel::session_transaction_transition(sql, provider == DbDriverKind::Postgres)
+}
+
 pub(super) fn manual_statements(
     provider: DbDriverKind,
     manual: bool,
@@ -47,9 +52,7 @@ pub(super) fn manual_statements(
         if sql.trim().is_empty() {
             continue;
         }
-        if let Some(transition) =
-            sql_intel::session_transaction_transition(&sql, provider == DbDriverKind::Postgres)
-        {
+        if let Some(transition) = transaction_transition(provider, &sql) {
             state = Some(transition == "In transaction");
         } else {
             match state {
@@ -79,10 +82,34 @@ pub(super) fn statement_is_plan(requested: bool, sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::manual_statements;
+    use super::{manual_statements, transaction_transition};
     use db_wire::script::{ScriptEvent, TabSession, run_tab_script};
     use db_wire::{DatabaseDriver, DbDriverKind, QueryResultPager, StreamEvent};
     use std::sync::Arc;
+
+    #[test]
+    fn transaction_control_is_read_with_the_providers_comment_rules() {
+        // PostgreSQL ends `--` at CR, so COMMIT runs and the next statement needs a new BEGIN.
+        assert_eq!(
+            manual_statements(
+                DbDriverKind::Postgres,
+                true,
+                "In transaction",
+                vec!["-- c\rCOMMIT".into(), "SELECT 1".into()],
+            )
+            .unwrap(),
+            ["-- c\rCOMMIT", "BEGIN", "SELECT 1"]
+        );
+        assert_eq!(
+            transaction_transition(DbDriverKind::Postgres, "-- c\rCOMMIT"),
+            Some("Idle")
+        );
+        // Oracle reads the same text as one comment (or refuses it), never as COMMIT.
+        assert_eq!(
+            transaction_transition(DbDriverKind::Oracle, "-- c\rCOMMIT"),
+            None
+        );
+    }
 
     async fn execute(
         driver: Arc<dyn DatabaseDriver>,
