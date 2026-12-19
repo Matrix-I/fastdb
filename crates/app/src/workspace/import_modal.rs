@@ -383,6 +383,10 @@ pub(super) fn outcome_message(transfer: bool, outcome: &ImportOutcome) -> (Strin
             p.processed, p.rejected
         )
     };
+    // A warning leaves the reported rows committed, so unlike a cleanup error it is no failure
+    if let Some(warning) = &outcome.warning {
+        message.push_str(&format!(" Warning: {warning:#}"));
+    }
     if let Some(cleanup) = &outcome.cleanup_error {
         message.push_str(&format!(" Cleanup error: {cleanup:#}"));
     }
@@ -976,6 +980,24 @@ mod tests {
             msg,
             "Import finished: 3 row(s) committed, 3 processed, 0 rejected."
         );
+
+        outcome.warning = Some(anyhow::anyhow!("source query stopped"));
+        let (msg, failed) = outcome_message(true, &outcome);
+        assert!(!failed, "a warning is not a failure");
+        assert_eq!(
+            msg,
+            "Transfer finished: 3 row(s) committed, 3 processed, 0 rejected. \
+             Warning: source query stopped"
+        );
+        outcome.cleanup_error = Some(anyhow::anyhow!("session close failed"));
+        let (msg, failed) = outcome_message(true, &outcome);
+        assert!(failed, "a cleanup error still fails the run");
+        assert!(
+            msg.ends_with(" Cleanup error: session close failed"),
+            "{msg}"
+        );
+        outcome.warning = None;
+        outcome.cleanup_error = None;
 
         outcome.cancelled = true;
         outcome.error = Some(anyhow::anyhow!("Import cancelled"));
