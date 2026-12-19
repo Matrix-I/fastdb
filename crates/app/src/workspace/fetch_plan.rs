@@ -92,6 +92,7 @@ fn filter_paging(filter: &str, provider: DbDriverKind) -> (bool, bool) {
         })
 }
 
+/// The suffixes start on a new line so a filter ending in a line comment cannot comment them out.
 fn filtered_select(target: &str, filter: &str, order_suffix: &str, limit_suffix: &str) -> String {
     let upper = filter.to_uppercase();
     let clause_start = [
@@ -101,7 +102,7 @@ fn filtered_select(target: &str, filter: &str, order_suffix: &str, limit_suffix:
     .any(|keyword| upper.starts_with(keyword));
     let keyword = if clause_start { "" } else { "WHERE " };
     let tail = format!("{order_suffix}{limit_suffix}");
-    let separator = "";
+    let separator = if tail.is_empty() { "" } else { "\n" };
     format!("SELECT * FROM {target} {keyword}{filter}{separator}{tail};")
 }
 
@@ -184,7 +185,7 @@ mod provider_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::filter_paging;
+    use super::{filter_paging, filtered_select};
     use db_wire::DbDriverKind::*;
 
     #[test]
@@ -201,5 +202,20 @@ mod tests {
         }
         assert_eq!(filter_paging("x = 1 LIMIT 5", Postgres), (false, true));
         assert_eq!(filter_paging("ORDER BY id", Postgres), (true, false));
+    }
+
+    #[test]
+    fn suffixes_survive_a_filter_ending_in_a_line_comment() {
+        let sql = filtered_select("t", "x = 1 -- note", " ORDER BY id", " LIMIT 10");
+        assert_eq!(
+            sql,
+            "SELECT * FROM t WHERE x = 1 -- note\n ORDER BY id LIMIT 10;"
+        );
+        let sql = filtered_select("t", "ORDER BY id", "", " LIMIT 10");
+        assert_eq!(sql, "SELECT * FROM t ORDER BY id\n LIMIT 10;");
+        assert_eq!(
+            filtered_select("t", "x = 1", "", ""),
+            "SELECT * FROM t WHERE x = 1;"
+        );
     }
 }
