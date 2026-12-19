@@ -19,10 +19,11 @@ struct Token<'a> {
 fn tokens(sql: &str) -> Result<Vec<Token<'_>>, String> {
     tokens_policy(sql, false)
 }
-/// `postgres` reads `E''` strings and ends `--` comments at `\r` as well as `\n`, as the
-/// PostgreSQL server does (scan.l: `non_newline [^\n\r]`).
+/// `postgres` reads `E''` strings, ends `--` comments at `\r` as well as `\n` and reads a
+/// backtick as an operator character, as the PostgreSQL server does (scan.l:
+/// `non_newline [^\n\r]`, `op_chars`).
 fn tokens_policy(sql: &str, postgres: bool) -> Result<Vec<Token<'_>>, String> {
-    scan_tokens(sql, postgres, false, postgres)
+    scan_tokens(sql, postgres, false, postgres, !postgres)
 }
 
 fn scan_tokens(
@@ -30,6 +31,7 @@ fn scan_tokens(
     escaped_e_strings: bool,
     boundaries_only: bool,
     cr_ends_line_comment: bool,
+    backtick_quotes: bool,
 ) -> Result<Vec<Token<'_>>, String> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
@@ -67,7 +69,7 @@ fn scan_tokens(
             if depth != 0 && !boundaries_only {
                 return Err("Unterminated SQL comment".into());
             }
-        } else if matches!(b[i], b'\'' | b'"' | b'`' | b'[') {
+        } else if matches!(b[i], b'\'' | b'"' | b'[') || (backtick_quotes && b[i] == b'`') {
             kind = Kind::Quoted;
             let quote = if b[i] == b'[' { b']' } else { b[i] };
             let explicit_e = escaped_e_strings
@@ -153,8 +155,8 @@ fn scan_tokens(
 /// Quoted contents and nested queries cannot start an independent statement.
 pub(crate) fn execute_statement_ranges(sql: &str) -> Vec<(usize, usize)> {
     // Boundary mode retains incomplete tokens instead of returning syntax errors.
-    let scanned =
-        scan_tokens(sql, true, true, false).expect("boundary-only scanning accepts incomplete SQL");
+    let scanned = scan_tokens(sql, true, true, false, true)
+        .expect("boundary-only scanning accepts incomplete SQL");
     let significant: Vec<_> = scanned
         .into_iter()
         .filter(|token| token.kind != Kind::Comment)
@@ -507,7 +509,7 @@ pub struct FilterClauses {
     pub fetch: bool,
 }
 pub fn filter_clauses(sql: &str) -> Option<FilterClauses> {
-    let scanned = scan_tokens(sql, true, false, false).ok()?;
+    let scanned = scan_tokens(sql, true, false, false, true).ok()?;
     let mut clauses = FilterClauses::default();
     let mut depth = 0;
     let mut previous = String::new();
@@ -827,6 +829,21 @@ mod persistent_tests {
         );
         // Provider-neutral paths keep ending `--` comments at `\n` only.
         assert_eq!(split_script("SELECT 1 -- c\r; SELECT 2").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn postgres_scripts_read_backticks_as_operator_characters() {
+        // PostgreSQL reads `` ` `` as an operator character (scan.l `op_chars`), so the `;`
+        // is inside the literal `' ` ; SELECT 2 ` '`.
+        let sql = "SELECT 1 ` ' ` ; SELECT 2 ` '";
+        assert_eq!(split_session_script(sql).unwrap(), vec![sql.to_string()]);
+        assert_eq!(split_script_with_transactions(sql).unwrap().len(), 1);
+        assert_eq!(
+            split_session_script("SELECT 1 `-- c\n; SELECT 2").unwrap(),
+            vec!["SELECT 1 `-- c\n;".to_string(), "SELECT 2".to_string()]
+        );
+        // Provider-neutral paths keep reading backticks as quotes.
+        assert!(split_script(sql).is_err());
     }
 }
 
