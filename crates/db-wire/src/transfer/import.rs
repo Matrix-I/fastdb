@@ -488,7 +488,8 @@ async fn run_transfer(
         }
         Ok(Err(join_err)) => Some(anyhow!("Source reader task failed: {join_err}")),
         Err(_) => {
-            // Dropping the reader's future also stops its source query
+            // Every reader wait that can outlast this timeout has already aborted its query, so
+            // this only frees a reader still waiting on that query's task to end
             reader.abort();
             Some(anyhow!("Source reader cleanup timed out"))
         }
