@@ -65,7 +65,8 @@ impl SqlDialect {
 /// Expressions"), so a compared column's collation wins instead of raising "Illegal mix of
 /// collations" as `CONVERT(.. USING utf8mb4)` does against a column with another utf8mb4
 /// collation. The parentheses keep a neighbouring identifier character from joining the
-/// introducer.
+/// introducer. sql-intel writes bound parameter values the same way in
+/// `params::mysql_hex_string`; keep the two in step.
 pub(crate) fn mysql_hex_literal(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut literal = String::with_capacity(value.len() * 2 + 14);
@@ -100,7 +101,8 @@ pub(crate) fn quoted_literal(kind: DbDriverKind, value: &str) -> String {
     // SQL Server drops a backslash followed by LF or CRLF inside a string constant (Microsoft
     // docs, "Backslash (Line Continuation) (Transact-SQL)"), so the literal is closed after such
     // a backslash and the parts are concatenated. The first part is cast to NVARCHAR(MAX) so
-    // the concatenation is not truncated at 8000 bytes.
+    // the concatenation is not truncated at 8000 bytes. sql-intel splits bound parameter values
+    // the same way in `params::sql_server_string_literal`; keep the two in step.
     let mut parts = Vec::new();
     let mut start = 0;
     for (index, _) in value.match_indices('\\') {

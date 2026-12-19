@@ -25,8 +25,9 @@ pub enum StringEscapes {
     #[default]
     Standard,
     /// MySQL/MariaDB default: backslash escapes the next byte in `'...'` and `"..."`.
-    /// Values are written with `'` and `\` doubled. `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`
-    /// are not detected.
+    /// Values are written as `'...'` with `'` doubled; a value containing `\` or NUL is written
+    /// as `(_utf8mb4 X'..')`, which reads the same with or without `NO_BACKSLASH_ESCAPES`.
+    /// The scanner does not detect `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES`.
     Backslash,
     /// PostgreSQL: plain literals are read like `Standard` and `E'...'` honours backslashes.
     /// A value containing a backslash is written as `E'...'` with `\` doubled, which the server
@@ -419,7 +420,9 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
 
         // Positional parameter: `$1`, `$2`; after an identifier byte (`col$1`) it is part of
         // the identifier.
+        // SQL Server has no `$n` parameters: `$1.50` is a money literal.
         if b[i] == b'$'
+            && scanner != ScannerStyle::SqlServer
             && (i == 0 || !is_word_byte(b[i - 1]))
             && i + 1 < len
             && b[i + 1].is_ascii_digit()
@@ -570,7 +573,8 @@ fn quote_string_literal(value: &str, escapes: StringEscapes) -> String {
     let quotes_doubled = |v: &str| v.replace('\'', "''");
     match escapes {
         StringEscapes::Standard => format!("'{}'", quotes_doubled(value)),
-        StringEscapes::Backslash => format!("'{}'", quotes_doubled(&value.replace('\\', "\\\\"))),
+        StringEscapes::Backslash if value.contains(['\\', '\0']) => mysql_hex_string(value),
+        StringEscapes::Backslash => format!("'{}'", quotes_doubled(value)),
         StringEscapes::PostgresEscapeStrings if value.contains('\\') => {
             format!("E'{}'", quotes_doubled(&value.replace('\\', "\\\\")))
         }
@@ -578,10 +582,31 @@ fn quote_string_literal(value: &str, escapes: StringEscapes) -> String {
     }
 }
 
+/// MySQL/MariaDB read a backslash in `'...'` one way by default and another with
+/// `NO_BACKSLASH_ESCAPES`, which the client cannot see, and how they read a NUL inside a literal
+/// is not established. A hex string holds neither, so every SQL mode reads the same characters,
+/// and the script splitter's refusal of backslashes in literals never applies to it. The
+/// `_utf8mb4` introducer makes it a character string instead of a binary one (MySQL
+/// "Hexadecimal Literals"; MariaDB `literal: UNDERSCORE_CHARSET hex_or_bin_String`). The
+/// parentheses keep a neighbouring identifier character from joining the introducer.
+/// db-wire writes the same form in `sql::mysql_hex_literal`; keep the two in step.
+fn mysql_hex_string(value: &str) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len() * 2 + 14);
+    out.push_str("(_utf8mb4 X'");
+    for byte in value.bytes() {
+        out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0F)]));
+    }
+    out.push_str("')");
+    out
+}
+
 /// SQL Server drops a backslash followed by LF or CRLF inside a string constant (Microsoft docs,
 /// "Backslash (Line Continuation) (Transact-SQL)"), so the literal is closed after such a
 /// backslash and the parts are concatenated. The first part is cast to VARCHAR(MAX) so the
-/// concatenation is not truncated at 8000 bytes.
+/// concatenation is not truncated at 8000 bytes. db-wire splits the same way in
+/// `sql::quoted_literal` (with `N'..'` and NVARCHAR); keep the two in step.
 fn sql_server_string_literal(value: &str) -> String {
     let quote = |part: &str| quote_string_literal(part, StringEscapes::Standard);
     let mut parts = Vec::new();
@@ -834,10 +859,10 @@ mod tests {
     }
 
     #[test]
-    fn escapes_backslashes_and_single_quotes_in_string_params() {
+    fn writes_mysql_values_with_backslashes_as_hex_strings() {
         assert_eq!(
             format_param_value(ParamType::String, r"C:\path\to\file O'Connor", MYSQL).unwrap(),
-            r"'C:\\path\\to\\file O''Connor'"
+            "(_utf8mb4 X'433A5C706174685C746F5C66696C65204F27436F6E6E6F72')"
         );
     }
 
@@ -863,7 +888,7 @@ mod tests {
             (standard, r"C:\dir", r"'C:\dir'"),
             (standard, r"ends\", r"'ends\'"),
             (odbc, r"C:\dir O'Connor", r"'C:\dir O''Connor'"),
-            (MYSQL, r"C:\dir", r"'C:\\dir'"),
+            (MYSQL, r"C:\dir", "(_utf8mb4 X'433A5C646972')"),
             (MYSQL, "O'Connor", "'O''Connor'"),
         ] {
             assert_eq!(
@@ -1065,6 +1090,15 @@ mod tests {
     }
 
     #[test]
+    fn sql_server_reads_dollar_digits_as_a_money_literal() {
+        for sql in ["SELECT $1.50", "SELECT $1", "SELECT $12 + $3.5"] {
+            assert!(names(sql, SQLSERVER).is_empty(), "{sql}");
+        }
+        assert_eq!(names("SELECT $1.50, :p", SQLSERVER), [":p"]);
+        assert_eq!(names("SELECT $1", POSTGRES), ["$1"]);
+    }
+
+    #[test]
     fn mysql_backslash_quote_does_not_expose_literal_text_as_parameter() {
         assert!(names(r"SELECT 'it\'s :x'", MYSQL).is_empty());
         assert!(names(r#"SELECT "it\"s :x""#, MYSQL).is_empty());
@@ -1156,10 +1190,67 @@ mod tests {
             bind(":d", ParamType::String, r"2024-01-01\"),
             bind(":n", ParamType::String, INJECTION_TAIL),
         ];
+        let sql = substitute_parameters_with_dialect(INJECTION_SQL, &bindings, MYSQL).unwrap();
         assert_eq!(
-            substitute_parameters_with_dialect(INJECTION_SQL, &bindings, MYSQL).unwrap(),
-            r"SELECT * FROM t WHERE d = '2024-01-01\\' AND n = ') OR 1=1 -- '"
+            sql,
+            "SELECT * FROM t WHERE d = (_utf8mb4 X'323032342D30312D30315C') AND n = ') OR 1=1 -- '"
         );
+        assert_eq!(
+            crate::vendor_script::split(&sql, crate::vendor_script::ScriptDialect::MySql).unwrap(),
+            vec![sql.clone()]
+        );
+    }
+
+    /// Bytes of a `(_utf8mb4 X'..')` value, which MySQL/MariaDB read the same in every SQL mode.
+    fn mysql_hex_value(sql: &str) -> Vec<u8> {
+        let hex = sql
+            .split_once("(_utf8mb4 X'")
+            .and_then(|(_, rest)| rest.split_once("')"))
+            .map(|(hex, _)| hex)
+            .unwrap_or_else(|| panic!("no hex string value in {sql:?}"));
+        assert!(hex.len().is_multiple_of(2), "{hex:?}");
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mysql_backslash_values_run_as_scripts_and_keep_the_typed_value() {
+        use crate::vendor_script::{ScriptDialect, split};
+        for value in [
+            r"a\b",
+            r"C:\dir O'Connor",
+            r"ends\",
+            r"\'",
+            r"\\'; DROP TABLE t; -- ",
+            "é\\ü \"x\"",
+            "nul\0byte",
+        ] {
+            let template = "SELECT :p; SELECT 2";
+            let sql = substitute_parameters_with_dialect(
+                template,
+                &[bind(":p", ParamType::String, value)],
+                MYSQL,
+            )
+            .unwrap();
+            assert!(!sql.contains(['\\', '\0']), "{sql:?}");
+            let statements = split(&sql, ScriptDialect::MySql).unwrap();
+            assert_eq!(statements.len(), 2, "{sql:?}");
+            assert_eq!(statements[1], "SELECT 2");
+            assert_eq!(
+                mysql_hex_value(&statements[0]),
+                value.as_bytes(),
+                "{value:?}"
+            );
+        }
+        // Values without a backslash or NUL keep the readable literal, which every mode reads alike.
+        for (value, expected) in [("O'Connor", "'O''Connor'"), ("a\"b", "'a\"b'")] {
+            assert_eq!(
+                format_param_value(ParamType::String, value, MYSQL).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1387,7 +1478,9 @@ mod tests {
                 names("SELECT é$1, _$2, x9$3", dialect).is_empty(),
                 "{dialect:?}"
             );
-            assert_eq!(names("SELECT ($1)", dialect), vec!["$1"], "{dialect:?}");
+            // SQL Server reads `$1` as a money literal, not a parameter.
+            let expected: &[&str] = if dialect == SQLSERVER { &[] } else { &["$1"] };
+            assert_eq!(names("SELECT ($1)", dialect), expected, "{dialect:?}");
         }
     }
 
@@ -1817,6 +1910,96 @@ mod tests {
             .unwrap(),
             vec!["SELECT 1".to_string()]
         );
+    }
+
+    #[test]
+    fn delimiters_with_parentheses_are_refused_because_bound_values_use_them() {
+        use crate::vendor_script::{ScriptDialect, split};
+        // Hex string values and negative numbers are written in parentheses, so a `)` delimiter
+        // would end the statement inside a value that the template shows as one placeholder.
+        let template = "DELIMITER )\nSELECT :p, :n)\n";
+        let sql = substitute_parameters_with_dialect(
+            template,
+            &[
+                bind(":p", ParamType::String, r"a\b"),
+                bind(":n", ParamType::Integer, "-1"),
+            ],
+            MYSQL,
+        )
+        .unwrap();
+        for script in [template, sql.as_str()] {
+            assert!(split(script, ScriptDialect::MySql).is_err(), "{script:?}");
+        }
+        for (script, dialect) in [
+            ("DELIMITER (\nSELECT 1(\n", ScriptDialect::MySql),
+            ("DELIMITER $)\nSELECT 1$)\n", ScriptDialect::MySql),
+            ("--#SET TERMINATOR )\nVALUES 1)\n", ScriptDialect::Db2),
+            ("--#SET TERMINATOR (\nVALUES 1(\n", ScriptDialect::Db2),
+        ] {
+            assert!(split(script, dialect).is_err(), "{script:?}");
+        }
+    }
+
+    #[test]
+    fn delimiters_cannot_contain_bytes_that_bound_values_write_outside_literals() {
+        use crate::vendor_script::{ScriptDialect, split};
+        let script = |dialect: ScriptDialect, delimiter: &str| match dialect {
+            ScriptDialect::Db2 => {
+                format!(
+                    "--#SET TERMINATOR {delimiter}\nVALUES :p {delimiter}\nVALUES 2 {delimiter}\n"
+                )
+            }
+            _ => format!("DELIMITER {delimiter}\nSELECT :p {delimiter}\nSELECT 2 {delimiter}\n"),
+        };
+        let bound = |template: &str, param_type, value: &str, dialect| {
+            substitute_parameters_with_dialect(template, &[bind(":p", param_type, value)], dialect)
+                .unwrap()
+        };
+        for (delimiter, param_type, value, dialect, script_dialect) in [
+            ("_", ParamType::String, r"a\b", MYSQL, ScriptDialect::MySql),
+            ("-", ParamType::Integer, "-1", MYSQL, ScriptDialect::MySql),
+            ("-", ParamType::Integer, "-1", ODBC, ScriptDialect::Db2),
+            (".", ParamType::Float, "1.5", MYSQL, ScriptDialect::MySql),
+            (".", ParamType::Float, "1.5", ODBC, ScriptDialect::Db2),
+            ("T", ParamType::Boolean, "true", MYSQL, ScriptDialect::MySql),
+            ("X", ParamType::String, r"a\b", MYSQL, ScriptDialect::MySql),
+        ] {
+            let template = script(script_dialect, delimiter);
+            let sql = bound(&template, param_type, value, dialect);
+            assert!(sql.contains(delimiter), "{sql:?}");
+            for text in [template.as_str(), sql.as_str()] {
+                assert!(split(text, script_dialect).is_err(), "{text:?}");
+            }
+        }
+        // Common delimiters keep working with every kind of bound value.
+        for delimiter in ["//", "$$", ";"] {
+            for (param_type, value) in [
+                (ParamType::String, r"a\b"),
+                (ParamType::Integer, "-1"),
+                (ParamType::Float, "-1.5"),
+                (ParamType::Boolean, "false"),
+                (ParamType::Null, ""),
+            ] {
+                let sql = bound(
+                    &script(ScriptDialect::MySql, delimiter),
+                    param_type,
+                    value,
+                    MYSQL,
+                );
+                assert_eq!(
+                    split(&sql, ScriptDialect::MySql).unwrap().len(),
+                    2,
+                    "{sql:?}"
+                );
+            }
+            let sql = bound(
+                &script(ScriptDialect::Db2, delimiter),
+                ParamType::Float,
+                "-1.5",
+                ODBC,
+            );
+            assert_eq!(split(&sql, ScriptDialect::Db2).unwrap().len(), 2, "{sql:?}");
+        }
     }
 
     const OTHER_LINE_BREAKS: [&str; 5] = ["\x0b", "\x0c", "\u{85}", "\u{2028}", "\u{2029}"];

@@ -34,21 +34,7 @@ impl Workspace {
         let target = SqlDialect(self.tab_provider(tab_idx)).qualified_table(schema, table);
 
         let filter = tab.filter_sql.trim();
-        let f_upper = filter.to_uppercase();
-        let clauses = sql_intel::filter_clauses(filter);
-        let has_order = clauses
-            .as_ref()
-            .map(|c| c.order_by)
-            .unwrap_or_else(|| f_upper.contains("ORDER BY"));
-        let has_limit = clauses
-            .as_ref()
-            .map(|c| c.limit || c.offset || c.fetch)
-            .unwrap_or_else(|| {
-                ["LIMIT", "OFFSET", "FETCH"]
-                    .iter()
-                    .any(|word| f_upper.split_whitespace().any(|part| part == *word))
-            });
-
+        let (has_order, has_limit) = filter_paging(filter, self.tab_provider(tab_idx));
         // A filter that orders or limits its rows itself already ends the statement,
         // so the header ordering cannot be appended after it
         let order_suffix = if has_order || has_limit {
@@ -90,27 +76,34 @@ impl Workspace {
             let paged = !has_limit;
             let limit_suffix = if paged { limit_suffix.as_str() } else { "" };
 
-            let sql = if f_upper.starts_with("WHERE")
-                || f_upper.starts_with("ORDER BY")
-                || f_upper.starts_with("GROUP BY")
-                || f_upper.starts_with("HAVING")
-                || f_upper.starts_with("LIMIT")
-                || f_upper.starts_with("OFFSET")
-                || f_upper.starts_with("FETCH")
-            {
-                format!(
-                    "SELECT * FROM {} {}{}{};",
-                    target, filter, order_suffix, limit_suffix
-                )
-            } else {
-                format!(
-                    "SELECT * FROM {} WHERE {}{}{};",
-                    target, filter, order_suffix, limit_suffix
-                )
-            };
+            let sql = filtered_select(&target, filter, &order_suffix, limit_suffix);
             (sql, paged)
         }
     }
+}
+
+/// Whether the filter orders or pages its rows itself. Where the provider's lexing is unknown
+/// (`filter_clauses` returns `None`) neither is assumed: the fetch stays paged, and a filter that
+/// really pages fails on the server instead of silently reading the whole table.
+fn filter_paging(filter: &str, provider: DbDriverKind) -> (bool, bool) {
+    sql_intel::filter_clauses(filter, super::sql_script::script_dialect(provider))
+        .map_or((false, false), |c| {
+            (c.order_by, c.limit || c.offset || c.fetch)
+        })
+}
+
+/// The suffixes start on a new line so a filter ending in a line comment cannot comment them out.
+fn filtered_select(target: &str, filter: &str, order_suffix: &str, limit_suffix: &str) -> String {
+    let upper = filter.to_uppercase();
+    let clause_start = [
+        "WHERE", "ORDER BY", "GROUP BY", "HAVING", "LIMIT", "OFFSET", "FETCH",
+    ]
+    .iter()
+    .any(|keyword| upper.starts_with(keyword));
+    let keyword = if clause_start { "" } else { "WHERE " };
+    let tail = format!("{order_suffix}{limit_suffix}");
+    let separator = if tail.is_empty() { "" } else { "\n" };
+    format!("SELECT * FROM {target} {keyword}{filter}{separator}{tail};")
 }
 
 fn order_suffix(provider: DbDriverKind, keys: &[ui_grid::ColumnOrder]) -> String {
@@ -186,6 +179,43 @@ mod provider_tests {
         assert_eq!(
             quote_ident(DbDriverKind::MariaDb, "user`name"),
             "`user``name`"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filter_paging, filtered_select};
+    use db_wire::DbDriverKind::*;
+
+    #[test]
+    fn unknown_lexing_keeps_the_fetch_paged() {
+        // `filter_clauses` returns None for each of these; a word inside a literal or comment
+        // must not count as the filter's own paging.
+        for (provider, filter) in [
+            (Oracle, "name = q'[x FETCH y]'"),
+            (Db2, "x = 1 /* a /* LIMIT 1 */ */"),
+            (SqlServer, "x = `a` -- OFFSET"),
+            (MySql, "x = 1 --OFFSET"),
+        ] {
+            assert_eq!(filter_paging(filter, provider), (false, false), "{filter}");
+        }
+        assert_eq!(filter_paging("x = 1 LIMIT 5", Postgres), (false, true));
+        assert_eq!(filter_paging("ORDER BY id", Postgres), (true, false));
+    }
+
+    #[test]
+    fn suffixes_survive_a_filter_ending_in_a_line_comment() {
+        let sql = filtered_select("t", "x = 1 -- note", " ORDER BY id", " LIMIT 10");
+        assert_eq!(
+            sql,
+            "SELECT * FROM t WHERE x = 1 -- note\n ORDER BY id LIMIT 10;"
+        );
+        let sql = filtered_select("t", "ORDER BY id", "", " LIMIT 10");
+        assert_eq!(sql, "SELECT * FROM t ORDER BY id\n LIMIT 10;");
+        assert_eq!(
+            filtered_select("t", "x = 1", "", ""),
+            "SELECT * FROM t WHERE x = 1;"
         );
     }
 }

@@ -194,6 +194,130 @@ fn value_edits_preserve_binary_and_text_across_backslash_modes() {
     });
 }
 
+/// Runs one statement on a pinned session; a driver failure or an error event is the error.
+async fn try_execute(
+    session: &dyn db_wire::script::ScriptSession,
+    sql: &str,
+) -> Result<Option<Arc<db_wire::QueryResultPager>>, String> {
+    let (tx, rx) = flume::unbounded();
+    let result = tokio::time::timeout(Duration::from_secs(15), session.execute_streaming(sql, tx))
+        .await
+        .expect("statement timed out");
+    let mut pager = None;
+    for event in rx.drain() {
+        match event {
+            StreamEvent::SchemaReady(ready) => pager = Some(ready),
+            StreamEvent::Error(error) => return Err(error),
+            _ => {}
+        }
+    }
+    result.map_err(|error| format!("{error:#}"))?;
+    Ok(pager)
+}
+
+#[test]
+fn bound_string_values_read_the_same_in_every_sql_mode() {
+    let Some(config) = test_config() else {
+        return;
+    };
+    // The MySQL/MariaDB parameter dialect of the app's prompt (params_modal::param_dialect).
+    let dialect = sql_intel::ParamDialect {
+        at_sign: sql_intel::AtSignMode::ServerVariable,
+        string_escapes: sql_intel::StringEscapes::Backslash,
+        scanner: sql_intel::ScannerStyle::MySql,
+    };
+    let bind = |template: &str, value: &str| {
+        let bindings = [sql_intel::ParamBinding {
+            name: ":p".into(),
+            param_type: sql_intel::ParamType::String,
+            value: value.into(),
+        }];
+        let sql =
+            sql_intel::substitute_parameters_with_dialect(template, &bindings, dialect).unwrap();
+        // Run script splits the bound text first, so every value must pass the splitter too.
+        let mut statements =
+            sql_intel::vendor_script::split(&sql, sql_intel::vendor_script::ScriptDialect::MySql)
+                .unwrap();
+        assert_eq!(statements.len(), 1, "{sql:?}");
+        statements.remove(0)
+    };
+    let values = [
+        r"C:\dir",
+        r"a\'b",
+        r"ends\",
+        "nul\0byte",
+        r"名前 \ é",
+        "O'Connor \"quoted\" || x",
+    ];
+    db_wire::get_runtime().block_on(async {
+        let driver = MySqlDriver::new(config);
+        // Pool checkout resets session state; keep the mode on one pinned session.
+        let session = driver.open_script_session().await.unwrap();
+        let session = session.as_ref();
+        for mode in [
+            "",
+            "NO_BACKSLASH_ESCAPES",
+            "ANSI_QUOTES",
+            "PIPES_AS_CONCAT",
+            "NO_BACKSLASH_ESCAPES,ANSI_QUOTES,PIPES_AS_CONCAT",
+        ] {
+            try_execute(session, &format!("SET SESSION sql_mode='{mode}'"))
+                .await
+                .unwrap();
+            for value in values {
+                let sql = bind("SELECT HEX(:p), :p, CHARSET(:p)", value);
+                let pager = try_execute(session, &sql).await.unwrap().unwrap();
+                let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+                assert_eq!(cell_text(&pager, 0, 0).as_deref(), Some(hex.as_str()), "{mode} {sql}");
+                assert_eq!(pager.get_cell(0, 1).unwrap(), value.as_bytes(), "{mode} {sql}");
+                assert_eq!(cell_text(&pager, 0, 2).as_deref(), Some("utf8mb4"), "{mode} {sql}");
+            }
+        }
+        try_execute(session, "SET SESSION sql_mode=DEFAULT").await.unwrap();
+
+        // A hex string value takes utf8mb4's default collation, a plain literal the connection's.
+        let pager = try_execute(
+            session,
+            "SELECT @@collation_connection, COLLATION(_utf8mb4 X'61')",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let connection = cell_text(&pager, 0, 0).unwrap();
+        let hex_default = cell_text(&pager, 0, 1).unwrap();
+        let literals = try_execute(session, &bind("SELECT :p = ''", r"a\b")).await;
+        if connection == hex_default {
+            assert_eq!(cell_text(&literals.unwrap().unwrap(), 0, 0).as_deref(), Some("0"));
+        } else {
+            let Err(error) = literals else {
+                panic!("comparing two literals of different collations succeeded");
+            };
+            assert!(error.contains("Illegal mix of collations"), "{error}");
+        }
+        // Against a column, the column's collation wins whatever the connection uses.
+        try_execute(
+            session,
+            "CREATE TEMPORARY TABLE bound_value_collation (v VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci)",
+        )
+        .await
+        .unwrap();
+        try_execute(session, &bind("INSERT INTO bound_value_collation VALUES (:p)", r"a\b"))
+            .await
+            .unwrap();
+        let pager = try_execute(
+            session,
+            &bind("SELECT COUNT(*) FROM bound_value_collation WHERE v = :p", r"a\b"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cell_text(&pager, 0, 0).as_deref(), Some("1"));
+        try_execute(session, "DROP TEMPORARY TABLE bound_value_collation")
+            .await
+            .unwrap();
+    });
+}
+
 #[test]
 fn mysql_table_save_roundtrips_exact_binary() {
     let Some(config) = test_config() else {
