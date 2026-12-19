@@ -189,8 +189,12 @@ pub async fn run_full_export(
         }
 
         let query_res = query_task_guard.0.take().unwrap().await;
-        if let Ok(Err(err)) = query_res {
-            anyhow::bail!("Source query failed: {err}");
+        match query_res {
+            Ok(Err(err)) => anyhow::bail!("Source query failed: {err}"),
+            Err(join_err) if !join_err.is_cancelled() => {
+                anyhow::bail!("Source query task failed: {join_err}")
+            }
+            _ => {}
         }
 
         if let Some(cw) = csv_writer {
@@ -300,5 +304,58 @@ pub(super) mod tests {
         let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("row 0"), "{err:#}");
         assert!(!written, "a failed export must not create the destination");
+    }
+
+    /// A source whose query task panics before emitting any event
+    struct PanickingSource;
+
+    #[async_trait]
+    impl DatabaseDriver for PanickingSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(&self, _: &str, _: flume::Sender<StreamEvent>) -> Result<()> {
+            panic!("driver exploded")
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn full_export_fails_when_the_query_task_panics_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.out");
+        let (_cancel_tx, cancel) = watch::channel(false);
+        let (progress, _) = watch::channel(0);
+        let settings = FullExportSettings {
+            format: FullExportFormat::Csv,
+            csv_options: CsvOptions::default(),
+            target_table: "items".into(),
+            dialect: SqlDialect(crate::DbDriverKind::Sqlite),
+        };
+        let result = crate::get_runtime().block_on(run_full_export(
+            Arc::new(PanickingSource),
+            "SELECT 1".into(),
+            &path,
+            settings,
+            cancel,
+            progress,
+        ));
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Source query task failed"),
+            "{err:#}"
+        );
+        assert!(!path.exists());
     }
 }

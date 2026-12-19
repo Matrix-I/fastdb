@@ -238,6 +238,68 @@ async fn drain_stream_rows(
     Ok(())
 }
 
+/// Streams the source query into `sender`, ending with the end-of-source marker only when the
+/// whole result was read; every failure is returned for the caller to forward.
+async fn read_source(
+    source_driver: Arc<dyn DatabaseDriver>,
+    source_sql: String,
+    cancel: &ImportControl,
+    sender: &flume::Sender<Record>,
+) -> Result<()> {
+    let (event_tx, event_rx) = flume::bounded(32);
+    let query_task =
+        tokio::spawn(async move { source_driver.execute_streaming(&source_sql, event_tx).await });
+    let mut source = None;
+    let mut read_rows: u64 = 0;
+    let mut record_num: u64 = 0;
+    while let Ok(event) = event_rx.recv_async().await {
+        if *cancel.cancel.borrow() {
+            query_task.abort();
+            break;
+        }
+        match event {
+            crate::StreamEvent::SchemaReady(pager) => {
+                source = Some(TransferSource::new(pager));
+            }
+            crate::StreamEvent::PageAppended { total_rows } => {
+                drain_stream_rows(
+                    source.as_ref(),
+                    total_rows,
+                    &mut read_rows,
+                    &mut record_num,
+                    cancel,
+                    sender,
+                )
+                .await?;
+            }
+            crate::StreamEvent::Completed { total_rows, .. } => {
+                drain_stream_rows(
+                    source.as_ref(),
+                    total_rows,
+                    &mut read_rows,
+                    &mut record_num,
+                    cancel,
+                    sender,
+                )
+                .await?;
+                break;
+            }
+            crate::StreamEvent::Error(err) => return Err(anyhow!(err)),
+            _ => {}
+        }
+    }
+    // A driver may fail without a StreamEvent::Error; that must not look like a normal end
+    match query_task.await {
+        Ok(Err(error)) => return Err(error.context("Source query failed")),
+        Err(join_err) if !join_err.is_cancelled() => {
+            return Err(anyhow!("Source query task failed: {join_err}"));
+        }
+        _ => {}
+    }
+    let _ = sender.send_async(Ok(None)).await;
+    Ok(())
+}
+
 async fn run_transfer(
     source_driver: Arc<dyn DatabaseDriver>,
     source_sql: String,
@@ -261,57 +323,11 @@ async fn run_transfer(
     let (sender, records) = flume::bounded(1);
     let cancel = control.clone();
     let reader = crate::get_runtime().spawn(async move {
-        let (event_tx, event_rx) = flume::bounded(32);
-        let query_task = tokio::spawn({
-            let source_driver = source_driver.clone();
-            let source_sql = source_sql.clone();
-            async move { source_driver.execute_streaming(&source_sql, event_tx).await }
-        });
-        let mut source = None;
-        let mut read_rows: u64 = 0;
-        let mut record_num: u64 = 0;
-        while let Ok(event) = event_rx.recv_async().await {
-            if *cancel.cancel.borrow() {
-                query_task.abort();
-                break;
-            }
-            match event {
-                crate::StreamEvent::SchemaReady(pager) => {
-                    source = Some(TransferSource::new(pager));
-                }
-                crate::StreamEvent::PageAppended { total_rows } => {
-                    drain_stream_rows(
-                        source.as_ref(),
-                        total_rows,
-                        &mut read_rows,
-                        &mut record_num,
-                        &cancel,
-                        &sender,
-                    )
-                    .await?;
-                }
-                crate::StreamEvent::Completed { total_rows, .. } => {
-                    drain_stream_rows(
-                        source.as_ref(),
-                        total_rows,
-                        &mut read_rows,
-                        &mut record_num,
-                        &cancel,
-                        &sender,
-                    )
-                    .await?;
-                    break;
-                }
-                crate::StreamEvent::Error(err) => {
-                    let _ = sender.send_async(Err(anyhow!(err))).await;
-                    return Ok(());
-                }
-                _ => {}
-            }
+        // A source failure travels down the channel so it becomes the transfer's main error
+        // instead of the receiver seeing the channel close
+        if let Err(error) = read_source(source_driver, source_sql, &cancel, &sender).await {
+            let _ = sender.send_async(Err(error)).await;
         }
-        let _ = query_task.await;
-        let _ = sender.send_async(Ok(None)).await;
-        Ok::<(), anyhow::Error>(())
     });
 
     if let Err(error) = import(
@@ -333,8 +349,13 @@ async fn run_transfer(
         Err(_) => Some(anyhow!("Transfer session cleanup timed out")),
     };
     let reader_error = match tokio::time::timeout(CLEANUP_TIMEOUT, reader).await {
-        Ok(Ok(Ok(()))) => None,
-        Ok(Ok(Err(error))) => Some(anyhow!("Source reader error: {error}")),
+        Ok(Ok(())) => None,
+        // A panicked reader drops the channel, so the receiver's "closed channel" is only a
+        // symptom; the panic is the real cause
+        Ok(Err(join_err)) if !join_err.is_cancelled() => {
+            outcome.error = Some(anyhow!("Source reader task failed: {join_err}"));
+            None
+        }
         Ok(Err(join_err)) => Some(anyhow!("Source reader task failed: {join_err}")),
         Err(_) => Some(anyhow!("Source reader cleanup timed out")),
     };
@@ -632,15 +653,88 @@ mod tests {
             )
             .await;
 
-            assert!(outcome.error.is_some(), "{outcome:?}");
-            let reader_error = outcome.cleanup_error.as_ref().expect("source reader error");
+            let error = outcome.error.as_ref().expect("source reader error");
+            assert!(format!("{error:#}").contains("row 0"), "{error:#}");
             assert!(
-                format!("{reader_error:#}").contains("row 0"),
-                "{reader_error:#}"
+                !format!("{error:#}").contains("closed channel"),
+                "{error:#}"
             );
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
             assert_eq!(outcome.progress.committed, 0);
             let (_, rows, _) = dest.execute_query("SELECT val FROM items").await.unwrap();
             assert_eq!(rows, 0, "no unreadable row reaches the destination");
+        });
+    }
+
+    /// A source whose query fails without emitting a stream event
+    struct FailingSource;
+
+    #[async_trait::async_trait]
+    impl DatabaseDriver for FailingSource {
+        async fn ping(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn execute_streaming(
+            &self,
+            _: &str,
+            _: flume::Sender<crate::StreamEvent>,
+        ) -> Result<()> {
+            Err(anyhow!("source connection lost"))
+        }
+        async fn apply_row_changes(&self, _: &[String]) -> Result<u64> {
+            unreachable!()
+        }
+        async fn cancel_active_query(&self) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_tables(&self) -> Result<Vec<crate::TableSummary>> {
+            unreachable!()
+        }
+        async fn list_columns(&self, _: &str, _: &str) -> Result<Vec<ColumnMeta>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn transfer_fails_when_the_source_query_errors_without_a_stream_event() {
+        crate::get_runtime().block_on(async {
+            let dest = Arc::new(SqliteDriver::new_memory());
+            dest.execute_schema_ddl("CREATE TABLE items (val TEXT)")
+                .await
+                .unwrap();
+            let settings = ImportSettings {
+                schema: "main".into(),
+                table: "items".into(),
+                expected_object_id: None,
+                csv: Default::default(),
+                mapping: Mapping::new(
+                    1,
+                    vec![ColumnMapping {
+                        source: 0,
+                        target: ColumnMeta::new("val", DataType::Text),
+                        conversion: Conversion::Text,
+                    }],
+                )
+                .unwrap(),
+                commit: CommitPolicy::Atomic,
+                skip_invalid_values: false,
+            };
+
+            let outcome = run_table_transfer(
+                Arc::new(FailingSource),
+                "SELECT val FROM items".into(),
+                dest,
+                settings,
+                Arc::default(),
+            )
+            .await;
+
+            let error = outcome.error.as_ref().expect("a failed source is an error");
+            assert!(
+                format!("{error:#}").contains("source connection lost"),
+                "{error:#}"
+            );
+            assert!(outcome.cleanup_error.is_none(), "{outcome:?}");
         });
     }
 }
