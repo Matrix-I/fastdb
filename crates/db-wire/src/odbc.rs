@@ -39,10 +39,6 @@ fn unquoted_value(input: &str) -> Result<&str> {
     Ok(input)
 }
 
-fn literal(input: &str) -> String {
-    format!("'{}'", input.replace('\'', "''"))
-}
-
 fn driver_matches(kind: DbDriverKind, name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     match kind {
@@ -605,6 +601,7 @@ impl DatabaseDriver for OdbcDriver {
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnMeta>> {
+        let literal = |value: &str| crate::sql::quoted_literal(self.config.driver, value);
         let (schema, table) = (literal(schema), literal(table));
         let sql = match self.config.driver {
             DbDriverKind::Oracle => format!(

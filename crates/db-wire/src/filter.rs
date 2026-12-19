@@ -69,19 +69,10 @@ impl Default for FilterSpec {
     }
 }
 pub(crate) fn value_literal(kind: DbDriverKind, value: &str) -> String {
-    if matches!(kind, DbDriverKind::MySql | DbDriverKind::MariaDb) {
-        // Hex text does not depend on NO_BACKSLASH_ESCAPES or connection encoding.
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut hex = String::with_capacity(value.len() * 2);
-        for byte in value.as_bytes() {
-            hex.push(char::from(HEX[(byte >> 4) as usize]));
-            hex.push(char::from(HEX[(byte & 15) as usize]));
-        }
-        format!("CONVERT(X'{hex}' USING utf8mb4)")
-    } else if kind == DbDriverKind::Postgres {
-        format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
-    } else {
-        SqlDialect(kind).literal(Some(value))
+    match kind {
+        DbDriverKind::MySql | DbDriverKind::MariaDb => crate::sql::mysql_hex_literal(value),
+        DbDriverKind::Postgres => crate::sql::postgres_escape_literal(value),
+        _ => crate::sql::quoted_literal(kind, value),
     }
 }
 impl FilterSpec {

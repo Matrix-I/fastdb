@@ -587,6 +587,7 @@ fn quote_string_literal(value: &str, escapes: StringEscapes) -> String {
 /// `_utf8mb4` introducer makes it a character string instead of a binary one (MySQL
 /// "Hexadecimal Literals"; MariaDB `literal: UNDERSCORE_CHARSET hex_or_bin_String`). The
 /// parentheses keep a neighbouring identifier character from joining the introducer.
+/// db-wire writes the same form in `sql::mysql_hex_literal`; keep the two in step.
 fn mysql_hex_string(value: &str) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(value.len() * 2 + 14);
@@ -597,6 +598,35 @@ fn mysql_hex_string(value: &str) -> String {
     }
     out.push_str("')");
     out
+}
+
+/// SQL Server drops a backslash followed by LF or CRLF inside a string constant (Microsoft docs,
+/// "Backslash (Line Continuation) (Transact-SQL)"), so the literal is closed after such a
+/// backslash and the parts are concatenated. The first part is cast to VARCHAR(MAX) so the
+/// concatenation is not truncated at 8000 bytes. db-wire splits the same way in
+/// `sql::quoted_literal` (with `N'..'` and NVARCHAR); keep the two in step.
+fn sql_server_string_literal(value: &str) -> String {
+    let quote = |part: &str| quote_string_literal(part, StringEscapes::Standard);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, _) in value.match_indices('\\') {
+        let rest = &value[index + 1..];
+        if rest.starts_with('\n') || rest.starts_with("\r\n") {
+            parts.push(&value[start..=index]);
+            start = index + 1;
+        }
+    }
+    if parts.is_empty() {
+        return quote(value);
+    }
+    parts.push(&value[start..]);
+    let mut literal = format!("(CAST({} AS VARCHAR(MAX))", quote(parts[0]));
+    for part in &parts[1..] {
+        literal.push_str(" + ");
+        literal.push_str(&quote(part));
+    }
+    literal.push(')');
+    literal
 }
 
 /// A negative number right after a `-` in the query would otherwise form a `--` comment.
@@ -624,6 +654,9 @@ pub fn format_param_value(
 ) -> Result<String, String> {
     match pt {
         ParamType::Null => Ok("NULL".to_string()),
+        ParamType::String if dialect.scanner == ScannerStyle::SqlServer => {
+            Ok(sql_server_string_literal(raw_val))
+        }
         ParamType::String => Ok(quote_string_literal(raw_val, dialect.string_escapes)),
         ParamType::Integer => {
             let trimmed = raw_val.trim();
@@ -796,6 +829,31 @@ mod tests {
         assert_eq!(params.len(), 2);
         assert_eq!(params[0].name, ":real_id");
         assert_eq!(params[1].name, "?1");
+    }
+
+    /// SQL Server drops a backslash followed by LF or CRLF inside a string constant (Microsoft
+    /// docs, "Backslash (Line Continuation)"), so the literal is split there; a lone CR does not
+    /// continue it.
+    #[test]
+    fn sql_server_string_params_keep_a_backslash_before_a_line_break() {
+        for (value, expected) in [
+            (
+                "C:\\\r\nD:\\",
+                "(CAST('C:\\' AS VARCHAR(MAX)) + '\r\nD:\\')",
+            ),
+            (
+                "a\\\nb\\\nc",
+                "(CAST('a\\' AS VARCHAR(MAX)) + '\nb\\' + '\nc')",
+            ),
+            ("it's\\\rx", "'it''s\\\rx'"),
+            ("C:\\dir", "'C:\\dir'"),
+        ] {
+            assert_eq!(
+                format_param_value(ParamType::String, value, SQLSERVER).unwrap(),
+                expected,
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
