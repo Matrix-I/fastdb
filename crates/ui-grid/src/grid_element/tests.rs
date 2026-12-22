@@ -32,6 +32,83 @@ mod state_and_width_tests {
     use mem_engine::{ColumnMeta, DataType};
 
     #[test]
+    fn only_number_columns_are_right_aligned() {
+        use DataType::*;
+        let keys = KeyColumns::default();
+        let column = |kind| ColumnMeta::new("amount", kind);
+        for kind in [Int2, Int4, Int8, Float4, Float8, Numeric] {
+            assert!(is_right_aligned(&column(kind), &keys), "{kind:?}");
+        }
+        for kind in [
+            Bool,
+            Text,
+            Varchar,
+            Date,
+            Time,
+            Timestamp,
+            TimestampTz,
+            Uuid,
+            Json,
+            Bytea,
+            Unknown,
+        ] {
+            assert!(!is_right_aligned(&column(kind), &keys), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn number_columns_that_are_keys_are_left_aligned() {
+        let table = [
+            ColumnMeta::new("InvoiceLineId", DataType::Int4).with_pk(true),
+            ColumnMeta::new("InvoiceId", DataType::Int4).with_fk(true),
+            ColumnMeta::new("Quantity", DataType::Int4),
+        ];
+        // The columns of a result carry no key flags; the table's catalog columns do
+        let keys = KeyColumns::from_columns(&table);
+        let aligned = |name: &str| is_right_aligned(&ColumnMeta::new(name, DataType::Int4), &keys);
+        assert!(!aligned("InvoiceLineId"));
+        assert!(!aligned("InvoiceId"));
+        assert!(aligned("Quantity"));
+        // Flags on the column itself count too
+        let none = KeyColumns::default();
+        assert!(!is_right_aligned(&table[0], &none));
+        assert!(!is_right_aligned(&table[1], &none));
+        assert!(is_right_aligned(&table[2], &none));
+        // The header shows the key icon on a column named "id", so it is a key here as well
+        let id = ColumnMeta::new("ID", DataType::Int8);
+        assert!(is_primary_key_column(&id, &none));
+        assert!(!is_right_aligned(&id, &none));
+        // A foreign key alone gets no key icon
+        assert!(!is_primary_key_column(&table[1], &keys));
+    }
+
+    #[test]
+    fn new_key_columns_make_room_for_the_header_icon() {
+        let pager = Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new(
+                "a_long_invoice_line_identifier",
+                DataType::Int4,
+            )])
+            .unwrap(),
+        );
+        let mut grid = VirtualDataGrid::new(Some(pager), Theme::dark());
+        let before = grid.content_widths[0];
+        let keys = Arc::new(KeyColumns::from_columns(&[ColumnMeta::new(
+            "a_long_invoice_line_identifier",
+            DataType::Int4,
+        )
+        .with_pk(true)]));
+        grid.set_key_columns(Some(keys));
+        assert_eq!(
+            grid.content_widths[0],
+            before + HEADER_KEY_WIDTH + HEADER_GAP
+        );
+        // A result without a table forgets them
+        grid.set_key_columns(None);
+        assert_eq!(grid.content_widths[0], before);
+    }
+
+    #[test]
     fn test_selection_text_copies_cell_or_range() {
         let cols = vec![
             ColumnMeta::new("id", DataType::Int8),

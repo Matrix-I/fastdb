@@ -10,6 +10,7 @@ pub struct VirtualDataGrid {
     pub content_widths: Vec<f32>,
     pub column_widths: Vec<f32>,
     display_columns: Vec<usize>,
+    pub(super) key_columns: Arc<KeyColumns>,
     pub manual_column_widths: HashSet<usize>,
     /// Rows already measured for column widths; grows while results stream in
     pub width_sampled_rows: u64,
@@ -52,6 +53,7 @@ impl VirtualDataGrid {
             content_widths: Vec::new(),
             column_widths: Vec::new(),
             display_columns,
+            key_columns: Arc::default(),
             manual_column_widths: HashSet::new(),
             width_sampled_rows: 0,
             selection: GridSelection::new(),
@@ -124,6 +126,24 @@ impl VirtualDataGrid {
         self.editing_cell = None;
         self.scroll_top = 0.0;
         self.vertical_scroll_handle = UniformListScrollHandle::new();
+    }
+
+    /// Sets the keys of the table behind the result; `None` for a result without one. Cheap
+    /// when they have not changed, so it can be called on every frame.
+    pub fn set_key_columns(&mut self, keys: Option<Arc<KeyColumns>>) {
+        let changed = match &keys {
+            Some(keys) => *keys != self.key_columns,
+            None => *self.key_columns != KeyColumns::default(),
+        };
+        if !changed {
+            return;
+        }
+        self.key_columns = keys.unwrap_or_default();
+        // The key icon takes room in the header
+        self.header_widths.clear();
+        self.header_widths_key = None;
+        self.content_widths = self.calculate_content_widths();
+        self.apply_viewport_distribution();
     }
 
     pub fn clear_saved_edits(&mut self) {

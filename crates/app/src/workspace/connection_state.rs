@@ -292,6 +292,14 @@ pub(super) struct ConnectionSession {
     pub table_constraints: HashMap<(String, String), Vec<(String, String)>>,
     pub table_indexes: HashMap<(String, String), Vec<String>>,
 }
+impl ConnectionSession {
+    /// Primary and foreign key columns of a table, once its metadata is loaded
+    pub fn key_columns(&self, schema: &str, table: &str) -> Option<Arc<ui_grid::KeyColumns>> {
+        self.properties
+            .get(&(schema.to_owned(), table.to_owned()))
+            .map(|properties| properties.key_columns.clone())
+    }
+}
 impl Default for ConnectionSession {
     fn default() -> Self {
         Self {

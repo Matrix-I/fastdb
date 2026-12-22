@@ -828,8 +828,24 @@ fn apply_metadata_to_session(
     connection_id: &str,
     metadata: SchemaMetadata,
 ) -> SchemaBuildTicket {
+    // MySQL columns carry no foreign key flag, only the foreign key list names them
+    let foreign_keys: HashSet<_> = metadata
+        .foreign_keys
+        .iter()
+        .map(|key| {
+            (
+                key.source_schema.as_str(),
+                key.source_table.as_str(),
+                key.source_column.as_str(),
+            )
+        })
+        .collect();
     let mut col_map = HashMap::new();
-    for (schema, table, cols) in metadata.columns {
+    for (schema, table, mut cols) in metadata.columns {
+        for column in &mut cols {
+            column.is_foreign_key |=
+                foreign_keys.contains(&(schema.as_str(), table.as_str(), column.name.as_str()));
+        }
         col_map.insert((schema, table), cols);
     }
     connections.session_mut(connection_id).table_columns = Arc::new(col_map);
@@ -1221,6 +1237,39 @@ mod schema_cache_load_tests {
             states: Arc::default(),
             foreign_keys: Vec::new(),
         }
+    }
+
+    #[test]
+    fn table_key_columns_include_foreign_keys_the_column_reader_did_not_flag() {
+        let mut manager =
+            crate::workspace::connection_state::ConnectionManager::new(Vec::new(), None);
+        manager.sessions.insert("c".into(), connected());
+        let mut loaded = metadata("lines");
+        loaded.columns[0].2 = vec![
+            ColumnMeta::new("line_no", db_wire::DataType::Int4).with_pk(true),
+            ColumnMeta::new("order_no", db_wire::DataType::Int4),
+            ColumnMeta::new("quantity", db_wire::DataType::Int4),
+        ];
+        // MySQL reports foreign keys only through this list
+        loaded.foreign_keys = vec![db_wire::ForeignKey {
+            name: "lines_order".into(),
+            source_schema: "sales".into(),
+            source_table: "lines".into(),
+            source_column: "order_no".into(),
+            target_schema: "sales".into(),
+            target_table: "orders".into(),
+            target_column: "order_no".into(),
+        }];
+        apply_metadata_to_session(&mut manager, "c", loaded);
+
+        let session = manager.session("c");
+        let keys = session.key_columns("sales", "lines").unwrap();
+        let right_aligned: Vec<_> = session.table_columns[&("sales".into(), "lines".into())]
+            .iter()
+            .map(|column| ui_grid::is_right_aligned(column, &keys))
+            .collect();
+        assert_eq!(right_aligned, [false, false, true]);
+        assert!(session.key_columns("sales", "absent").is_none());
     }
 
     #[test]
