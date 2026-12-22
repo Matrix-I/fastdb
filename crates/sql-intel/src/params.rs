@@ -2,7 +2,8 @@
 //!
 //! Handles:
 //! - Named parameters: `:param_name`, `@param_name` (excluding PostgreSQL type casts `::type`)
-//! - Positional parameters: `?`, `$1`, `$2`
+//! - Positional parameters: `$1`, `$2`, `?1`, `?2`, and `?`, which takes the number after the
+//!   largest `?` number before it
 //! - Safe parameter typing (String, Integer, Float, Boolean, Date, Null, Raw)
 //! - SQL injection-proof substitution with type validation
 
@@ -201,7 +202,7 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
     let len = b.len();
     let mut i = 0;
 
-    let mut question_index = 1;
+    let mut largest_question_number: u64 = 0;
     let mut in_executable_comment = false;
 
     while i < len {
@@ -442,12 +443,32 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
             continue;
         }
 
-        // Positional parameter: `?`
+        // Positional parameter: `?1`, `?2`, or a bare `?`, numbered one above the largest `?`
+        // number so far (SQLite, https://www.sqlite.org/lang_expr.html#varparam; unlike there,
+        // named parameters do not count).
         if b[i] == b'?' {
             let start = i;
-            let name = format!("?{question_index}");
-            question_index += 1;
             i += 1;
+            while i < len && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits = &sql[start + 1..i];
+            let name = if digits.is_empty() {
+                largest_question_number += 1;
+                format!("?{largest_question_number}")
+            } else {
+                // `?01` is the same parameter as `?1`.
+                let number = match digits.trim_start_matches('0') {
+                    "" => "0",
+                    significant => significant,
+                };
+                // A number above u32 is no real parameter number: it keeps its own name but does
+                // not count, so the u64 counter cannot overflow.
+                if let Ok(number) = number.parse::<u32>() {
+                    largest_question_number = largest_question_number.max(number.into());
+                }
+                format!("?{number}")
+            };
             params.push(SqlParameter {
                 name,
                 kind: ParamKind::PositionalQuestion,
@@ -2036,6 +2057,146 @@ mod tests {
                     "{dialect:?} {brk:?}"
                 );
             }
+        }
+    }
+
+    const ALL_DIALECTS: [ParamDialect; 6] = [POSTGRES, MYSQL, SQLITE, SQLSERVER, ORACLE, ODBC];
+
+    #[test]
+    fn numbered_question_marks_are_replaced_as_whole_tokens() {
+        for dialect in ALL_DIALECTS {
+            for (sql, name, expected) in [
+                (
+                    "DELETE FROM orders WHERE id = ?1",
+                    "?1",
+                    "DELETE FROM orders WHERE id = 5",
+                ),
+                (
+                    "SELECT * FROM t WHERE id = ?12;",
+                    "?12",
+                    "SELECT * FROM t WHERE id = 5;",
+                ),
+            ] {
+                assert_eq!(
+                    substitute_parameters_with_dialect(
+                        sql,
+                        &[bind(name, ParamType::Integer, "5")],
+                        dialect
+                    ),
+                    Ok(expected.to_string()),
+                    "{dialect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_question_marks_keep_their_number_and_span() {
+        assert_eq!(
+            extract_parameters_with_dialect("a = ?1 OR b = ?12", SQLITE),
+            vec![
+                SqlParameter {
+                    name: "?1".into(),
+                    kind: ParamKind::PositionalQuestion,
+                    start_byte: 4,
+                    end_byte: 6,
+                },
+                SqlParameter {
+                    name: "?12".into(),
+                    kind: ParamKind::PositionalQuestion,
+                    start_byte: 14,
+                    end_byte: 17,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_numbered_question_marks_share_one_binding() {
+        for sql in ["a = ?1 OR b = ?1", "a = ?1 OR b = ?01"] {
+            assert_eq!(
+                distinct_parameter_names(&extract_parameters_with_dialect(sql, SQLITE)),
+                vec!["?1"],
+                "{sql}"
+            );
+            assert_eq!(
+                substitute_parameters_with_dialect(
+                    sql,
+                    &[bind("?1", ParamType::Integer, "5")],
+                    SQLITE
+                ),
+                Ok("a = 5 OR b = 5".to_string()),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_question_marks_are_numbered_in_order() {
+        assert_eq!(names("?, ?", SQLITE), vec!["?1", "?2"]);
+    }
+
+    /// SQLite gives a bare `?` the number after the largest one assigned so far
+    /// (<https://www.sqlite.org/lang_expr.html#varparam>).
+    #[test]
+    fn bare_question_marks_continue_after_the_largest_number() {
+        for (sql, expected) in [
+            ("?5, ?", vec!["?5", "?6"]),
+            ("?, ?1", vec!["?1", "?1"]),
+            ("?3, ?1, ?", vec!["?3", "?1", "?4"]),
+        ] {
+            assert_eq!(names(sql, SQLITE), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn oversized_question_mark_number_is_one_token_outside_the_numbering() {
+        let sql = "?99999999999999999999, ?";
+        assert_eq!(names(sql, SQLITE), vec!["?99999999999999999999", "?1"]);
+        let bindings = [
+            bind("?99999999999999999999", ParamType::Integer, "5"),
+            bind("?1", ParamType::Integer, "6"),
+        ];
+        assert_eq!(
+            substitute_parameters_with_dialect(sql, &bindings, SQLITE),
+            Ok("5, 6".to_string())
+        );
+    }
+
+    #[test]
+    fn largest_question_mark_number_does_not_overflow_the_numbering() {
+        assert_eq!(
+            names("?4294967295, ?", SQLITE),
+            vec!["?4294967295", "?4294967296"]
+        );
+    }
+
+    #[test]
+    fn question_mark_zero_is_one_token_outside_the_numbering() {
+        let sql = "?0, ?";
+        assert_eq!(names(sql, SQLITE), vec!["?0", "?1"]);
+        let bindings = [
+            bind("?0", ParamType::Integer, "5"),
+            bind("?1", ParamType::Integer, "6"),
+        ];
+        assert_eq!(
+            substitute_parameters_with_dialect(sql, &bindings, SQLITE),
+            Ok("5, 6".to_string())
+        );
+    }
+
+    #[test]
+    fn named_parameters_do_not_count_towards_the_question_mark_numbering() {
+        assert_eq!(names(":a, ?, ?2, ?", SQLITE), vec![":a", "?1", "?2", "?3"]);
+    }
+
+    #[test]
+    fn numbered_question_marks_in_literals_and_comments_are_ignored() {
+        for dialect in ALL_DIALECTS {
+            assert!(
+                names("SELECT '?1' /* ?2 */ -- ?3\n", dialect).is_empty(),
+                "{dialect:?}"
+            );
         }
     }
 }
