@@ -35,25 +35,40 @@ fn read_original_cell(
         .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error:#}"))
 }
 
-/// Text the cell editor opens with: the staged value if any, else the original. Fails when
-/// the original sits on a page that cannot be read, so the editor does not open on "".
+/// The staged value of a cell if any, else its original; `None` for SQL NULL and for an
+/// unset cell of a new row. Fails when the original sits on a page that cannot be read.
+fn current_cell(
+    grid: &VirtualDataGrid,
+    pager: &db_wire::QueryResultPager,
+    row: u64,
+    col: usize,
+) -> Result<Option<String>, String> {
+    ui_grid::try_resolve_cell(pager, &grid.changeset, row, col)
+        .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error}"))
+}
+
+/// Text the cell editor opens with: "" for NULL and unset cells, which `stage_cell_text`
+/// keeps as they are when nothing is typed. An unreadable cell does not open on "".
 fn editor_seed(grid: &VirtualDataGrid, row: u64, col: usize) -> Result<String, String> {
     let Some(pager) = grid.pager.as_ref() else {
         return Ok(String::new());
     };
-    ui_grid::try_resolve_cell(pager, &grid.changeset, row, col)
-        .map(Option::unwrap_or_default)
-        .map_err(|error| format!("{UNREADABLE_CELL_PREFIX}: {error}"))
+    current_cell(grid, pager, row, col).map(Option::unwrap_or_default)
 }
 
 /// Stages the editor's text for its cell as one undo step. Nothing is staged when the
-/// original of a fetched cell cannot be read, since it is recorded for the Save `WHERE`.
+/// original of a fetched cell cannot be read, since it is recorded for the Save `WHERE`,
+/// or when no text was entered in a NULL or unset cell, which the editor shows as "".
 fn stage_cell_text(
     grid: &mut VirtualDataGrid,
     pager: &db_wire::QueryResultPager,
     edit: CellEdit,
 ) -> Result<(), String> {
-    let unchanged_text = grid.cell_value(edit.row, edit.col).as_deref() == Some(edit.text.as_str());
+    let current = current_cell(grid, pager, edit.row, edit.col)?;
+    if current.is_none() && edit.text.is_empty() {
+        return Ok(());
+    }
+    let unchanged_text = current.as_deref() == Some(edit.text.as_str());
     match grid.changeset.resolve_row(edit.row) {
         RowRef::New(i) => grid.stage(|changeset| {
             if let Some(row) = changeset.inserted_rows.get_mut(i)
@@ -83,7 +98,7 @@ fn stage_cell_text(
 
 /// Stages the open editor's text and closes it. On failure the editor stays open with
 /// the typed text, so a page that became unreadable does not eat the user's input.
-fn commit_editor(
+pub(super) fn commit_editor(
     grid: &mut VirtualDataGrid,
     pager: &db_wire::QueryResultPager,
 ) -> Result<Option<CellEdit>, String> {
@@ -95,6 +110,23 @@ fn commit_editor(
         return Err(message);
     }
     Ok(Some(edit))
+}
+
+/// Shows a committed edit in the compact record view. A cell that still has no value keeps
+/// its NULL or DEFAULT label: the editor's "" is not its value.
+pub(super) fn refresh_compact_cell(tab: &mut TabState, edit: &CellEdit) {
+    let grid = &tab.current_result.grid;
+    if grid.cell_value(edit.row, edit.col).is_none() {
+        return;
+    }
+    if let Some(view) = tab
+        .record_view
+        .as_mut()
+        .filter(|view| view.shows_compact_row(grid, edit.row))
+    {
+        let value = super::record_view::preview(edit.text.as_bytes());
+        view.update_compact_cell(edit.col, value, grid.changeset_revision());
+    }
 }
 
 /// Prefix of the banner shown when a cell's original value cannot be read back
@@ -300,18 +332,7 @@ impl Workspace {
             }
         };
         clear_stale_cell_read_error(tab);
-        if let Some(view) = tab
-            .record_view
-            .as_mut()
-            .filter(|view| view.shows_compact_row(&tab.current_result.grid, edit.row))
-        {
-            let value = super::record_view::preview(edit.text.as_bytes());
-            view.update_compact_cell(
-                edit.col,
-                value,
-                tab.current_result.grid.changeset_revision(),
-            );
-        }
+        refresh_compact_cell(tab, &edit);
         true
     }
 
@@ -1269,5 +1290,204 @@ mod value_tests {
             pager.append_row([Some(value.as_bytes().to_vec())]).unwrap();
         }
         VirtualDataGrid::new(Some(pager), Theme::dark())
+    }
+
+    /// Column `val` with fetched rows 'abc', '' and NULL.
+    fn grid_with_null_and_empty_cells() -> VirtualDataGrid {
+        use db_wire::{ColumnMeta, DataType, QueryResultPager};
+        let pager = std::sync::Arc::new(
+            QueryResultPager::new(vec![ColumnMeta::new("val", DataType::Text)]).unwrap(),
+        );
+        for value in [Some(b"abc".to_vec()), Some(Vec::new()), None] {
+            pager.append_row([value]).unwrap();
+        }
+        VirtualDataGrid::new(Some(pager), Theme::dark())
+    }
+
+    /// Opens the cell editor as `begin_cell_edit` does, replaces its text when `typed` is
+    /// given, and leaves it as Enter, Tab or a click elsewhere does.
+    fn open_and_leave(grid: &mut VirtualDataGrid, row: u64, col: usize, typed: Option<&str>) {
+        let pager = grid.pager.clone().unwrap();
+        let seed = editor_seed(grid, row, col).unwrap();
+        grid.editing_cell = Some(CellEdit {
+            row,
+            col,
+            text: typed.map_or(seed, str::to_string),
+            caret: usize::MAX,
+            anchor: Some(0),
+        });
+        commit_editor(grid, &pager).unwrap();
+        assert_eq!(grid.editing_cell, None);
+    }
+
+    /// What Save sends for the staged edits, built as `table_edit_statements` does.
+    fn saved_changes(grid: &VirtualDataGrid) -> db_wire::sql::RowChanges {
+        let staged = &grid.changeset;
+        db_wire::sql::RowChanges {
+            changes: staged
+                .changes
+                .iter()
+                .map(|(key, cell)| ((key.row_idx, key.col_idx), cell.new_value.clone()))
+                .collect(),
+            inserted_rows: staged
+                .inserted_rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect(),
+            inserted_nulls: staged
+                .inserted_rows
+                .iter()
+                .enumerate()
+                .flat_map(|(row, values)| {
+                    values
+                        .explicit_nulls
+                        .iter()
+                        .map(move |&column| (row, column))
+                })
+                .collect(),
+            deleted_rows: staged.deleted_rows.clone(),
+        }
+    }
+
+    /// The value Save writes to a fetched cell: `None` when the cell is left alone.
+    fn saved_cell(grid: &VirtualDataGrid, row: u64) -> Option<Option<String>> {
+        saved_changes(grid).changes.get(&(row, 0)).cloned()
+    }
+
+    #[test]
+    fn leaving_a_fetched_null_cell_untouched_stages_nothing() {
+        let mut grid = grid_with_null_and_empty_cells();
+        open_and_leave(&mut grid, 2, 0, None);
+        assert_eq!(saved_cell(&grid, 2), None);
+        assert!(!grid.changeset.is_dirty());
+        assert!(!grid.step_staged_edits(false), "an undo step was recorded");
+    }
+
+    #[test]
+    fn leaving_a_cell_staged_as_null_untouched_keeps_the_null() {
+        let mut grid = grid_with_null_and_empty_cells();
+        grid.stage(|changes| changes.set_cell(0, 0, Some(b"abc".to_vec()), None));
+        open_and_leave(&mut grid, 0, 0, None);
+        assert_eq!(saved_cell(&grid, 0), Some(None));
+    }
+
+    #[test]
+    fn leaving_an_empty_cell_staged_as_null_untouched_keeps_the_null() {
+        let mut grid = grid_with_null_and_empty_cells();
+        grid.stage(|changes| changes.set_cell(1, 0, Some(Vec::new()), None));
+        open_and_leave(&mut grid, 1, 0, None);
+        assert_eq!(saved_cell(&grid, 1), Some(None));
+    }
+
+    #[test]
+    fn leaving_an_unset_cell_of_a_new_row_untouched_keeps_the_default() {
+        let mut grid = grid_with_null_and_empty_cells();
+        grid.stage(|changes| changes.insert_row_at(3, vec![None]));
+        open_and_leave(&mut grid, 3, 0, None);
+        let saved = saved_changes(&grid);
+        assert_eq!(saved.inserted_rows, vec![vec![None]]);
+        assert!(saved.inserted_nulls.is_empty());
+    }
+
+    #[test]
+    fn leaving_an_explicit_null_cell_of_a_new_row_untouched_keeps_the_null() {
+        let mut grid = grid_with_null_and_empty_cells();
+        grid.stage(|changes| {
+            changes.insert_row_at(3, vec![None]);
+            changes.inserted_rows[0].explicit_nulls.insert(0);
+        });
+        open_and_leave(&mut grid, 3, 0, None);
+        let saved = saved_changes(&grid);
+        assert_eq!(saved.inserted_rows, vec![vec![None]]);
+        assert!(saved.inserted_nulls.contains(&(0, 0)));
+    }
+
+    #[test]
+    fn text_typed_over_null_and_default_cells_is_staged() {
+        let mut grid = grid_with_null_and_empty_cells();
+        grid.stage(|changes| {
+            changes.set_cell(0, 0, Some(b"abc".to_vec()), None);
+            changes.set_cell(1, 0, Some(Vec::new()), None);
+            changes.insert_row_at(3, vec![None]);
+            changes.insert_row_at(4, vec![None]);
+            changes.inserted_rows[1].explicit_nulls.insert(0);
+        });
+        for row in 0..5 {
+            open_and_leave(&mut grid, row, 0, Some("typed"));
+        }
+        for row in 0..3 {
+            assert_eq!(saved_cell(&grid, row), Some(Some("typed".into())));
+        }
+        let saved = saved_changes(&grid);
+        assert_eq!(saved.inserted_rows, vec![vec![Some("typed".into())]; 2]);
+        assert!(saved.inserted_nulls.is_empty());
+    }
+
+    #[test]
+    fn clearing_a_non_null_cell_still_stages_an_empty_string() {
+        let mut grid = grid_with_null_and_empty_cells();
+        open_and_leave(&mut grid, 0, 0, Some(""));
+        assert_eq!(saved_cell(&grid, 0), Some(Some(String::new())));
+    }
+
+    #[test]
+    fn leaving_a_cell_staged_as_empty_untouched_keeps_the_empty_string() {
+        let mut grid = grid_with_null_and_empty_cells();
+        grid.stage(|changes| {
+            changes.set_cell(2, 0, None, Some(String::new()));
+            changes.insert_row_at(3, vec![Some(String::new())]);
+        });
+        open_and_leave(&mut grid, 2, 0, None);
+        open_and_leave(&mut grid, 3, 0, None);
+        assert_eq!(saved_cell(&grid, 2), Some(Some(String::new())));
+        assert_eq!(
+            saved_changes(&grid).inserted_rows,
+            vec![vec![Some(String::new())]]
+        );
+    }
+
+    #[test]
+    fn saving_after_passing_over_null_and_default_cells_keeps_them() {
+        db_wire::get_runtime().block_on(async {
+            let driver = SqliteDriver::new_memory();
+            for sql in [
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT, kind TEXT DEFAULT 'std')",
+                "INSERT INTO items VALUES (1, NULL, 'old')",
+            ] {
+                driver.execute_query(sql).await.unwrap();
+            }
+            let (pager, _, _) = driver
+                .execute_query("SELECT id, note, kind FROM items")
+                .await
+                .unwrap();
+            let mut grid = VirtualDataGrid::new(Some(pager.clone()), Theme::dark());
+            // Tab through the fetched row, then through a new one, typing in one cell of each
+            grid.stage(|changes| changes.insert_row_at(1, vec![None; 3]));
+            open_and_leave(&mut grid, 0, 1, None);
+            open_and_leave(&mut grid, 0, 2, Some("new"));
+            open_and_leave(&mut grid, 1, 0, Some("2"));
+            open_and_leave(&mut grid, 1, 1, None);
+            open_and_leave(&mut grid, 1, 2, None);
+            let sql = saved_changes(&grid)
+                .plan_sql(
+                    "items",
+                    &pager,
+                    &[0],
+                    db_wire::sql::SqlDialect(DbDriverKind::Sqlite),
+                )
+                .unwrap();
+            driver.apply_row_changes(&sql).await.unwrap();
+            let (stored, _, _) = driver
+                .execute_query("SELECT note, kind FROM items ORDER BY id")
+                .await
+                .unwrap();
+            let rows: Vec<_> = (0..2)
+                .map(|row| (stored.get_cell(row, 0), stored.get_cell(row, 1)))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![(None, Some(b"new".to_vec())), (None, Some(b"std".to_vec()))]
+            );
+        });
     }
 }

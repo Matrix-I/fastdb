@@ -53,7 +53,8 @@ pub struct TabState {
     pub connection_id: Option<String>,
     /// Text last written to the script file, to tell whether the editor has unsaved changes
     pub saved_text: String,
-    pub saved_revision: u64,
+    /// Editor revision last written to the file; `None` for a draft that was never saved there
+    pub saved_revision: Option<u64>,
     pub(super) results: Vec<ResultState>,
     pub(super) active_result: usize,
     pub(super) tab_session: Arc<db_wire::script::TabSession>,
@@ -303,14 +304,15 @@ impl TabState {
 
     /// Whether a script tab's editor holds changes not yet written to its file
     pub fn mark_saved(&mut self, revision: u64, text: String) {
-        if revision >= self.saved_revision {
-            self.saved_revision = revision;
+        if self.saved_revision.is_none_or(|saved| revision >= saved) {
+            self.saved_revision = Some(revision);
             self.saved_text = text;
         }
     }
     pub fn is_dirty(&self) -> bool {
         self.column_editor.as_ref().is_some_and(|c| c.dirty())
-            || (self.script_path.is_some() && self.editor.buffer.revision() != self.saved_revision)
+            || (self.script_path.is_some()
+                && Some(self.editor.buffer.revision()) != self.saved_revision)
     }
 
     /// Whether this tab runs SQL typed in its editor rather than reading a table
@@ -369,7 +371,7 @@ impl TabState {
             script_file_dialog_busy: false,
             connection_id: None,
             saved_text: String::new(),
-            saved_revision: 0,
+            saved_revision: Some(0),
             results: Vec::new(),
             active_result: 0,
             pending_statements: Default::default(),

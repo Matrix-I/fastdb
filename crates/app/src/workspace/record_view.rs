@@ -720,6 +720,40 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_null_or_unset_cell_untouched_keeps_its_compact_label() {
+        use crate::workspace::data_edit::{commit_editor, refresh_compact_cell};
+        use std::sync::Arc;
+        let mut tab = sample_tab(false);
+        let pager = Arc::new(
+            db_wire::QueryResultPager::new(vec![ColumnMeta::new("name", DataType::Text)]).unwrap(),
+        );
+        pager.append_row([None::<&[u8]>]).unwrap();
+        tab.current_result.grid.set_pager(pager.clone());
+        tab.current_result
+            .grid
+            .stage(|changes| changes.insert_row_at(1, vec![None]));
+        for (row, label) in [(0, Field::Null), (1, Field::Default)] {
+            show_row(&mut tab, row, 0);
+            tab.record_view.as_mut().unwrap().compact = true;
+            tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+                row,
+                col: 0,
+                text: String::new(),
+                caret: 0,
+                anchor: None,
+            });
+            let edit = commit_editor(&mut tab.current_result.grid, &pager)
+                .unwrap()
+                .unwrap();
+            refresh_compact_cell(&mut tab, &edit);
+            let view = tab.record_view.as_ref().unwrap();
+            assert!(view.shows_compact_row(&tab.current_result.grid, row));
+            let record = view.result.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(record.values, [label]);
+        }
+    }
+
+    #[test]
     fn closing_compact_record_selects_a_visible_grid_column() {
         use std::sync::Arc;
         let mut tab = sample_tab(false);
