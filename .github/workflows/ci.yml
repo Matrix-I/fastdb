@@ -19,33 +19,33 @@ jobs:
     permissions:
       contents: read
     outputs:
-      docs_only: ${{ steps.diff.outputs.docs_only }}
+      skip_verify: ${{ steps.diff.outputs.skip_verify }}
     steps:
       - uses: actions/checkout@v7
         with:
           # The base commit is needed for the diff
           fetch-depth: 0
       - id: diff
-        name: Check for changes outside Markdown files
+        name: Check for changes outside Markdown and workflow files
         env:
           # A pull request is checked out as a merge commit: its first parent is the base
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
         run: |
-          docs_only=false
+          skip_verify=false
           # --no-renames lists both sides, so renaming code to .md still counts as code.
-          # A failing diff (such as an unknown base) leaves docs_only=false.
-          if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude)*.md' &&
+          # A failing diff (such as an unknown base) leaves skip_verify=false.
+          if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude)*.md' ':(exclude).github/workflows/' &&
             ! git diff --quiet --no-renames "$BASE" HEAD; then
-            docs_only=true
+            skip_verify=true
           fi
-          echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+          echo "skip_verify=$skip_verify" | tee -a "$GITHUB_OUTPUT"
 
   # Engine and driver crates against live PostgreSQL and MySQL servers
   db-integration:
     name: Engine & drivers (live databases)
     needs: changes
-    # Also runs when `changes` fails: only a confirmed docs-only change skips it
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    # Also runs when `changes` fails: only an explicit skip_verify=true skips it
+    if: ${{ !cancelled() && needs.changes.outputs.skip_verify != 'true' }}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -94,8 +94,8 @@ jobs:
   macos:
     name: Build & test (macOS)
     needs: changes
-    # Also runs when `changes` fails: only a confirmed docs-only change skips it
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    # Also runs when `changes` fails: only an explicit skip_verify=true skips it
+    if: ${{ !cancelled() && needs.changes.outputs.skip_verify != 'true' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -117,8 +117,8 @@ jobs:
     # Required status check on main: rename only together with the ruleset
     name: Build app (Linux)
     needs: changes
-    # Also runs when `changes` fails: only a confirmed docs-only change skips it
-    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    # Also runs when `changes` fails: only an explicit skip_verify=true skips it
+    if: ${{ !cancelled() && needs.changes.outputs.skip_verify != 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

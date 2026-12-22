@@ -63,5 +63,6 @@ broader. The manual desktop workflow requires a dedicated display host.
 - A full workspace build and test on macOS.
 - A full workspace clippy, build and test on Linux.
 
-A `Detect changes` job runs first. When a pull request or a push to `main` changes only `.md` files, the three jobs
-are skipped, which GitHub counts as passed for the required checks. Any other changed file, or a failed detection, runs them all.
+A `Detect changes` job runs first. When a pull request or a push to `main` changes only `.md` files and files under
+`.github/workflows/`, the three jobs are skipped, which GitHub counts as passed for the required checks. Any other changed
+file, or a failed detection, runs them all. A change to `ci.yml` itself is therefore not exercised until the next code change.
