@@ -9,6 +9,7 @@ mod query_edit;
 mod read_only;
 mod script;
 pub mod session_monitor;
+mod transaction_state;
 mod transfer;
 
 use anyhow::{Context, Result};

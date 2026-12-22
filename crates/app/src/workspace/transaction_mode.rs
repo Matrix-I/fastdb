@@ -1,8 +1,12 @@
 use db_wire::DbDriverKind;
+use sql_intel::vendor_script::{ScriptDialect, skip_leading_comments};
 
 pub(super) const IMPLICIT_BEGIN_SQL: &str = "BEGIN";
 pub(super) const FAILED_TRANSACTION_STATE: &str =
     "Transaction failed; Rollback or ROLLBACK TO required";
+const LOST_TRANSACTION_COMMIT_ERROR: &str = "The session closed with an open transaction, so its \
+     changes may be lost and there is nothing to commit; run ROLLBACK or a query to continue in a \
+     new session";
 
 pub(super) fn client_managed(provider: DbDriverKind) -> bool {
     matches!(
@@ -31,6 +35,32 @@ pub(super) fn script_control(
 /// The tab's transaction state after `sql` runs, read with the provider's own lexing.
 pub(super) fn transaction_transition(provider: DbDriverKind, sql: &str) -> Option<&'static str> {
     sql_intel::session_transaction_transition(sql, provider == DbDriverKind::Postgres)
+}
+
+fn is_postgres_commit(sql: &str) -> bool {
+    transaction_transition(DbDriverKind::Postgres, sql) == Some("Idle")
+        && skip_leading_comments(sql, ScriptDialect::Postgres).is_ok_and(|sql| {
+            let word = sql.split(|ch: char| !ch.is_ascii_alphabetic()).next();
+            word.is_some_and(|word| {
+                word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("END")
+            })
+        })
+}
+
+/// Refuses a run that starts with a commit after its transaction was lost: a fresh PostgreSQL
+/// session answers it with only a warning, which would look as if the changes had been saved.
+pub(super) fn check_lost_transaction(
+    provider: DbDriverKind,
+    lost_transaction: bool,
+    statements: &[String],
+) -> Result<(), String> {
+    let commits = statements
+        .first()
+        .is_some_and(|sql| is_postgres_commit(sql));
+    if provider == DbDriverKind::Postgres && lost_transaction && commits {
+        return Err(LOST_TRANSACTION_COMMIT_ERROR.into());
+    }
+    Ok(())
 }
 
 pub(super) fn manual_statements(
@@ -82,7 +112,7 @@ pub(super) fn statement_is_plan(requested: bool, sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{manual_statements, transaction_transition};
+    use super::{check_lost_transaction, manual_statements, transaction_transition};
     use db_wire::script::{ScriptEvent, TabSession, run_tab_script};
     use db_wire::{DatabaseDriver, DbDriverKind, QueryResultPager, StreamEvent};
     use std::sync::Arc;
@@ -109,6 +139,43 @@ mod tests {
             transaction_transition(DbDriverKind::Oracle, "-- c\rCOMMIT"),
             None
         );
+    }
+
+    #[test]
+    fn a_lost_postgres_transaction_refuses_a_run_that_starts_with_commit() {
+        let check = |provider, lost, sql: &str| {
+            let statements = sql_intel::split_session_script(sql).unwrap();
+            check_lost_transaction(provider, lost, &statements)
+        };
+        for sql in [
+            "COMMIT",
+            "commit work;",
+            "END TRANSACTION",
+            "-- c\rcommit",
+            "/* a /* b */ */ -- c\n End",
+            "COMMIT; SELECT 1",
+        ] {
+            let error = check(DbDriverKind::Postgres, true, sql).expect_err(sql);
+            assert!(error.contains("nothing to commit"), "{error}");
+            assert!(error.contains("run ROLLBACK or a query"), "{error}");
+            for (provider, lost) in [
+                (DbDriverKind::Postgres, false),
+                (DbDriverKind::Sqlite, true),
+                (DbDriverKind::MySql, true),
+                (DbDriverKind::Oracle, true),
+            ] {
+                assert_eq!(check(provider, lost, sql), Ok(()), "{provider:?}: {sql:?}");
+            }
+        }
+        for sql in [
+            "ROLLBACK",
+            "/* c */ ABORT WORK",
+            "BEGIN",
+            "SELECT 1; COMMIT",
+            "-- commit\nSELECT 1",
+        ] {
+            assert_eq!(check(DbDriverKind::Postgres, true, sql), Ok(()), "{sql:?}");
+        }
     }
 
     async fn execute(

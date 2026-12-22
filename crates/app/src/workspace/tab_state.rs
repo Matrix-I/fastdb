@@ -60,6 +60,9 @@ pub struct TabState {
     pub(super) tab_session: Arc<db_wire::script::TabSession>,
     pub(super) context_session: Option<ConnectionSession>,
     pub(super) transaction_state: String,
+    /// The session closed while a transaction was open or failed, and no refusal has told
+    /// the user yet. Rollback, or the user's own SQL in a script tab, also settles it.
+    pub(super) lost_transaction: bool,
     pub(super) manual_transactions: bool,
     pub(super) session_isolation: Option<super::session_controls::IsolationLevel>,
     pub(super) script_status: Option<String>,
@@ -375,6 +378,7 @@ impl TabState {
             tab_session: Arc::default(),
             context_session: None,
             transaction_state: "Idle".into(),
+            lost_transaction: false,
             manual_transactions: false,
             session_isolation: None,
             script_status: None,
@@ -720,6 +724,17 @@ impl TabState {
 }
 
 impl TabState {
+    /// Every change of the transaction state goes through here, so that no lost transaction is
+    /// missed. Only the PostgreSQL decisions read the flag.
+    pub(super) fn set_transaction_state(&mut self, state: &str) {
+        if state == "Session closed"
+            && !matches!(self.transaction_state.as_str(), "Idle" | "Session closed")
+        {
+            self.lost_transaction = true;
+        }
+        self.transaction_state = state.into();
+    }
+
     pub(super) fn finish_row_save(
         &mut self,
         saved: &ui_grid::Changeset,
