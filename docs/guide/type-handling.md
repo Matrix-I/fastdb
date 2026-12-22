@@ -8,11 +8,14 @@
 Grid column auto-fit measures the first line of multiline text. The full value
 remains available for copying, viewing and editing.
 
-Select a loaded grid cell and click **Value editor**. Text, JSON and XML use a
-multiline source editor; binary columns use a `\x`-prefixed hex editor. The side
-viewer reads and formats values on one background worker. Both surfaces reject
-values above 256 KiB instead of silently editing a truncated preview. Read and
-encoding errors remain errors, distinct from SQL NULL.
+Select a loaded grid cell, open the **Panels** side panel and click **Value
+editor** in the Value toolbar. The button is dimmed while a cell is edited in
+place, for a row marked for deletion, while an operation runs or while the tab is
+disconnected. Text, JSON and XML use a multiline source editor; binary columns
+use a `\x`-prefixed hex editor. The side viewer reads and formats values on one
+background worker. Both surfaces reject values above 256 KiB instead of silently
+editing a truncated preview. Read and encoding errors remain errors, distinct
+from SQL NULL.
 
 **Apply to grid** stages one undoable change; use the table's **Save** to persist
 it in the existing transaction. Closing the editor discards its draft. Apply

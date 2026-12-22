@@ -13,7 +13,7 @@
 - **Table transactions acceptance.** Table tabs own dedicated physical sessions with Auto-Commit and Manual modes, Save/Commit/Rollback transaction boundaries, read-your-writes, and batch savepoint recovery; manual GUI verification is pending.
 
 - **Workspace header acceptance.** Separate title/toolbar/tab rows, always-visible transaction controls (Commit/Rollback disabled in Auto-Commit) and button-anchored menus are implemented; native dragging/zoom, narrow-window scrolling and popup placement await manual GUI acceptance. Smart commit remains unavailable.
-- **Menu bar and status bar acceptance.** File, Edit, SQL Editor, Window and Help menus (macOS) and the bottom status bar have automated coverage of their command routing and texts; GUI acceptance is pending. Linux has no menu bar yet; Find/Replace, Undo/Redo and the Navigate, Search and Database menus are not built.
+- **Menu bar and status bar acceptance.** File, Edit, SQL Editor, Window and Help menus (macOS) and the bottom status bar have automated coverage of their command routing and texts; GUI acceptance is pending. Linux has no menu bar yet; menu entries for Find/Replace and Undo/Redo, and the Navigate, Search and Database menus are not built.
 
 - **Navigator context menu acceptance.** Manual verification of menu placement, node-specific actions and metadata refresh is pending. Retest **Refresh** from the **Views** folder and from a view on PostgreSQL, MySQL, and SQLite. PostgreSQL schema and database deletion dialogs also await desktop acceptance.
 
@@ -68,6 +68,8 @@ The [audited roadmap](../ROADMAP.md) separates working paths, partial features, 
 - **Provider logo desktop acceptance.** PostgreSQL, MySQL and SQLite now use SVG artwork instead of 16px PNGs. Native SVG rendering and Retina appearance in the picker/navigator await manual GUI acceptance.
 
 - **SQL action rail acceptance.** Vertical icon buttons beside the line numbers, hover explanations, independent scrolling and Execute/Cancel presentation await manual desktop acceptance.
+
+- **SQL editor command menu and Value Editor acceptance.** The ⋯ menu's entries and enabled states, `Cmd/Ctrl + F`, `Cmd/Ctrl + /` and the rule for which cells the **Value editor** button opens have automated coverage; desktop acceptance is pending.
 
 - **Result rail label and icon acceptance.** Explicit label sizing, unmirrored glyph coordinates, left/right reading directions and the grid-and-gear Panels asset have automated coverage; the user confirmed the labels and Panels icon during desktop acceptance.
 
