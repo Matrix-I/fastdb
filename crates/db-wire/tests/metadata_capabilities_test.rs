@@ -59,6 +59,14 @@ fn declarations_match_implemented_provider_readers() {
     assert_eq!(sqlite.support(F::ForeignKeys), S::Available);
     assert_eq!(sqlite.support(F::Constraints), S::Available);
     assert_eq!(
+        sqlite.support(F::Catalog(CatalogSection::Triggers)),
+        S::Available
+    );
+    assert_eq!(
+        sqlite.support(F::Catalog(CatalogSection::Dependencies)),
+        S::NotImplemented
+    );
+    assert_eq!(
         sqlite.support(F::Catalog(CatalogSection::Permissions)),
         S::Unsupported
     );

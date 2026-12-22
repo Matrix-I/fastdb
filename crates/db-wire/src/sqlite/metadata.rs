@@ -1,5 +1,6 @@
 //! Native visible columns, including generated values omitted by table_info.
 use super::*;
+use crate::catalog::CatalogRow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 // Rowid aliases cannot store NULL. The legacy inline PRIMARY KEY DESC case
@@ -570,6 +571,61 @@ pub(super) fn relation_ddl(conn: &Connection, table: &str) -> Result<Option<Stri
         }
         Ok((count > 0).then_some(source))
     })
+}
+
+const RELATION_EXISTS: &str = "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema \
+     WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE)";
+
+// tbl_name keeps the letter case of the CREATE TRIGGER statement
+const TRIGGERS: &str = r#"
+SELECT name, CASE WHEN length(CAST(sql AS BLOB)) <= ?2 THEN sql END
+FROM main.sqlite_schema
+WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE
+ORDER BY name
+LIMIT ?3
+"#;
+
+/// Triggers of a table or view with their source, bounded like the relation DDL reader
+pub(super) fn triggers(conn: &Connection, table: &str) -> Result<Vec<CatalogRow>> {
+    const MAX_TRIGGERS: usize = 256;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let exists: bool = crate::sql_observer::observe!("SQLite", RELATION_EXISTS, |query| {
+        conn.query_row(query, [table], |row| row.get(0))
+    })?;
+    anyhow::ensure!(
+        exists,
+        "Relation {table} no longer exists; refresh the connection"
+    );
+    crate::sql_observer::observe!(
+        "SQLite",
+        TRIGGERS,
+        |query| {
+            let mut statement = conn.prepare(query)?;
+            let mut rows =
+                statement.query(rusqlite::params![table, MAX_BYTES, MAX_TRIGGERS + 1])?;
+            let mut triggers = Vec::new();
+            let mut bytes = 0;
+            while let Some(row) = rows.next()? {
+                anyhow::ensure!(
+                    triggers.len() < MAX_TRIGGERS,
+                    "Relation has more than {MAX_TRIGGERS} triggers"
+                );
+                let definition: String = row
+                    .get::<_, Option<String>>(1)?
+                    .context("Trigger source exceeds 1 MiB")?;
+                bytes += definition.len();
+                anyhow::ensure!(bytes <= MAX_BYTES, "Trigger source exceeds 1 MiB");
+                triggers.push(CatalogRow {
+                    name: row.get(0)?,
+                    kind: "Trigger".into(),
+                    definition,
+                    relation: None,
+                });
+            }
+            Ok(triggers)
+        },
+        |rows| Some(rows.len() as u64)
+    )
 }
 
 impl SqliteDriver {

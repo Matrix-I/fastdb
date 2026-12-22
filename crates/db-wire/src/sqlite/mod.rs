@@ -318,6 +318,7 @@ impl DatabaseDriver for SqliteDriver {
                 F::Indexes,
                 F::ForeignKeys,
                 F::TableDetails,
+                F::Catalog(C::Triggers),
             ],
             &[
                 F::Catalog(C::Partitions),
@@ -447,6 +448,27 @@ impl DatabaseDriver for SqliteDriver {
         tokio::task::spawn_blocking(move || metadata::relation_ddl(&conn.lock(), &table))
             .await
             .context("SQLite DDL metadata worker failed")?
+    }
+
+    async fn load_catalog_section(
+        &self,
+        schema: &str,
+        table: &str,
+        section: crate::catalog::CatalogSection,
+    ) -> Result<Option<Vec<crate::catalog::CatalogRow>>> {
+        if section != crate::catalog::CatalogSection::Triggers {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            schema == "main",
+            "SQLite triggers are available for the main schema"
+        );
+        let table = table.to_owned();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || metadata::triggers(&conn.lock(), &table))
+            .await
+            .context("SQLite trigger metadata worker failed")?
+            .map(Some)
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnMeta>> {
