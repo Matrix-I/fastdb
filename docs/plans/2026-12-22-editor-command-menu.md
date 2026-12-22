@@ -105,7 +105,7 @@ Invariant: every SQL editor command and the Value Editor that `docs/guide` descr
 - Consumes: `open_script_search(cx)`, `edit_script_lines(LineCommand, cx)`, `open_snippet_modal(cx)`, `toggle_history(cx)`, `import_script_file(cx)`, `save_script_copy(cx)`, `choose_sql_context(u64, ContextKind, &mut Window, cx)`, `open_script_action(bool, cx)`, `focus_script_editor(bool) -> bool`, `execution_busy(cx) -> bool`, `execution_log::TIMEOUT_SECONDS`.
 - Produces: `ScriptCommand` (enum, `Copy + PartialEq + Debug`), `ScriptMenu`, `Workspace::open_script_menu(u64, Bounds<Pixels>, Size<Pixels>)`, `Workspace::render_script_menu(ScriptMenu, &Window, &mut Context<Self>)`, `WorkspaceMenus::script_menu: Option<ScriptMenu>`.
 
-- [ ] **Write the failing tests.** Create `script_menu.rs` with only this test module, and add `mod script_menu;` after `mod script_lines;` in `mod.rs`:
+- [x] **Write the failing tests.** Create `script_menu.rs` with only this test module, and add `mod script_menu;` after `mod script_lines;` in `mod.rs`:
 
 ```rust
 #[cfg(test)]
@@ -356,9 +356,9 @@ mod tests {
 
 In `script_tools.rs`, add `"More…",` to the `labels` array of `every_rail_symbol_has_a_descriptive_explanation`.
 
-- [ ] **Run:** `cargo test -p fastdb-app script_menu`. Expect a compile failure: `Entry`, `MenuState`, `ScriptCommand`, `ScriptMenu`, `entries` and `TIMEOUT_LABELS` do not exist.
+- [x] **Run:** `cargo test -p fastdb-app script_menu`. Expect a compile failure: `Entry`, `MenuState`, `ScriptCommand`, `ScriptMenu`, `entries` and `TIMEOUT_LABELS` do not exist.
 
-- [ ] **Implement the menu.** In `script_lines.rs`, change the derive on `LineCommand` to `#[derive(Clone, Copy, Debug, PartialEq, Eq)]`. Put this above the test module in `script_menu.rs`:
+- [x] **Implement the menu.** In `script_lines.rs`, change the derive on `LineCommand` to `#[derive(Clone, Copy, Debug, PartialEq, Eq)]`. Put this above the test module in `script_menu.rs`:
 
 ```rust
 //! The editor rail's ⋯ menu: SQL tab commands without a rail button of their own.
@@ -686,7 +686,7 @@ impl Workspace {
 }
 ```
 
-- [ ] **Wire the state and rendering.** `workspace_state.rs`: add `pub script_menu: Option<super::script_menu::ScriptMenu>,` after `tx_menu`. `mod.rs`: add `script_menu: None,` after `tx_menu: None,` and, after the `tx_menu` render block:
+- [x] **Wire the state and rendering.** `workspace_state.rs`: add `pub script_menu: Option<super::script_menu::ScriptMenu>,` after `tx_menu`. `mod.rs`: add `script_menu: None,` after `tx_menu: None,` and, after the `tx_menu` render block:
 
 ```rust
         if let Some(menu) = self.menus.script_menu.clone() {
@@ -696,7 +696,7 @@ impl Workspace {
 
 `menu_command.rs`: add `|| self.menus.script_menu.is_some()` after the `tx_menu` line in `menu_blocked`.
 
-- [ ] **Add the rail button.** In `script_tools.rs`, add `"More…" => "⋯",` to `rail_symbol` and `"More…" => "More commands: find, comment, snippets, history, log, timeout and script files",` to `rail_explanation`. In `render_script_view` (`script_view.rs`), before `let toolbar`, add:
+- [x] **Add the rail button.** In `script_tools.rs`, add `"More…" => "⋯",` to `rail_symbol` and `"More…" => "More commands: find, comment, snippets, history, log, timeout and script files",` to `rail_explanation`. In `render_script_view` (`script_view.rs`), before `let toolbar`, add:
 
 ```rust
         let menu_tab_id = self.tabs[tab_idx].id;
@@ -739,7 +739,7 @@ and end the rail's builder chain, after the "Open plan JSON…" block, with:
             );
 ```
 
-- [ ] **Close it with Escape.** In `handle_workspace_key_down` (`keyboard.rs`), directly before `if self.navigator_filter_key(&event.keystroke, cx)`:
+- [x] **Close it with Escape.** In `handle_workspace_key_down` (`keyboard.rs`), directly before `if self.navigator_filter_key(&event.keystroke, cx)`:
 
 ```rust
         // Before the text handlers: Escape closes the popup and keeps the editor's selection
@@ -752,7 +752,7 @@ and end the rail's builder chain, after the "Open plan JSON…" block, with:
         }
 ```
 
-- [ ] **Take the keyboard from the Connections search field.** In `script_view.rs`, next to `focus_script_editor`:
+- [x] **Take the keyboard from the Connections search field.** In `script_view.rs`, next to `focus_script_editor`:
 
 ```rust
     /// Takes the keyboard from the Connections search field, which gets keys before the
@@ -772,7 +772,7 @@ In the editor container's `capture_any_mouse_down` handler, replace `this.focus_
                     }
 ```
 
-- [ ] **Harden the two History paths.** In `toggle_history` (`script_tools.rs`), replace the body up to and including the `let receiver` line with:
+- [x] **Harden the two History paths.** In `toggle_history` (`script_tools.rs`), replace the body up to and including the `let receiver` line with:
 
 ```rust
         let Some(tab) = self.tabs.get_mut(self.active_tab).filter(|t| t.is_script()) else {
@@ -802,11 +802,11 @@ In `recall_history`, before its `let Some(tab)`:
         self.blur_navigator_filter();
 ```
 
-- [ ] **Remove the `allow(dead_code)` attributes of the reconnected code:** the file-level ones in `script_lines.rs`, `script_search.rs`, `script_files.rs`, `snippet_modal.rs`, `query_history.rs` and `session_context.rs`; those on `edit_script_lines`, `toggle_history` and `open_script_action` in `script_tools.rs`; those on `script_file_dialog_busy` and `database_script` in `tab_state.rs`.
+- [x] **Remove the `allow(dead_code)` attributes of the reconnected code:** the file-level ones in `script_lines.rs`, `script_search.rs`, `script_files.rs`, `snippet_modal.rs`, `query_history.rs` and `session_context.rs`; those on `edit_script_lines`, `toggle_history` and `open_script_action` in `script_tools.rs`; those on `script_file_dialog_busy` and `database_script` in `tab_state.rs`.
 
-- [ ] **Run:** `cargo test -p fastdb-app script_menu` and `cargo test -p fastdb-app rail_tests`: PASS. Then `cargo clippy -p fastdb-app --all-targets -- -D warnings`: exit 0.
+- [x] **Run:** `cargo test -p fastdb-app script_menu` and `cargo test -p fastdb-app rail_tests`: PASS. Then `cargo clippy -p fastdb-app --all-targets -- -D warnings`: exit 0.
 
-- [ ] Ready to commit: the files above — "feat(app): reach sql editor commands from a rail menu"
+- [x] Ready to commit: the files above — "feat(app): reach sql editor commands from a rail menu"
 
 ### Task 2: Find and comment shortcuts
 
@@ -816,7 +816,7 @@ In `recall_history`, before its `let Some(tab)`:
 
 **Interfaces:** Consumes `ScriptCommand` and `LineCommand` from Task 1. Produces `fn editor_shortcut(key: &Keystroke) -> Option<ScriptCommand>`.
 
-- [ ] **Write the failing test** in `keyboard.rs`'s `tests` module:
+- [x] **Write the failing test** in `keyboard.rs`'s `tests` module:
 
 ```rust
     #[test]
@@ -844,9 +844,9 @@ In `recall_history`, before its `let Some(tab)`:
     }
 ```
 
-- [ ] **Run:** `cargo test -p fastdb-app find_and_comment_shortcuts`. Expect a compile failure: `editor_shortcut` does not exist.
+- [x] **Run:** `cargo test -p fastdb-app find_and_comment_shortcuts`. Expect a compile failure: `editor_shortcut` does not exist.
 
-- [ ] **Implement.** Above `impl Workspace` in `keyboard.rs`:
+- [x] **Implement.** Above `impl Workspace` in `keyboard.rs`:
 
 ```rust
 /// Shortcuts of the focused SQL editor that run a script command instead of editing text
@@ -882,9 +882,9 @@ with `use super::script_lines::LineCommand;` and `use super::script_menu::Script
                 }
 ```
 
-- [ ] **Run:** `cargo test -p fastdb-app keyboard`: PASS. The branch itself needs a live `Workspace`, which this crate cannot build in a test; Task 4 checks both keys in the app.
+- [x] **Run:** `cargo test -p fastdb-app keyboard`: PASS. The branch itself needs a live `Workspace`, which this crate cannot build in a test; Task 4 checks both keys in the app.
 
-- [ ] Ready to commit: `keyboard.rs` — "feat(app): add find and comment shortcuts to the sql editor"
+- [x] Ready to commit: `keyboard.rs` — "feat(app): add find and comment shortcuts to the sql editor"
 
 ### Task 3: Value Editor button in the Value panel
 
@@ -894,7 +894,7 @@ with `use super::script_lines::LineCommand;` and `use super::script_menu::Script
 
 **Interfaces:** Produces `pub(super) fn can_open(tab: &TabState) -> bool` in `value_editor.rs`. Consumes `open_value_editor(cx)`.
 
-- [ ] **Write the failing test** in `value_editor.rs`'s `tests` module:
+- [x] **Write the failing test** in `value_editor.rs`'s `tests` module:
 
 ```rust
     #[test]
@@ -933,9 +933,9 @@ with `use super::script_lines::LineCommand;` and `use super::script_menu::Script
     }
 ```
 
-- [ ] **Run:** `cargo test -p fastdb-app value_editor_opens_only`. Expect a compile failure: `can_open` does not exist.
+- [x] **Run:** `cargo test -p fastdb-app value_editor_opens_only`. Expect a compile failure: `can_open` does not exist.
 
-- [ ] **Implement `can_open`** above `impl Workspace` in `value_editor.rs`:
+- [x] **Implement `can_open`** above `impl Workspace` in `value_editor.rs`:
 
 ```rust
 /// Whether the focused grid cell can be shown in the Value Editor
@@ -958,7 +958,7 @@ pub(super) fn can_open(tab: &TabState) -> bool {
 
 In `open_value_editor`: remove its `#[allow(dead_code)]`; after `let Some(tab) = self.tabs.get(index) else { return; };` add `if !can_open(tab) { return; }`; delete the now duplicate `editing_cell`/`row_count` check and the `is_deleted` check.
 
-- [ ] **Add the button.** In `render_value_panel`, before the toolbar is built:
+- [x] **Add the button.** In `render_value_panel`, before the toolbar is built:
 
 ```rust
         let can_open_editor = self
@@ -989,11 +989,13 @@ and after the `btn-value-copy` child, in the same group:
                         }),
 ```
 
-- [ ] **Run:** `cargo test -p fastdb-app value_editor`: PASS. `cargo clippy -p fastdb-app --all-targets -- -D warnings`: exit 0.
+- [x] **Run:** `cargo test -p fastdb-app value_editor`: PASS. `cargo clippy -p fastdb-app --all-targets -- -D warnings`: exit 0.
 
-- [ ] Ready to commit: both files — "feat(app): open the value editor from the value panel"
+- [x] Ready to commit: both files — "feat(app): open the value editor from the value panel"
 
 ### Task 4: Verification & Docs
+
+**Progress (2026-12-22):** Tasks 1–3 are committed. After them, `cargo test -p fastdb-app` passed (536) and `cargo fmt --all --check` and workspace clippy were clean; the other crates are unchanged since a green baseline. Still open: every step below, then the independent review of the whole branch. Live provider tests were skipped (no `FASTDB_TEST_*` variables). Outside the Bash sandbox only: one db-wire socket test and two updater tests fail inside it.
 
 **Type:** docs · RED: n/a — no executable behavior, checked by diff review against the menu labels in Task 1
 
