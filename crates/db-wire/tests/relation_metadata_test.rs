@@ -612,3 +612,104 @@ async fn sqlite_relation_ddl_replays_ordinary_without_rowid_and_view_definitions
     assert_eq!(rows.get_cell(0, 1).as_deref(), Some(b"NULL".as_slice()));
     assert_eq!(rows.get_cell(0, 2).as_deref(), Some(b"".as_slice()));
 }
+
+#[tokio::test]
+async fn sqlite_numeric_declarations_are_numeric_in_metadata_and_results() {
+    use db_wire::DataType;
+    let driver = SqliteDriver::new_memory();
+    driver
+        .execute_schema_ddl(
+            "CREATE TABLE prices (a NUMERIC(10,2), b decimal(12, 4), c NUMERIC, d DECIMAL (5), \
+             e INTEGER(11), f VARCHAR(10), g NUMERICAL);
+             INSERT INTO prices VALUES (12.5, 1, 2, 3, 4, 'x', 'y')",
+        )
+        .await
+        .unwrap();
+    let expected = [
+        DataType::Numeric,
+        DataType::Numeric,
+        DataType::Numeric,
+        DataType::Numeric,
+        DataType::Numeric,
+        DataType::Text,
+        DataType::Text,
+    ];
+    let columns = driver.list_columns("main", "prices").await.unwrap();
+    assert_eq!(
+        columns.iter().map(|c| c.data_type).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(columns[0].raw_type.as_deref(), Some("NUMERIC(10,2)"));
+    let (pager, _, _) = driver.execute_query("SELECT * FROM prices").await.unwrap();
+    assert_eq!(
+        pager
+            .columns
+            .iter()
+            .map(|c| c.data_type)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(pager.get_cell(0, 0).as_deref(), Some(b"12.5".as_slice()));
+}
+
+#[tokio::test]
+async fn sqlite_number_declarations_are_numbers_in_metadata_and_results() {
+    use db_wire::DataType::{Float8, Int4, Int8, Numeric, Text};
+    let cases = [
+        ("INTEGER", Int4),
+        ("int", Int4),
+        ("BIGINT", Int8),
+        ("REAL", Float8),
+        ("float", Float8),
+        ("DOUBLE", Float8),
+        ("Double Precision", Float8),
+        ("REAL(8)", Float8),
+        ("FLOAT(24)", Float8),
+        ("DOUBLE(10,2)", Float8),
+        ("TINYINT", Numeric),
+        ("TINYINT(4)", Numeric),
+        ("smallint", Numeric),
+        ("SMALLINT(6)", Numeric),
+        ("MEDIUMINT", Numeric),
+        ("INT2", Numeric),
+        ("INT4", Numeric),
+        ("INT8", Numeric),
+        ("UNSIGNED BIG INT", Numeric),
+        ("INTEGER (11)", Numeric),
+        ("INT(11)", Numeric),
+        ("BIGINT(20)", Numeric),
+        // Often used as booleans, so they keep their text type
+        ("TINYINT(1)", Text),
+        ("tinyint ( 1 )", Text),
+        ("BOOL", Text),
+        ("BOOLEAN", Text),
+        // Not number declarations, although SQLite gives some of them a number affinity
+        ("POINT", Text),
+        ("VARCHAR(10)", Text),
+        ("BLOB(4)", Text),
+    ];
+    let declarations: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (declared, _))| format!("c{index} {declared}"))
+        .collect();
+    let driver = SqliteDriver::new_memory();
+    driver
+        .execute_schema_ddl(&format!(
+            "CREATE TABLE numbers ({})",
+            declarations.join(", ")
+        ))
+        .await
+        .unwrap();
+    let columns = driver.list_columns("main", "numbers").await.unwrap();
+    let (pager, _, _) = driver.execute_query("SELECT * FROM numbers").await.unwrap();
+    assert_eq!(columns.len(), cases.len());
+    assert_eq!(pager.columns.len(), cases.len());
+    for (index, (declared, expected)) in cases.iter().enumerate() {
+        assert_eq!(columns[index].data_type, *expected, "metadata: {declared}");
+        assert_eq!(
+            pager.columns[index].data_type, *expected,
+            "result: {declared}"
+        );
+    }
+}

@@ -84,6 +84,7 @@ fn validates_typed_values_without_host_timezone_or_numeric_rounding() {
         (DataType::Int4, "2147483647", "2147483648"),
         (DataType::Int8, "9223372036854775807", "9223372036854775808"),
         (DataType::Numeric, "+0.123456789012345678901e-40", "1e"),
+        (DataType::Numeric, "7", "abc"),
         (DataType::Float4, "1.5e2", "1e100"),
         (DataType::Float8, "1e200", "NaN"),
         (DataType::Date, "2024-02-29", "2025-02-29"),

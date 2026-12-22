@@ -96,6 +96,42 @@ mod dialect_tests {
     }
 }
 
+/// Whether `text` is a decimal number: optional sign, digits with an optional point, and
+/// an optional exponent
+pub fn is_decimal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut position = usize::from(bytes.first().is_some_and(|byte| b"+-".contains(byte)));
+    let mut digits = 0;
+    while bytes.get(position).is_some_and(u8::is_ascii_digit) {
+        position += 1;
+        digits += 1;
+    }
+    if bytes.get(position) == Some(&b'.') {
+        position += 1;
+        while bytes.get(position).is_some_and(u8::is_ascii_digit) {
+            position += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if bytes.get(position).is_some_and(|byte| b"eE".contains(byte)) {
+        position += 1;
+        if bytes.get(position).is_some_and(|byte| b"+-".contains(byte)) {
+            position += 1;
+        }
+        let start = position;
+        while bytes.get(position).is_some_and(u8::is_ascii_digit) {
+            position += 1;
+        }
+        if position == start {
+            return false;
+        }
+    }
+    position == bytes.len()
+}
+
 /// Parse explicit offsets or the UTC suffix emitted by the native PostgreSQL decoder.
 /// A naive timestamp is never assigned the host timezone.
 pub fn parse_timestamp_with_offset(
