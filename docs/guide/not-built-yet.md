@@ -74,3 +74,5 @@ The [audited roadmap](../ROADMAP.md) separates working paths, partial features, 
 - **Result rail label and icon acceptance.** Explicit label sizing, unmirrored glyph coordinates, left/right reading directions and the grid-and-gear Panels asset have automated coverage; the user confirmed the labels and Panels icon during desktop acceptance.
 
 - **Script result panel acceptance.** Initial result hiding and bounded per-tab vertical resizing have automated coverage; the user confirmed initial hiding, vertical resizing and closing the last result during desktop acceptance.
+
+- **Navigator folder and number column acceptance.** Folder visibility and loading, reloading after a metadata refresh and the choice of which columns are right-aligned have automated coverage; how the aligned cells are drawn was checked by hand only. Narrowing a number column by dragging its edge, **Refresh** while a Triggers folder is open, and the PostgreSQL and MySQL navigator trees with the new folders await manual desktop acceptance.

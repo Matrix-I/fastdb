@@ -1,4 +1,6 @@
 use super::*;
+use db_wire::catalog::CatalogSection;
+use db_wire::metadata::MetadataFeature;
 impl Workspace {
     pub(super) fn append_table_details(
         &self,
@@ -9,6 +11,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = &self.theme;
+        let flat = self.navigator_is_flat();
 
         // 1. Columns
         let col_key = format!("{}.columns", table_key);
@@ -32,7 +35,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .h(px(22.0))
-                .pl(px(86.0))
+                .pl(tree_indent(86.0, flat))
                 .pr_2()
                 .rounded_sm()
                 .hover(|s| s.bg(theme.bg_surface_hover))
@@ -68,7 +71,7 @@ impl Workspace {
                     nav_tree = nav_tree.child(
                         div()
                             .h(px(20.0))
-                            .pl(px(98.0))
+                            .pl(tree_indent(98.0, flat))
                             .flex()
                             .items_center()
                             .text_size(px(11.0))
@@ -131,7 +134,7 @@ impl Workspace {
                                 .items_center()
                                 .justify_between()
                                 .h(px(20.0))
-                                .pl(px(98.0))
+                                .pl(tree_indent(98.0, flat))
                                 .pr_2()
                                 .rounded_sm()
                                 .hover(|s| s.bg(theme.bg_surface_hover))
@@ -187,7 +190,7 @@ impl Workspace {
                 nav_tree = nav_tree.child(
                     div()
                         .h(px(20.0))
-                        .pl(px(98.0))
+                        .pl(tree_indent(98.0, flat))
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
@@ -219,7 +222,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .h(px(22.0))
-                .pl(px(86.0))
+                .pl(tree_indent(86.0, flat))
                 .pr_2()
                 .rounded_sm()
                 .hover(|s| s.bg(theme.bg_surface_hover))
@@ -290,7 +293,7 @@ impl Workspace {
                             .items_center()
                             .gap_1p5()
                             .h(px(20.0))
-                            .pl(px(98.0))
+                            .pl(tree_indent(98.0, flat))
                             .text_size(px(11.0))
                             .child(img("icons/constraint.svg").w(px(16.0)).h(px(16.0)))
                             .child(div().text_color(theme.text_primary).child(cname.clone()))
@@ -306,7 +309,7 @@ impl Workspace {
                 nav_tree = nav_tree.child(
                     div()
                         .h(px(20.0))
-                        .pl(px(98.0))
+                        .pl(tree_indent(98.0, flat))
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
@@ -341,7 +344,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .h(px(22.0))
-                .pl(px(86.0))
+                .pl(tree_indent(86.0, flat))
                 .pr_2()
                 .rounded_sm()
                 .hover(|s| s.bg(theme.bg_surface_hover))
@@ -376,7 +379,7 @@ impl Workspace {
                 nav_tree = nav_tree.child(
                     div()
                         .h(px(20.0))
-                        .pl(px(98.0))
+                        .pl(tree_indent(98.0, flat))
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
@@ -391,7 +394,7 @@ impl Workspace {
                             .items_center()
                             .gap_1p5()
                             .h(px(20.0))
-                            .pl(px(98.0))
+                            .pl(tree_indent(98.0, flat))
                             .text_size(px(11.0))
                             .child(img("icons/foreign_key.svg").w(px(16.0)).h(px(16.0)))
                             .child(div().text_color(theme.text_primary).child(fk_name.clone())),
@@ -422,7 +425,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .h(px(22.0))
-                .pl(px(86.0))
+                .pl(tree_indent(86.0, flat))
                 .pr_2()
                 .rounded_sm()
                 .hover(|s| s.bg(theme.bg_surface_hover))
@@ -490,7 +493,7 @@ impl Workspace {
                             .items_center()
                             .gap_1p5()
                             .h(px(20.0))
-                            .pl(px(98.0))
+                            .pl(tree_indent(98.0, flat))
                             .text_size(px(11.0))
                             .child(img("icons/table_index.svg").w(px(16.0)).h(px(16.0)))
                             .child(div().text_color(theme.text_primary).child(iname.clone())),
@@ -501,7 +504,7 @@ impl Workspace {
                 nav_tree = nav_tree.child(
                     div()
                         .h(px(20.0))
-                        .pl(px(98.0))
+                        .pl(tree_indent(98.0, flat))
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
@@ -512,22 +515,32 @@ impl Workspace {
         }
 
         // Remaining categories: Dependencies, References, Partitions, Triggers, Rules, Policies
-        let other_folders: [(&str, &str, &str, bool); 6] = [
-            ("dependencies", "Dependencies", "(No dependencies)", false),
-            ("references", "References", "(No references)", false),
-            ("partitions", "Partitions", "(No partitions)", true),
-            ("triggers", "Triggers", "(No triggers)", false),
-            ("rules", "Rules", "(No rules)", false),
-            ("policies", "Policies", "(No policies)", false),
-        ];
+        let session = self.connections.active();
+        let capabilities = session
+            .driver
+            .as_ref()
+            .map(|driver| driver.metadata_capabilities())
+            .unwrap_or_default();
 
-        for (f_id, f_label, f_empty, is_partition) in other_folders {
+        for folder in &super::catalog::FOLDERS {
+            let section = folder.section;
+            let catalog_key = (table_schema.clone(), table_name.clone(), section);
+            let f_id = folder.id;
             let cat_key = format!("{}.{}", table_key, f_id);
             let is_cat_exp = self
                 .connections
                 .navigator()
                 .nav_subfolder_expanded
                 .contains(&cat_key);
+            let Some(lines) = super::catalog::folder_lines(
+                session.nav_catalog.state(&catalog_key),
+                capabilities.support(MetadataFeature::Catalog(section)),
+                folder.empty,
+                is_cat_exp,
+            ) else {
+                continue;
+            };
+            let is_partition = section == CatalogSection::Partitions;
             let cat_key_toggle = cat_key.clone();
 
             nav_tree = nav_tree.child(
@@ -538,7 +551,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .h(px(22.0))
-                    .pl(px(86.0))
+                    .pl(tree_indent(86.0, flat))
                     .pr_2()
                     .rounded_sm()
                     .hover(|s| s.bg(theme.bg_surface_hover))
@@ -556,14 +569,22 @@ impl Workspace {
                                 theme.text_muted,
                                 theme.text_primary,
                                 cx,
-                                move |this, _| {
+                                move |this, cx| {
+                                    let owner = this.connections.active_connection_id.clone();
+                                    if let Some(owner) = owner {
+                                        this.connections
+                                            .session_mut(&owner)
+                                            .nav_catalog
+                                            .forget_failed(&catalog_key);
+                                    }
                                     toggle_key(
                                         &mut this
                                             .connections
                                             .navigator_mut()
                                             .nav_subfolder_expanded,
                                         &cat_key_toggle,
-                                    )
+                                    );
+                                    this.load_expanded_catalog_folders(cx);
                                 },
                             ))
                             .child(if is_partition {
@@ -571,20 +592,21 @@ impl Workspace {
                             } else {
                                 img("icons/folder.svg").w(px(16.0)).h(px(16.0))
                             })
-                            .child(div().text_color(theme.text_primary).child(f_label)),
+                            .child(div().text_color(theme.text_primary).child(section.label())),
                     ),
             );
 
-            if is_cat_exp {
+            for line in lines {
                 nav_tree = nav_tree.child(
                     div()
                         .h(px(20.0))
-                        .pl(px(98.0))
+                        .pl(tree_indent(98.0, flat))
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
                         .text_color(theme.text_muted)
-                        .child(f_empty),
+                        .whitespace_nowrap()
+                        .child(line),
                 );
             }
         }

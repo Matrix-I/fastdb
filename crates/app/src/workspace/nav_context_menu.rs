@@ -1,6 +1,11 @@
 use super::*;
 use db_wire::sql::schema_ddl::SchemaAction;
 
+/// Create Table… and Create View… need a connection that accepts writes
+fn can_create_objects(driver: Option<&Arc<dyn DatabaseDriver>>) -> bool {
+    driver.is_some_and(|driver| !driver.is_read_only())
+}
+
 #[derive(Debug, Clone)]
 pub enum NavContextTarget {
     Connection {
@@ -413,12 +418,8 @@ impl Workspace {
                 }
             }
             NavContextTarget::Schema { schema, .. } => {
-                let can_create = self
-                    .connections
-                    .session(&conn_id)
-                    .driver
-                    .as_ref()
-                    .is_some_and(|driver| !driver.is_read_only());
+                let can_create =
+                    can_create_objects(self.connections.session(&conn_id).driver.as_ref());
                 panel = panel
                     .child(item(
                         "nav-menu-schema-create-table",
@@ -609,12 +610,14 @@ impl Workspace {
             NavContextTarget::Folder {
                 schema, is_views, ..
             } => {
+                let can_create =
+                    can_create_objects(self.connections.session(&conn_id).driver.as_ref());
                 if !is_views {
                     panel = panel.child(item(
                         "nav-menu-folder-create-table",
                         "icons/table.svg",
                         "Create Table…",
-                        is_connected,
+                        can_create,
                         NavMenuAction::CreateTable { schema },
                         cx,
                     ));
@@ -623,7 +626,7 @@ impl Workspace {
                         "nav-menu-folder-create-view",
                         "icons/table.svg",
                         "Create View…",
-                        is_connected,
+                        can_create,
                         NavMenuAction::CreateView { schema },
                         cx,
                     ));
@@ -926,6 +929,26 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::NavContextTarget;
+
+    #[test]
+    fn objects_can_be_created_only_on_a_connected_writable_driver() {
+        use db_wire::{ConnectionConfig, DatabaseDriver, SqliteDriver};
+        let writable: std::sync::Arc<dyn DatabaseDriver> =
+            std::sync::Arc::new(SqliteDriver::new_memory());
+        // A read-only connection opens an existing file; an empty one is a valid database
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let read_only: std::sync::Arc<dyn DatabaseDriver> = std::sync::Arc::new(
+            SqliteDriver::new(ConnectionConfig {
+                database: file.path().to_string_lossy().into_owned(),
+                read_only: true,
+                ..ConnectionConfig::default()
+            })
+            .unwrap(),
+        );
+        assert!(super::can_create_objects(Some(&writable)));
+        assert!(!super::can_create_objects(Some(&read_only)));
+        assert!(!super::can_create_objects(None));
+    }
 
     #[test]
     fn refresh_is_available_on_the_views_folder_and_view_only_when_connected() {

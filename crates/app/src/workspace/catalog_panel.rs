@@ -43,6 +43,28 @@ impl PropertySection {
         })
     }
 }
+/// Reads one section; every outcome, a timeout included, becomes a state to show
+pub(super) async fn fetch_catalog_section(
+    driver: Arc<dyn DatabaseDriver>,
+    schema: String,
+    table: String,
+    section: CatalogSection,
+) -> CatalogState {
+    let result = db_wire::run_on_shared_runtime(async move {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            driver.load_catalog_section(&schema, &table, section),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Catalog load timed out"))?
+    })
+    .await;
+    match result {
+        Ok(Some(rows)) => CatalogState::Ready(Arc::new(rows)),
+        Ok(None) => CatalogState::Unavailable(MetadataSupport::NotImplemented),
+        Err(error) => CatalogState::Failed(MetadataState::from_error(&error)),
+    }
+}
 impl Workspace {
     pub(super) fn ensure_catalog_section(&mut self, index: usize, cx: &mut Context<Self>) {
         let generation = self.tab_session(index).metadata_generation;
@@ -169,15 +191,7 @@ impl Workspace {
         tab.catalog.sections.insert(section, CatalogState::Loading);
         let expected = driver.clone();
         cx.spawn(async move |this, cx| {
-            let result = db_wire::run_on_shared_runtime(async move {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    driver.load_catalog_section(&schema, &table, section),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("Catalog load timed out"))?
-            })
-            .await;
+            let state = fetch_catalog_section(driver, schema, table, section).await;
             let _ = this.update(cx, |this, cx| {
                 let session = this.connections.session(&owner);
                 if session.metadata_generation != generation
@@ -194,14 +208,7 @@ impl Workspace {
                 if tab.catalog.generation != generation {
                     return;
                 }
-                tab.catalog.sections.insert(
-                    section,
-                    match result {
-                        Ok(Some(rows)) => CatalogState::Ready(Arc::new(rows)),
-                        Ok(None) => CatalogState::Unavailable(MetadataSupport::NotImplemented),
-                        Err(error) => CatalogState::Failed(MetadataState::from_error(&error)),
-                    },
-                );
+                tab.catalog.sections.insert(section, state);
                 cx.notify();
             });
         })

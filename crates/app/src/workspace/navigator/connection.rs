@@ -148,6 +148,14 @@ impl Workspace {
         );
 
         if is_conn_exp {
+            if self.navigator_is_flat() {
+                // SQLite always has the schema "main", also when it holds no relation yet
+                const SQLITE_SCHEMA: &str = "main";
+                let schemas = self.connections.active().schema_tree.clone();
+                let tables = schemas.get(SQLITE_SCHEMA).map(Vec::as_slice).unwrap_or(&[]);
+                return self.append_relation_folders(nav_tree, SQLITE_SCHEMA, tables, cx);
+            }
+
             // Level 1: "Databases" Folder
             let is_dbs_exp = filtering || self.connections.navigator().nav_databases_expanded;
             nav_tree = nav_tree.child(

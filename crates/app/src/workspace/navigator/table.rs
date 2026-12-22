@@ -7,6 +7,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let theme = &self.theme;
+        let flat = self.navigator_is_flat();
 
         let table_schema = t.schema.clone();
         let table_name = t.name.clone();
@@ -37,7 +38,7 @@ impl Workspace {
             .items_center()
             .justify_between()
             .h(px(22.0))
-            .pl(px(74.0))
+            .pl(tree_indent(74.0, flat))
             .pr_2()
             .rounded_sm()
             .hover(|s| s.bg(theme.bg_surface_hover))
@@ -120,7 +121,7 @@ impl Workspace {
                             },
                             theme.text_primary,
                             cx,
-                            move |this, _| {
+                            move |this, cx| {
                                 if this
                                     .connections
                                     .navigator_mut()
@@ -140,6 +141,7 @@ impl Workspace {
                                         .navigator_mut()
                                         .nav_subfolder_expanded
                                         .insert(format!("{}.columns", t_key_for_chev));
+                                    this.load_expanded_catalog_folders(cx);
                                 }
                             },
                         ))

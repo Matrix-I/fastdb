@@ -291,6 +291,7 @@ pub(super) struct ConnectionSession {
     pub table_columns: Arc<super::object_search::ColumnMap>,
     pub table_constraints: HashMap<(String, String), Vec<(String, String)>>,
     pub table_indexes: HashMap<(String, String), Vec<String>>,
+    pub nav_catalog: super::navigator::NavCatalog,
 }
 impl ConnectionSession {
     /// Primary and foreign key columns of a table, once its metadata is loaded
@@ -315,6 +316,7 @@ impl Default for ConnectionSession {
             table_columns: Arc::default(),
             table_constraints: HashMap::new(),
             table_indexes: HashMap::new(),
+            nav_catalog: Default::default(),
         }
     }
 }
