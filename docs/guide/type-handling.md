@@ -33,6 +33,9 @@ duplicate keys. XML stays as source text because formatting can change significa
 whitespace; schema-aware XML validation is not provided. The server validates
 native column types and constraints on Save.
 
+Leaving a NULL or default cell in the inline editor without entering text changes
+nothing. To store an empty string there, use **Empty value** in the Value editor.
+
 **Load file** and **Save file** run bounded I/O on workers. Text files use the
 selected UTF-8, UTF-16 LE or UTF-16 BE encoding with strict decoding; binary files
 always contain exact bytes. Invalid or oversized input leaves the draft intact.
