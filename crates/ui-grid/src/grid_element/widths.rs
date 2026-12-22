@@ -45,7 +45,7 @@ impl VirtualDataGrid {
                         Self::estimate_text_width(width_measure_line(&col.name), 12.0) * 1.1;
                     let badge_w =
                         Self::estimate_text_width(dbeaver_type_badge(col.data_type), 10.0) * 1.1;
-                    let is_pk = col.is_primary_key || col.name.eq_ignore_ascii_case("id");
+                    let is_pk = is_primary_key_column(col, &self.key_columns);
                     let is_sorted = self.ordering.iter().any(|o| o.column == col.name);
                     header_cell_width(badge_w, name_w, is_pk, is_sorted.then_some(9.0))
                 });
@@ -164,7 +164,7 @@ impl VirtualDataGrid {
             .map(|col| {
                 let badge_w = text_width(dbeaver_type_badge(col.data_type), 10.0, FontWeight::BOLD);
                 let name_w = text_width(width_measure_line(&col.name), 12.0, FontWeight::SEMIBOLD);
-                let is_pk = col.is_primary_key || col.name.eq_ignore_ascii_case("id");
+                let is_pk = is_primary_key_column(col, &self.key_columns);
                 let sort_glyph = self
                     .ordering
                     .iter()

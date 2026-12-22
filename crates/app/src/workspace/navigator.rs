@@ -1,9 +1,25 @@
 use super::*;
 use gpui::prelude::FluentBuilder;
 
+/// Width of the Databases, database, Schemas and schema levels a flat tree leaves out
+const FLAT_TREE_SHIFT: f32 = 48.0;
+
+/// Left padding of a row, from its padding in the full tree
+fn tree_indent(depth_px: f32, flat: bool) -> Pixels {
+    px(if flat {
+        depth_px - FLAT_TREE_SHIFT
+    } else {
+        depth_px
+    })
+}
+
 impl Workspace {
     /// DBeaver-style database navigator tree in the left sidebar
     pub(super) fn render_navigator(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // Folders stay open across a refresh; load them once per metadata generation
+        if self.navigator_catalog_is_stale() {
+            self.load_expanded_catalog_folders(cx);
+        }
         let theme = self.theme.clone();
         let theme = &theme;
         div()
@@ -127,6 +143,11 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// Whether the active connection's tree has no database and schema levels
+    fn navigator_is_flat(&self) -> bool {
+        !self.connections.active().kind.has_schema_levels()
+    }
+
     /// Connection node action: expand/collapse the active connection, otherwise
     /// switch to it (reusing it when already open) or connect.
     fn toggle_or_connect(&mut self, conn_id: &str, cx: &mut Context<Self>) {
@@ -176,6 +197,8 @@ fn toggle_key(set: &mut HashSet<String>, key: &str) {
     }
 }
 
+mod catalog;
+pub(super) use catalog::NavCatalog;
 mod connection;
 mod details;
 mod schema;

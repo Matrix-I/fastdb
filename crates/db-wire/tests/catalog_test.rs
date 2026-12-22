@@ -29,6 +29,96 @@ async fn unsupported_catalog_is_not_an_empty_loaded_section() {
             .is_none()
     );
 }
+#[tokio::test]
+async fn sqlite_triggers_belong_to_their_relation_and_keep_their_source() {
+    let driver = SqliteDriver::new_memory();
+    driver
+        .execute_schema_ddl(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, note TEXT);
+             CREATE TABLE \"odd ' name\" (id INTEGER);
+             CREATE VIEW recent AS SELECT * FROM orders;
+             CREATE TRIGGER trg_b AFTER INSERT ON Orders BEGIN SELECT 1; END;
+             CREATE TRIGGER trg_a BEFORE DELETE ON orders BEGIN SELECT 2; END;
+             CREATE TRIGGER trg_view INSTEAD OF INSERT ON recent BEGIN SELECT 3; END;",
+        )
+        .await
+        .unwrap();
+    let triggers = async |table: &str| {
+        driver
+            .load_catalog_section("main", table, CatalogSection::Triggers)
+            .await
+    };
+    let rows = triggers("orders").await.unwrap().unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["trg_a", "trg_b"]
+    );
+    assert_eq!(rows[0].kind, "Trigger");
+    assert_eq!(
+        rows[0].definition,
+        "CREATE TRIGGER trg_a BEFORE DELETE ON orders BEGIN SELECT 2; END"
+    );
+    assert_eq!(rows[0].relation, None);
+    let rows = triggers("recent").await.unwrap().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "trg_view");
+    assert_eq!(triggers("odd ' name").await.unwrap(), Some(vec![]));
+    let error = triggers("missing").await.unwrap_err();
+    assert!(error.to_string().contains("no longer exists"), "{error}");
+    let error = driver
+        .load_catalog_section("temp", "orders", CatalogSection::Triggers)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("main schema"), "{error}");
+}
+
+#[tokio::test]
+async fn sqlite_trigger_reader_reports_its_limits() {
+    let driver = SqliteDriver::new_memory();
+    let mut ddl = String::from("CREATE TABLE busy (id INTEGER);");
+    for index in 0..257 {
+        ddl.push_str(&format!(
+            "CREATE TRIGGER t{index} AFTER INSERT ON busy BEGIN SELECT 1; END;"
+        ));
+    }
+    driver.execute_schema_ddl(&ddl).await.unwrap();
+    let error = driver
+        .load_catalog_section("main", "busy", CatalogSection::Triggers)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("256 triggers"), "{error}");
+}
+
+#[tokio::test]
+async fn sqlite_trigger_reader_limits_source_bytes() {
+    let driver = SqliteDriver::new_memory();
+    let trigger = |name: &str, table: &str, bytes: usize| {
+        format!(
+            "CREATE TRIGGER {name} AFTER INSERT ON {table} BEGIN SELECT '{}'; END;",
+            "x".repeat(bytes)
+        )
+    };
+    let ddl = [
+        "CREATE TABLE single (id INTEGER); CREATE TABLE pair (id INTEGER);".to_owned(),
+        trigger("huge", "single", 1024 * 1024),
+        trigger("half_a", "pair", 600 * 1024),
+        trigger("half_b", "pair", 600 * 1024),
+    ]
+    .concat();
+    driver.execute_schema_ddl(&ddl).await.unwrap();
+    for table in ["single", "pair"] {
+        let error = driver
+            .load_catalog_section("main", table, CatalogSection::Triggers)
+            .await
+            .map(|rows| rows.map(|rows| rows.len()))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds 1 MiB"),
+            "{table}: {error}"
+        );
+    }
+}
+
 #[test]
 fn postgres_catalog_sections_read_actual_objects_and_navigation_targets() {
     let Some(config) = config() else {

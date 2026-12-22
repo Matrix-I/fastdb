@@ -1,5 +1,5 @@
 use gpui::*;
-use mem_engine::QueryResultPager;
+use mem_engine::{ColumnMeta, QueryResultPager};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -202,6 +202,49 @@ pub fn dbeaver_type_badge(data_type: mem_engine::DataType) -> &'static str {
         mem_engine::DataType::Bytea => "0x",
         mem_engine::DataType::Unknown => "?",
     }
+}
+
+/// Names of the key columns of the table a result was read from. Drivers do not flag the
+/// keys in the columns of a result, so they come from the table's catalog columns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyColumns {
+    primary: HashSet<String>,
+    foreign: HashSet<String>,
+}
+
+impl KeyColumns {
+    pub fn from_columns(columns: &[ColumnMeta]) -> Self {
+        let names = |is_key: fn(&ColumnMeta) -> bool| {
+            columns
+                .iter()
+                .filter(|column| is_key(column))
+                .map(|column| column.name.clone())
+                .collect()
+        };
+        Self {
+            primary: names(|column| column.is_primary_key),
+            foreign: names(|column| column.is_foreign_key),
+        }
+    }
+}
+
+/// Whether the header marks the column with the key icon
+pub fn is_primary_key_column(column: &ColumnMeta, keys: &KeyColumns) -> bool {
+    column.is_primary_key
+        || keys.primary.contains(&column.name)
+        || column.name.eq_ignore_ascii_case("id")
+}
+
+/// Whether a column's cells are drawn against the right edge, so digits line up. Keys are
+/// identifiers rather than quantities and stay on the left, as in DBeaver.
+pub fn is_right_aligned(column: &ColumnMeta, keys: &KeyColumns) -> bool {
+    use mem_engine::DataType::*;
+    matches!(
+        column.data_type,
+        Int2 | Int4 | Int8 | Float4 | Float8 | Numeric
+    ) && !is_primary_key_column(column, keys)
+        && !column.is_foreign_key
+        && !keys.foreign.contains(&column.name)
 }
 
 impl VirtualDataGrid {

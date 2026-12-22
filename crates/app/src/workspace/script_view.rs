@@ -119,6 +119,7 @@ impl Workspace {
         let split_dragging = tab.result_split.is_dragging();
         let editor_focused = tab.editor_focused;
         let editor_scroll = tab.editor.scroll_handle.clone();
+        tab.editor.error_range = tab.failed_range();
         let editor = div()
             .flex()
             .flex_col()
@@ -376,7 +377,7 @@ impl Workspace {
             column = column.child(strip);
         }
         if let Some(message) = last_error {
-            column = column.child(self.render_error_banner(&message));
+            column = column.child(self.render_error_banner(tab_idx, &message, cx));
         }
 
         if has_plan {
@@ -552,15 +553,25 @@ impl Workspace {
         })
     }
 
-    /// Red strip with the message of the last failed run
-    pub(super) fn render_error_banner(&self, message: &str) -> impl IntoElement + use<> {
+    /// Red strip with the message of the last failed run. In a SQL tab it leads to the failed
+    /// statement and to the execution log.
+    pub(super) fn render_error_banner(
+        &self,
+        tab_idx: usize,
+        message: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        const MAX_TEXT_HEIGHT: f32 = 160.0;
+        let tab = &self.tabs[tab_idx];
+        let tab_id = tab.id;
+        let failed = tab.failed_range().map(|range| range.start);
+        let show_log = tab.is_script() && !tab.show_execution_log;
         div()
             .flex()
             .flex_none()
             .items_start()
             .gap_2()
             .w_full()
-            .max_h(px(96.0))
             .px_3()
             .py_2()
             .bg(rgba(0xf8514926))
@@ -568,8 +579,38 @@ impl Workspace {
             .border_color(rgb(0xf85149))
             .text_size(px(12.0))
             .text_color(rgb(0xff7b72))
-            .overflow_hidden()
             .child(div().flex_none().child("✕"))
-            .child(div().flex_1().child(message.to_string()))
+            .child(
+                div()
+                    .id("error-banner-text")
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(MAX_TEXT_HEIGHT))
+                    .overflow_y_scroll()
+                    .child(message.to_string()),
+            )
+            .children(failed.map(|offset| {
+                super::script_tools::tool("Go to Error").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if this.tabs.get(this.active_tab).map(|tab| tab.id) == Some(tab_id)
+                            && this.focus_script_editor(true)
+                        {
+                            this.blur_navigator_filter();
+                            this.tabs[this.active_tab].editor.go_to(offset);
+                        }
+                        cx.notify();
+                    },
+                ))
+            }))
+            .children(show_log.then(|| {
+                super::script_tools::tool("Show log").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                            tab.show_execution_log = true;
+                        }
+                        cx.notify();
+                    },
+                ))
+            }))
     }
 }

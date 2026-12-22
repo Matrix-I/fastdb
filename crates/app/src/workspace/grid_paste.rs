@@ -146,14 +146,7 @@ fn valid_text(kind: DataType, value: &str) -> bool {
         DataType::Int8 => value.parse::<i64>().is_ok(),
         DataType::Float4 => value.parse::<f32>().is_ok_and(f32::is_finite),
         DataType::Float8 => value.parse::<f64>().is_ok_and(f64::is_finite),
-        DataType::Numeric => {
-            let value = value.strip_prefix(['-', '+']).unwrap_or(value);
-            value.bytes().any(|byte| byte.is_ascii_digit())
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
-                && value.bytes().filter(|byte| *byte == b'.').count() <= 1
-        }
+        DataType::Numeric => db_wire::value::is_decimal(value),
         DataType::Json => serde_json::from_str::<serde_json::Value>(value).is_ok(),
         DataType::Uuid => {
             value.len() == 36
@@ -358,6 +351,20 @@ mod tests {
     use db_wire::{ColumnMeta, DataType, QueryResultPager};
     use std::sync::Arc;
     use ui_grid::{GridCoord, VirtualDataGrid};
+
+    #[test]
+    fn numeric_columns_refuse_text_that_is_not_a_number() {
+        for value in [
+            "12.50", "-3", "+0.1", "7", ".5", "5.", "1.5E+3", "1e5", "-2E-7",
+        ] {
+            assert!(super::valid_text(DataType::Numeric, value), "{value}");
+        }
+        for value in [
+            "abc", "", "1.2.3", "12,5", "-", ".", "1e", "1e+", "e5", "1e5.2", "NaN", "inf",
+        ] {
+            assert!(!super::valid_text(DataType::Numeric, value), "{value}");
+        }
+    }
 
     #[test]
     fn paste_validates_entire_block_and_undoes_as_one_edit() {

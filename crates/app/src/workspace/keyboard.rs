@@ -1,7 +1,7 @@
 use ui_core::history::UndoKey;
 
 use super::script_lines::LineCommand;
-use super::script_menu::{ScriptCommand, ScriptMenu};
+use super::script_menu::ScriptCommand;
 use super::*;
 
 fn clear_navigator_selection_on_escape(
@@ -15,8 +15,8 @@ fn clear_navigator_selection_on_escape(
     true
 }
 
-/// An open script menu takes every key; only Escape does something, closing it
-fn script_menu_key(menu: &mut Option<ScriptMenu>, key: &Keystroke) -> bool {
+/// An open popup menu takes every key; only Escape does something, closing it
+fn popup_menu_key<T>(menu: &mut Option<T>, key: &Keystroke) -> bool {
     if menu.is_none() {
         return false;
     }
@@ -238,10 +238,10 @@ impl Workspace {
             return;
         }
         // Before the text handlers: Escape closes the popup and keeps the editor's selection
-        if script_menu_key(&mut self.menus.script_menu, &event.keystroke) {
-            if self.menus.script_menu.is_none() {
-                cx.notify();
-            }
+        if popup_menu_key(&mut self.menus.script_menu, &event.keystroke)
+            || popup_menu_key(&mut self.menus.export_menu, &event.keystroke)
+        {
+            cx.notify();
             return;
         }
         if self.navigator_filter_key(&event.keystroke, cx) {
@@ -942,7 +942,7 @@ mod tests {
     #[test]
     fn an_open_script_menu_takes_every_key_and_closes_on_escape() {
         use super::super::script_menu::menu_for_tab;
-        use super::script_menu_key;
+        use super::popup_menu_key;
         let key = |text: &str| Keystroke::parse(text).unwrap();
         let mut menu = Some(menu_for_tab(
             &mut TabState::blank(1),
@@ -951,13 +951,13 @@ mod tests {
         ));
 
         for other in ["a", "cmd-enter", "ctrl-enter"] {
-            assert!(script_menu_key(&mut menu, &key(other)), "{other}");
+            assert!(popup_menu_key(&mut menu, &key(other)), "{other}");
             assert!(menu.is_some(), "{other}");
         }
-        assert!(script_menu_key(&mut menu, &key("escape")));
+        assert!(popup_menu_key(&mut menu, &key("escape")));
         assert!(menu.is_none());
-        assert!(!script_menu_key(&mut menu, &key("escape")));
-        assert!(!script_menu_key(&mut menu, &key("a")));
+        assert!(!popup_menu_key(&mut menu, &key("escape")));
+        assert!(!popup_menu_key(&mut menu, &key("a")));
     }
 
     #[test]

@@ -483,7 +483,7 @@ impl Workspace {
 
                 if active_subtab == TableSubTab::Data
                     && let Some(message) = self.tabs[active_tab_idx].current_result.last_error.clone() {
-                        center_col = center_col.child(self.render_error_banner(&message));
+                        center_col = center_col.child(self.render_error_banner(active_tab_idx, &message, cx));
                     }
 
                 // D. Main View Body depending on active_subtab
@@ -553,7 +553,7 @@ impl Workspace {
             .text_size(px(11.0))
             .text_color(theme.text_muted)
             .child(self.render_edit_toolbar(cx))
-            .child(self.render_export_toolbar(tab_idx, cx))
+            .child(self.render_export_button(tab_idx, cx))
             .child(
                 ui_editor::line_input::pick_surface(
                     div(),

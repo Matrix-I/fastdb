@@ -198,6 +198,7 @@ impl Workspace {
         else {
             return;
         };
+        tab.track_active_statement();
         let statement = tab.editor.active_statement();
         let params = sql_intel::extract_parameters_with_dialect(
             &statement,

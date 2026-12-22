@@ -1,5 +1,6 @@
 use super::session_controls::{SessionSetting, isolation_levels};
 use super::*;
+use gpui::prelude::FluentBuilder;
 
 type MenuAction = Box<dyn Fn(&mut Workspace, &mut Context<Workspace>) + 'static>;
 
@@ -42,6 +43,7 @@ enum TransactionControlTarget {
     ModeIcon,
     ModeLabel,
     MenuArrow,
+    LogIcon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +58,9 @@ fn route_transaction_control(
     menu_enabled: bool,
 ) -> TransactionControlAction {
     match target {
-        TransactionControlTarget::ModeLabel => TransactionControlAction::OpenTransactionLog,
+        TransactionControlTarget::ModeLabel | TransactionControlTarget::LogIcon => {
+            TransactionControlAction::OpenTransactionLog
+        }
         TransactionControlTarget::ModeIcon | TransactionControlTarget::MenuArrow => {
             if menu_enabled {
                 TransactionControlAction::OpenModeMenu
@@ -120,32 +124,24 @@ impl Workspace {
             }
         };
         let bounds = ScrollHandle::new();
-        let control_bg = if manual {
-            theme.bg_surface_selected
-        } else {
-            theme.bg_editor
-        };
         let bind_target =
             |id: &'static str, target: TransactionControlTarget, trigger: gpui::Div| {
                 let trigger = trigger.id(id);
                 match route_transaction_control(target, enabled) {
                     TransactionControlAction::OpenModeMenu => {
                         let bounds = bounds.clone();
-                        trigger
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.bg_surface_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_transaction_menu(
-                                        tab_idx,
-                                        bounds.bounds(),
-                                        window.viewport_size(),
-                                    );
-                                    cx.notify();
-                                }),
-                            )
+                        trigger.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_transaction_menu(
+                                    tab_idx,
+                                    bounds.bounds(),
+                                    window.viewport_size(),
+                                );
+                                cx.notify();
+                            }),
+                        )
                     }
                     TransactionControlAction::OpenTransactionLog => trigger
                         .cursor_pointer()
@@ -160,16 +156,23 @@ impl Workspace {
                     TransactionControlAction::Disabled => trigger.opacity(0.4),
                 }
             };
+        let tooltip = |text: &'static str| {
+            move |_: &mut Window, cx: &mut App| -> AnyView {
+                cx.new(|_| super::script_tools::ToolTip(text.into())).into()
+            }
+        };
+        // Icon and arrow open the same menu, so they highlight together
         let mode_menu_button = div()
             .id("transaction-mode-button")
             .flex()
             .flex_none()
             .items_center()
             .h(px(26.0))
-            .border_1()
-            .border_color(theme.border)
             .rounded_xs()
-            .bg(control_bg)
+            .when(enabled, |button| {
+                button.hover(|s| s.bg(theme.bg_surface_hover))
+            })
+            .tooltip(tooltip("Transaction mode"))
             .track_scroll(&bounds)
             .child(bind_target(
                 "btn-transaction-menu",
@@ -195,7 +198,7 @@ impl Workspace {
                     .pr_2()
                     .child("▾"),
             ));
-        let log_button = bind_target(
+        let mode_label = bind_target(
             "btn-transaction-log",
             TransactionControlTarget::ModeLabel,
             div()
@@ -205,13 +208,27 @@ impl Workspace {
                 .justify_center()
                 .h(px(26.0))
                 .px_2p5()
-                .min_w(px(58.0))
+                .min_w(px(90.0))
                 .border_1()
                 .border_color(theme.border)
                 .rounded_xs()
-                .bg(control_bg)
                 .child(transaction_mode_label(manual)),
-        );
+        )
+        .tooltip(tooltip("Transaction log"));
+        let log_button = bind_target(
+            "btn-transaction-log-icon",
+            TransactionControlTarget::LogIcon,
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded_xs()
+                .child(img("icons/transaction_log.svg").w(px(16.0)).h(px(16.0))),
+        )
+        .tooltip(tooltip("Transaction log"));
         div()
             .flex()
             .flex_none()
@@ -233,6 +250,7 @@ impl Workspace {
                 cx,
             ))
             .child(mode_menu_button)
+            .child(mode_label)
             .child(log_button)
     }
 
@@ -487,6 +505,7 @@ mod tests {
             include_str!("../../../../assets/icons/transaction_manual.svg"),
             include_str!("../../../../assets/icons/transaction_commit.svg"),
             include_str!("../../../../assets/icons/transaction_rollback.svg"),
+            include_str!("../../../../assets/icons/transaction_log.svg"),
         ] {
             assert!(asset.contains("viewBox=\"0 0 16 16\""));
             assert!(asset.contains("<path"));
@@ -539,5 +558,11 @@ mod tests {
             route_transaction_control(Target::ModeLabel, false),
             Action::OpenTransactionLog
         );
+        for menu_enabled in [true, false] {
+            assert_eq!(
+                route_transaction_control(Target::LogIcon, menu_enabled),
+                Action::OpenTransactionLog
+            );
+        }
     }
 }

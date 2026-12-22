@@ -49,7 +49,7 @@ impl VirtualDataGrid {
                 let is_resizing = resizing_col == Some(col_idx);
                 let resizer = make_resizer(col_idx, width);
                 let badge_str = dbeaver_type_badge(col.data_type);
-                let is_pk = col.is_primary_key || col.name.eq_ignore_ascii_case("id");
+                let is_pk = is_primary_key_column(col, &self.key_columns);
                 let sort_glyph = self
                     .ordering
                     .iter()

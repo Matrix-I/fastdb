@@ -24,6 +24,13 @@ impl VirtualDataGrid {
         let total_rows_usize = total_rows as usize;
         let vertical_scroll_handle = self.vertical_scroll_handle.clone();
         let pager_clone = self.pager.clone();
+        let right_aligned: Vec<bool> = self.pager.as_ref().map_or_else(Vec::new, |pager| {
+            pager
+                .columns
+                .iter()
+                .map(|column| is_right_aligned(column, &self.key_columns))
+                .collect()
+        });
         let column_widths_clone = self.column_widths.clone();
         let selection = self.selection_display_range();
         let changeset_clone = self.changeset.clone();
@@ -223,6 +230,12 @@ impl VirtualDataGrid {
                                 }
                                 if is_null || is_deleted {
                                     cell_div = cell_div.text_color(theme_text_muted);
+                                }
+                                if right_aligned.get(c).copied().unwrap_or(false) {
+                                    // Takes the free space on the left. `justify_end` would push a
+                                    // number wider than its column out on the left and hide its
+                                    // leading digits.
+                                    cell_div = cell_div.child(div().flex_1());
                                 }
                                 cell_div = cell_div.child(display_text);
 

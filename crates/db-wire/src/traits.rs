@@ -57,6 +57,12 @@ impl DbDriverKind {
         )
     }
 
+    /// Whether objects are browsed through databases and schemas. A SQLite connection is one
+    /// file with one schema, so its tables sit directly under the connection.
+    pub fn has_schema_levels(self) -> bool {
+        self != Self::Sqlite
+    }
+
     pub fn supports_ssh(self) -> bool {
         matches!(self, Self::Postgres | Self::MySql | Self::MariaDb)
     }

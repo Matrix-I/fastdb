@@ -420,7 +420,7 @@ summaries are loaded separately.
 A SQLite 3.46.0 fixture with 1,000 unrelated tables and 60 target columns used
 native virtual metadata scans plus a small ORDER BY sort, not user-table data
 scans. Query-plan/profile evidence is recorded in the completion plan. Native
-SQLite relation DDL reads the stored table or view definition plus explicit indexes and triggers for the selected object. It caps source at 1 MiB and 256 objects. MySQL reads the selected table or view with [SHOW CREATE TABLE](https://dev.mysql.com/doc/refman/8.4/en/show-create-table.html) and caps displayed source at 1 MiB. Remaining relation metadata and PostgreSQL relation kinds are tracked in the roadmap.
+SQLite relation DDL reads the stored table or view definition plus explicit indexes and triggers for the selected object. It caps source at 1 MiB and 256 objects. The SQLite trigger reader is limited to 256 triggers and 1 MiB per relation and does not list TEMP triggers. MySQL reads the selected table or view with [SHOW CREATE TABLE](https://dev.mysql.com/doc/refman/8.4/en/show-create-table.html) and caps displayed source at 1 MiB. Remaining relation metadata and PostgreSQL relation kinds are tracked in the roadmap.
 
 PostgreSQL integration tests also accept `FASTDB_TEST_PG_PASSWORD` when the local
 test server requires password authentication. Leave it unset for trust/peer setups.
@@ -571,7 +571,7 @@ Unlisted readers default to not implemented; unsupported is a separate state.
 | PostgreSQL | Columns, constraints, indexes, FK mappings, native table details, all seven optional catalog sections | Native detail/DDL relation-kind limits above still apply. |
 | MySQL | Columns, constraint details, index details, FK mappings/actions, base-table statistics | Complete native source remains in the DDL tab. Extended sections remain open. PostgreSQL Rules/Policies are unsupported. |
 | MariaDB | Columns, constraint names/types, index names, FK mappings | Native details and extended sections are not implemented. PostgreSQL Rules/Policies are unsupported. |
-| SQLite | Columns, constraint summaries, index details, FK mappings and actions, stored row estimates | Partitions, Rules/Policies and database ACLs are unsupported. |
+| SQLite | Columns, constraint summaries, index details, FK mappings and actions, stored row estimates, triggers | Partitions, Rules/Policies and database ACLs are unsupported. |
 | ODBC presets | Columns | Constraint/index/FK/detail and extended catalog readers are not implemented. No live validation is implied. |
 
 MySQL Statistics reads stored row estimates, data/index lengths and table

@@ -166,7 +166,11 @@ impl Workspace {
                             let available_viewport_h = grid_viewport_height(f32::from(window.viewport_size().height));
                             let is_running_query = self.operations.is_running();
                             let search_open = self.result_search.is_some();
+                            let tab = &self.tabs[active_tab_idx];
+                            let key_columns = tab.schema_name.as_deref().zip(tab.table_name.as_deref())
+                                .and_then(|(schema, table)| self.tab_session(active_tab_idx).key_columns(schema, table));
                             let tab = &mut self.tabs[active_tab_idx];
+                            tab.current_result.grid.set_key_columns(key_columns);
                             tab.current_result.grid.update_viewport_width(available_viewport_w);
                             tab.current_result.grid.update_viewport_height(available_viewport_h);
                             tab.current_result.grid.measure_widths(window);

@@ -210,11 +210,24 @@ impl SqliteDriver {
 
 /// Maps a declared column type to the engine's DataType
 fn sqlite_decl_data_type(decl_type: &str) -> DataType {
-    match decl_type.to_uppercase().as_str() {
-        "INTEGER" | "INT" => DataType::Int4,
-        "BIGINT" => DataType::Int8,
-        "REAL" | "FLOAT" | "DOUBLE" => DataType::Float8,
-        "BLOB" => DataType::Bytea,
+    let declared = decl_type.to_uppercase();
+    let (base, arguments) = match declared.split_once('(') {
+        Some((base, rest)) => (base.trim(), Some(rest.trim_end_matches(')').trim())),
+        None => (declared.as_str(), None),
+    };
+    match (base, arguments) {
+        ("INTEGER" | "INT", None) => DataType::Int4,
+        ("BIGINT", None) => DataType::Int8,
+        // Often a boolean, so it is not presented as a number
+        ("TINYINT", Some("1")) => DataType::Text,
+        // SQLite does not enforce the declared size, so any integer can be stored
+        (
+            "INTEGER" | "INT" | "BIGINT" | "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT2" | "INT4"
+            | "INT8" | "UNSIGNED BIG INT" | "NUMERIC" | "DECIMAL",
+            _,
+        ) => DataType::Numeric,
+        ("REAL" | "FLOAT" | "DOUBLE" | "DOUBLE PRECISION", _) => DataType::Float8,
+        ("BLOB", None) => DataType::Bytea,
         _ => DataType::Text,
     }
 }
@@ -305,6 +318,7 @@ impl DatabaseDriver for SqliteDriver {
                 F::Indexes,
                 F::ForeignKeys,
                 F::TableDetails,
+                F::Catalog(C::Triggers),
             ],
             &[
                 F::Catalog(C::Partitions),
@@ -434,6 +448,27 @@ impl DatabaseDriver for SqliteDriver {
         tokio::task::spawn_blocking(move || metadata::relation_ddl(&conn.lock(), &table))
             .await
             .context("SQLite DDL metadata worker failed")?
+    }
+
+    async fn load_catalog_section(
+        &self,
+        schema: &str,
+        table: &str,
+        section: crate::catalog::CatalogSection,
+    ) -> Result<Option<Vec<crate::catalog::CatalogRow>>> {
+        if section != crate::catalog::CatalogSection::Triggers {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            schema == "main",
+            "SQLite triggers are available for the main schema"
+        );
+        let table = table.to_owned();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || metadata::triggers(&conn.lock(), &table))
+            .await
+            .context("SQLite trigger metadata worker failed")?
+            .map(Some)
     }
 
     async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnMeta>> {

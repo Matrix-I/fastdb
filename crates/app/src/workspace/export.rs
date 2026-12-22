@@ -14,7 +14,7 @@ pub(super) struct ExportState {
     pub cancel: Option<tokio::sync::watch::Sender<bool>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExportFormat {
     Csv,
     Sql,
@@ -176,7 +176,7 @@ fn can_export_tab(tab: &TabState, query_running: bool) -> bool {
 }
 
 impl Workspace {
-    fn can_export(&self, index: usize) -> bool {
+    pub(super) fn can_export(&self, index: usize) -> bool {
         self.tabs
             .get(index)
             .is_some_and(|tab| can_export_tab(tab, self.operations.is_running()))
@@ -253,7 +253,12 @@ impl Workspace {
         .detach();
     }
 
-    fn export_all_result(&mut self, index: usize, format: ExportFormat, cx: &mut Context<Self>) {
+    pub(super) fn export_all_result(
+        &mut self,
+        index: usize,
+        format: ExportFormat,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_export(index) {
             return;
         }
@@ -435,109 +440,6 @@ impl Workspace {
             relation: None,
         };
         self.open_transfer_modal(source, columns, cx);
-    }
-
-    pub(super) fn render_export_toolbar(
-        &self,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let enabled = self.can_export(index);
-        let theme = self.theme.clone();
-        let mut toolbar = div().flex().flex_none().items_center().gap_1();
-        if self.tabs[index].export.cancel.is_some() {
-            let cancel_theme = self.theme.clone();
-            return toolbar
-                .child(
-                    div()
-                        .id("export-cancel")
-                        .px_1()
-                        .rounded_xs()
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(cancel_theme.bg_surface_hover))
-                        .child("Cancel export")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_full_export(index, cx);
-                        })),
-                )
-                .child(div().child(self.tabs[index].export.message.clone().unwrap_or_default()));
-        }
-        for (label, format, is_all) in [
-            ("Export CSV", ExportFormat::Csv, false),
-            ("Export SQL", ExportFormat::Sql, false),
-            ("Export JSON", ExportFormat::Json, false),
-            ("Export HTML", ExportFormat::Html, false),
-            ("Export Markdown", ExportFormat::Markdown, false),
-            ("Export All (CSV)", ExportFormat::Csv, true),
-            ("Export All (SQL)", ExportFormat::Sql, true),
-        ] {
-            let mut button = div().id(label).px_1().rounded_xs().child(label);
-            if enabled {
-                button = button
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.bg_surface_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_all {
-                            this.export_all_result(index, format, cx);
-                        } else {
-                            this.export_result(index, format, cx);
-                        }
-                    }));
-            } else {
-                button = button.opacity(0.4);
-            }
-            toolbar = toolbar.child(button);
-        }
-        let transfer_theme = self.theme.clone();
-        let mut transfer_btn = div()
-            .id("toolbar-transfer")
-            .px_1()
-            .rounded_xs()
-            .child("Transfer…");
-        if enabled {
-            transfer_btn = transfer_btn
-                .cursor_pointer()
-                .hover(move |s| s.bg(transfer_theme.bg_surface_hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_result_transfer(index, cx);
-                }));
-        } else {
-            transfer_btn = transfer_btn.opacity(0.4);
-        }
-        toolbar = toolbar.child(transfer_btn);
-        if let Some(table) = self.tabs[index].table_name.clone() {
-            let schema = self.tabs[index]
-                .schema_name
-                .clone()
-                .unwrap_or_else(|| "public".to_string());
-            let conn_id = self.tabs[index]
-                .connection_id
-                .clone()
-                .or_else(|| self.connections.active_connection_id.clone());
-            let import_theme = self.theme.clone();
-            let import_btn = div()
-                .id("toolbar-import-csv")
-                .px_1()
-                .rounded_xs()
-                .cursor_pointer()
-                .hover(move |s| s.bg(import_theme.bg_surface_hover))
-                .child("Import CSV…")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(ref cid) = conn_id {
-                        this.open_import_modal(cid, &schema, &table, cx);
-                    }
-                }));
-            toolbar = toolbar.child(import_btn);
-        }
-        toolbar.child(div().child(
-            if self.tabs[index].current_result.grid.changeset.is_dirty()
-                || self.tabs[index].current_result.grid.editing_cell.is_some()
-            {
-                "(save/cancel edits first)"
-            } else {
-                "(loaded or full source)"
-            },
-        ))
     }
 }
 
