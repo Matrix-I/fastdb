@@ -57,8 +57,11 @@ broader. The manual desktop workflow requires a dedicated display host.
 
 ## Continuous integration
 
-[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs three jobs:
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs three verification jobs:
 
 - The engine and driver crates against `postgres:16` and `mysql:8.4` service containers, with `FASTDB_REQUIRE_DB_TESTS` set.
 - A full workspace build and test on macOS.
 - A full workspace clippy, build and test on Linux.
+
+A `Detect changes` job runs first. When a pull request or a push to `main` changes only `.md` files, the three jobs
+are skipped, which GitHub counts as passed for the required checks. Any other changed file, or a failed detection, runs them all.
