@@ -403,10 +403,11 @@ fn scan_parameters(sql: &str, dialect: ParamDialect) -> Vec<SqlParameter> {
                 let next = b[i + 1];
                 // Must begin with an ASCII letter or underscore, not another @ or :
                 if next.is_ascii_alphabetic() || next == b'_' {
-                    i += 2;
-                    while i < len && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                        i += 1;
-                    }
+                    // Letters of any script, so no part of the name stays behind in the SQL.
+                    let rest = &sql[i + 1..];
+                    i += 1 + rest
+                        .find(|c: char| !c.is_alphanumeric() && c != '_')
+                        .unwrap_or(rest.len());
                     let name = sql[start..i].to_string();
                     params.push(SqlParameter {
                         name,
@@ -2188,6 +2189,21 @@ mod tests {
     #[test]
     fn named_parameters_do_not_count_towards_the_question_mark_numbering() {
         assert_eq!(names(":a, ?, ?2, ?", SQLITE), vec![":a", "?1", "?2", "?3"]);
+    }
+
+    #[test]
+    fn named_parameters_with_non_ascii_letters_are_replaced_as_whole_tokens() {
+        for name in [":größe", "@größe", ":tên_2"] {
+            assert_eq!(
+                substitute_parameters_with_dialect(
+                    &format!("SELECT * FROM t WHERE a = {name}\u{a0}AND b = 1"),
+                    &[bind(name, ParamType::Integer, "5")],
+                    SQLITE
+                ),
+                Ok("SELECT * FROM t WHERE a = 5\u{a0}AND b = 1".to_string()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
