@@ -74,9 +74,9 @@ Scores are out of 10, given by the pass that reviewed the area, against the goal
 
 | ID | Area | Finding | Effort | Evidence | Status |
 | --- | --- | --- | --- | --- | --- |
-| [H-01](#h-01) | Data | Leaving a NULL cell unchanged in the grid editor saves an empty string | S | Read once | Open |
-| [H-02](#h-02) | Data | Numbered placeholder `?1` is only half replaced, so the wrong value is sent | S | Reproduced | Open |
-| [H-03](#h-03) | Data | A PostgreSQL COMMIT that the server rolled back is reported as success | M | Read + challenged | Open |
+| [H-01](#h-01) | Data | Leaving a NULL cell unchanged in the grid editor saves an empty string | S | Read once | Fixed in 00d990a (#73) |
+| [H-02](#h-02) | Data | Numbered placeholder `?1` is only half replaced, so the wrong value is sent | S | Reproduced | Fixed in #75 |
+| [H-03](#h-03) | Data | A PostgreSQL COMMIT that the server rolled back is reported as success | M | Read + challenged | Fixed in a6873e4 (#74) |
 | [H-04](#h-04) | Data | MySQL and SQLite binary columns are treated as text | M | Read + challenged | Open |
 | [H-05](#h-05) | Data | SQL export and Copy as SQL INSERT corrupt binary values without a warning | S | Reproduced | Open |
 | [H-06](#h-06) | Connections | A MySQL localhost profile ignores its port and can reach another server | S | Read + challenged | Open |
@@ -99,10 +99,10 @@ Scores are out of 10, given by the pass that reviewed the area, against the goal
 | [M-06](#m-06) | Drivers | MySQL reads only the first result set, and a later error hits the next statement | M | Read + challenged | Open |
 | [M-07](#m-07) | Drivers | MySQL DDL over 15 seconds is reported as failed while the server may finish it | M | Read + challenged | Open |
 | [M-08](#m-08) | Drivers | PostgreSQL types without a decoder appear as wire-format hex | M | Read + challenged | Open |
-| [M-09](#m-09) | Data | Float parameters lose the decimal point and extra digits | S | Reproduced | Open |
+| [M-09](#m-09) | Data | Float parameters lose the decimal point and extra digits | S | Reproduced | Fixed in #75 |
 | [M-10](#m-10) | Data | Changing a PostgreSQL column type resets its collation | S | Read once | Open |
 | [M-11](#m-11) | Data | Administration statements run with a forced search_path | S | Read once | Open |
-| [M-12](#m-12) | Scripts | A script that cannot be read at startup becomes an empty tab and is then overwritten | S | Read + challenged | Open |
+| [M-12](#m-12) | Scripts | A script that cannot be read at startup becomes an empty tab and is then overwritten | S | Read + challenged | Fixed in 00d990a (#73) |
 | [M-13](#m-13) | Transfer | Transferring a BLOB fails or decodes wrong bytes when it is valid UTF-8 | S | Read + challenged | Open |
 | [M-14](#m-14) | Transfer | SQLite INTEGER is limited to 32 bits in import, transfer and paste | S | Read + challenged | Open |
 | [M-15](#m-15) | Transfer | Export All and Transfer write the whole source to temporary disk | M | Read + challenged | Open |
@@ -115,7 +115,7 @@ Scores are out of 10, given by the pass that reviewed the area, against the goal
 | [M-22](#m-22) | UI performance | The value panel is not virtualized | M | Read + challenged | Open |
 | [M-23](#m-23) | UI performance | Cmd/Ctrl+C on a large selection blocks the window | S | Read + challenged | Open |
 | [M-24](#m-24) | Engine | The 64 MiB page budget is per result, not per application | M | Read + challenged | Open |
-| [M-25](#m-25) | SQL editor | Autocomplete stops after the first qualified name in a script | S | Reproduced | Open |
+| [M-25](#m-25) | SQL editor | Autocomplete stops after the first qualified name in a script | S | Reproduced | Fixed in #75 |
 | [M-26](#m-26) | SQL editor | PostgreSQL SQL tabs refuse triggers, procedures and plain strings with a backslash | M | Read + challenged | Open |
 | [M-27](#m-27) | Connections | Connecting fails when listing the tables takes too long | M | Read + challenged | Open |
 | [M-28](#m-28) | Features | Backup, restore and maintenance never appear for MySQL and SQLite | S | Read + challenged | Open |
