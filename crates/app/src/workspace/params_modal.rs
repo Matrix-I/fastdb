@@ -71,14 +71,22 @@ pub(super) fn collect_bound_values(
         }
         push(&binding.value_text);
         push(binding.value_text.trim());
-        // Other types are written as numbers or keywords (`TRUE`), which must stay readable.
-        if !matches!(binding.param_type, ParamType::String | ParamType::Date) {
+        // Other types are written as typed or as keywords (`TRUE`), which must stay readable.
+        if !matches!(
+            binding.param_type,
+            ParamType::String | ParamType::Date | ParamType::Float
+        ) {
             continue;
         }
         let Ok(literal) = format_param_value(binding.param_type, &binding.value_text, dialect)
         else {
             continue;
         };
+        if binding.param_type == ParamType::Float {
+            // `12` is written as `12.0` and `-12` as `(-12.0)`; a server echoes the number alone.
+            push(literal.trim_matches(['(', ')']));
+            continue;
+        }
         push(&literal);
         // SQL Server splits a value after a backslash that precedes a line break into several
         // quoted parts, and a syntax error echoes only one of them.
@@ -980,6 +988,39 @@ mod tests {
             values,
             vec!["yes", "-5", "it's", "'it''s'", "2024-01-02", "'2024-01-02'"]
         );
+    }
+
+    #[test]
+    fn float_values_are_redacted_in_the_form_written_into_the_sql() {
+        for (typed, echoed) in [
+            ("12", "12.0"),
+            (".5", "0.5"),
+            ("-7", "-7.0"),
+            ("1e+5", "1e5"),
+        ] {
+            let bindings = vec![ParamInputState {
+                name: "p".into(),
+                param_type: ParamType::Float,
+                value_text: typed.into(),
+                value_caret: 0,
+                value_anchor: None,
+                value_history: LineHistory::default(),
+            }];
+            let rules = RedactionRules {
+                statements: Vec::new(),
+                values: collect_bound_values(
+                    &bindings,
+                    super::param_dialect(db_wire::DbDriverKind::Postgres),
+                ),
+            };
+            for value in [typed, echoed] {
+                assert_eq!(
+                    redact_error(&format!("invalid value: \"{value}\""), &rules),
+                    "invalid value: \"<redacted>\"",
+                    "{typed:?}"
+                );
+            }
+        }
     }
 
     #[test]

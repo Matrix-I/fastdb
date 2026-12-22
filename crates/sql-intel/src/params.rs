@@ -662,6 +662,26 @@ fn signed_number_literal(text: String) -> String {
     }
 }
 
+/// Writes a validated finite number with the digits as typed, since printing the parsed f64 would
+/// round them. A whole number gets `.0`, so the server does not read it as an integer. Every `+`
+/// is dropped: it carries no meaning, and `+` is an allowed script delimiter (vendor_script.rs),
+/// which must not occur inside a bound value.
+fn float_literal(number: &str) -> String {
+    let (sign, unsigned) = match number.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", number.strip_prefix('+').unwrap_or(number)),
+    };
+    let (mantissa, exponent) =
+        unsigned.split_at(unsigned.find(['e', 'E']).unwrap_or(unsigned.len()));
+    let or_zero = |digits: &str| if digits.is_empty() { "0" } else { digits }.to_string();
+    let mantissa = match mantissa.split_once('.') {
+        Some((whole, fraction)) => format!("{}.{}", or_zero(whole), or_zero(fraction)),
+        None if exponent.is_empty() => format!("{mantissa}.0"),
+        None => mantissa.to_string(),
+    };
+    format!("{sign}{mantissa}{}", exponent.replace('+', ""))
+}
+
 /// Characters a date/time value may contain: enough for ISO 8601, time zones, month names in
 /// any script and keywords such as `infinity`, and none that can end or escape a literal in any
 /// provider.
@@ -698,7 +718,7 @@ pub fn format_param_value(
                 return Err("Float value cannot be empty (use NULL for missing values)".into());
             }
             match trimmed.parse::<f64>() {
-                Ok(f) if f.is_finite() => Ok(signed_number_literal(f.to_string())),
+                Ok(f) if f.is_finite() => Ok(signed_number_literal(float_literal(trimmed))),
                 _ => Err(format!("Invalid finite float format: '{trimmed}'")),
             }
         }
@@ -2214,5 +2234,66 @@ mod tests {
                 "{dialect:?}"
             );
         }
+    }
+
+    fn float(value: &str) -> Result<String, String> {
+        format_param_value(ParamType::Float, value, ParamDialect::default())
+    }
+
+    /// Checks every case before failing, so one wrong value does not hide the others.
+    fn assert_floats(cases: &[(&str, &str)]) {
+        let actual: Vec<_> = cases.iter().map(|(v, _)| (*v, float(v))).collect();
+        let expected: Vec<_> = cases.iter().map(|(v, e)| (*v, Ok(e.to_string()))).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn float_params_keep_the_typed_digits() {
+        assert_floats(&[
+            ("5.0", "5.0"),
+            (" 5.0 ", "5.0"),
+            ("12345678901234567.89", "12345678901234567.89"),
+            ("12345.60", "12345.60"),
+            ("-5.0", "(-5.0)"),
+            ("1e5", "1e5"),
+            ("1E-7", "1E-7"),
+        ]);
+    }
+
+    #[test]
+    fn float_params_without_a_fraction_or_exponent_get_one() {
+        assert_floats(&[("5", "5.0"), ("-5", "(-5.0)"), ("+5", "5.0")]);
+    }
+
+    /// `+` is an allowed script delimiter, so a bound value never writes it
+    /// (vendor_script.rs).
+    #[test]
+    fn float_params_are_written_in_a_form_every_server_reads() {
+        assert_floats(&[
+            ("5.", "5.0"),
+            (".5", "0.5"),
+            ("-.5", "(-0.5)"),
+            ("+.5", "0.5"),
+            ("5.e3", "5.0e3"),
+            ("1e+5", "1e5"),
+        ]);
+    }
+
+    #[test]
+    fn float_params_reject_everything_but_finite_decimal_numbers() {
+        for value in [
+            "inf", "-inf", "nan", "infinity", "1e400", ".", "e5", "1_000", "0x10", "1,5",
+            "5 OR 1=1", "",
+        ] {
+            assert!(float(value).is_err(), "{value:?}: {:?}", float(value));
+        }
+    }
+
+    #[test]
+    fn whole_float_param_does_not_turn_a_division_into_an_integer_one() {
+        assert_eq!(
+            substitute_parameters("SELECT :t / 2", &[bind(":t", ParamType::Float, "5.0")]),
+            Ok("SELECT 5.0 / 2".to_string())
+        );
     }
 }
