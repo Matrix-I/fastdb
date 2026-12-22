@@ -31,6 +31,7 @@ mod diagram_positions;
 mod drop_object_modal;
 mod execution_log;
 mod export;
+mod export_menu;
 mod fetch_plan;
 mod filter_builder;
 mod filter_suggest;
@@ -374,6 +375,7 @@ impl Workspace {
                 grid_context_menu: None,
                 tx_menu: None,
                 script_menu: None,
+                export_menu: None,
             },
         };
 
@@ -630,6 +632,9 @@ impl Render for Workspace {
         }
         if let Some(menu) = self.menus.script_menu.clone() {
             root = root.child(self.render_script_menu(menu, window, cx));
+        }
+        if let Some(menu) = self.menus.export_menu.clone() {
+            root = root.child(self.render_export_menu(menu, window, cx));
         }
 
         // 4. Modal Dialog: Database Connection Setup

@@ -553,7 +553,7 @@ impl Workspace {
             .text_size(px(11.0))
             .text_color(theme.text_muted)
             .child(self.render_edit_toolbar(cx))
-            .child(self.render_export_toolbar(tab_idx, cx))
+            .child(self.render_export_button(tab_idx, cx))
             .child(
                 ui_editor::line_input::pick_surface(
                     div(),
