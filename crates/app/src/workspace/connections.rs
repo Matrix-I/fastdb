@@ -799,6 +799,8 @@ impl Workspace {
     }
 }
 
+pub(super) const DISCONNECTED_STATUS: &str = "Session closed by disconnect";
+
 fn disconnect_tabs_for_connection(tabs: &mut [TabState], conn_id: &str) {
     for tab in tabs {
         if tab.connection_id.as_deref() == Some(conn_id) {
@@ -812,8 +814,8 @@ fn disconnect_tabs_for_connection(tabs: &mut [TabState], conn_id: &str) {
             }
             tab.current_result.query_edit_driver = None;
             super::data_edit::clear_pending_edit_guard_error(tab);
-            tab.transaction_state = "Session closed".into();
-            tab.script_status = Some("Session closed by disconnect".into());
+            tab.set_transaction_state("Session closed");
+            tab.script_status = Some(DISCONNECTED_STATUS.into());
         }
     }
 }
@@ -1091,11 +1093,17 @@ mod metadata_tests {
         unrelated_conn.current_result.last_error =
             Some("Save or Cancel row edits before continuing".into());
 
+        dirty_target.transaction_state = "In transaction".into();
+        unrelated_conn.transaction_state = "In transaction".into();
         let mut tabs = [clean_target, dirty_target, unrelated_conn];
         super::disconnect_tabs_for_connection(&mut tabs, "conn_a");
 
         assert_eq!(tabs[0].current_result.last_error, None);
         assert_eq!(tabs[0].transaction_state, "Session closed");
+        assert_eq!(
+            tabs.each_ref().map(|tab| tab.lost_transaction),
+            [false, true, false]
+        );
         assert!(
             tabs[1].current_result.last_error.is_some(),
             "dirty matching tab keeps its guard banner"

@@ -106,18 +106,25 @@ impl TransactionState {
         }
     }
 
-    pub(super) fn after_error(self, kind: StatementKind, code: &SqlState) -> Self {
-        if *code == SqlState::IN_FAILED_SQL_TRANSACTION {
-            return Self::Failed;
-        }
-        match (self, kind) {
+    /// `code` is None when the client, not the server, raised the error.
+    pub(super) fn after_error(self, code: Option<&SqlState>) -> Self {
+        match (self, code) {
+            (_, Some(code)) if *code == SqlState::IN_FAILED_SQL_TRANSACTION => Self::Failed,
             (Self::Idle, _) => Self::Idle,
-            // A commit that ran and failed, for example on a deferred constraint, has ended the
-            // transaction. One that did not parse never ran.
-            (Self::Active, StatementKind::Commit { .. }) if *code != SqlState::SYNTAX_ERROR => {
-                Self::Idle
-            }
-            _ => Self::Failed,
+            (_, Some(_)) => Self::Failed,
+            (_, None) => self,
+        }
+    }
+
+    /// The state after asking the server whether it still accepts statements, which is only
+    /// needed after a commit failed or a client-side error hid the end of the server's answer.
+    pub(super) fn after_probe(self, accepted: bool) -> Self {
+        match (self, accepted) {
+            (_, false) => Self::Failed,
+            // The failed commit ran, for example into a deferred constraint, and so ended the
+            // transaction. One that did not parse leaves it open and failed.
+            (Self::Failed, true) => Self::Idle,
+            (_, true) => self,
         }
     }
 }
@@ -209,35 +216,31 @@ mod tests {
     }
 
     #[test]
-    fn server_errors_fail_only_an_open_transaction() {
-        let commit = Commit { chain: false };
-        for (state, kind, code, expected) in [
-            (Idle, Ordinary, SqlState::UNDEFINED_COLUMN, Idle),
-            (Idle, commit, SqlState::NO_ACTIVE_SQL_TRANSACTION, Idle),
-            (Active, Ordinary, SqlState::UNDEFINED_COLUMN, Failed),
-            (
-                Active,
-                RollbackTo,
-                SqlState::S_E_INVALID_SPECIFICATION,
-                Failed,
-            ),
-            (Active, commit, SqlState::FOREIGN_KEY_VIOLATION, Idle),
-            (
-                Active,
-                Commit { chain: true },
-                SqlState::FOREIGN_KEY_VIOLATION,
-                Idle,
-            ),
-            (Active, commit, SqlState::SYNTAX_ERROR, Failed),
-            (Failed, commit, SqlState::SYNTAX_ERROR, Failed),
-            (Failed, Ordinary, SqlState::SYNTAX_ERROR, Failed),
-            (Idle, Ordinary, SqlState::IN_FAILED_SQL_TRANSACTION, Failed),
+    fn errors_change_only_an_open_transaction() {
+        let server = Some(&SqlState::UNDEFINED_COLUMN);
+        let aborted = Some(&SqlState::IN_FAILED_SQL_TRANSACTION);
+        for (state, code, expected) in [
+            (Idle, server, Idle),
+            (Active, server, Failed),
+            (Failed, server, Failed),
+            (Idle, aborted, Failed),
+            (Idle, None, Idle),
+            (Active, None, Active),
+            (Failed, None, Failed),
         ] {
-            assert_eq!(
-                state.after_error(kind, &code),
-                expected,
-                "{state:?} {kind:?} {code:?}"
-            );
+            assert_eq!(state.after_error(code), expected, "{state:?} {code:?}");
+        }
+    }
+
+    #[test]
+    fn probe_settles_an_open_transaction_and_a_failed_commit() {
+        for (state, accepted, expected) in [
+            (Active, true, Active),
+            (Active, false, Failed),
+            (Failed, true, Idle),
+            (Failed, false, Failed),
+        ] {
+            assert_eq!(state.after_probe(accepted), expected, "{state:?}");
         }
     }
 }

@@ -735,7 +735,7 @@ fn failed_commit_sends_no_success_event_and_stops_the_rest_of_the_run() {
             .count();
         assert_eq!(started, 1, "{events:?}");
         assert_eq!(reported_state(&events), "idle");
-        assert_eq!(text(&exists, 0, 0).as_deref(), Some("f"));
+        assert_eq!(text(&exists, 0, 0).as_deref(), Some("false"));
     });
 }
 
@@ -775,6 +775,204 @@ fn commit_variants_report_the_state_the_server_leaves() {
                     Some("not saved"),
                 ),
                 ("SAVEPOINT s", "idle", Some("transaction blocks")),
+                // Rejected while parsing, but not with the syntax error code.
+                ("BEGIN", "active", None),
+                (r"COMMIT E'\uZZZZ'", "failed", Some("Unicode escape")),
+                ("SAVEPOINT s", "failed", Some("aborted")),
+                ("COMMIT", "idle", Some("not saved")),
+            ],
+        )
+        .await;
+        owner.close();
+    });
+}
+
+/// The client rejects a COPY response at its first message and discards the rest of the answer.
+const ABANDONED: &str = "COPY (SELECT 1) TO STDOUT";
+/// The same, but the server then fails, which the client never sees.
+const ABANDONED_THEN_FAILED: &str =
+    "COPY (SELECT 1 / (3 - g) FROM generate_series(1, 5) g) TO STDOUT";
+
+#[test]
+fn commit_after_an_abandoned_result_reports_what_the_server_did() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    db_wire::get_runtime().block_on(async {
+        let driver: Arc<dyn DatabaseDriver> = Arc::new(PostgresDriver::new(cfg));
+        let owner = Arc::new(db_wire::script::TabSession::default());
+        let table = format!("fastdb_abandoned_{}", std::process::id());
+        driver
+            .execute_query(&format!("CREATE TABLE {table} (id int)"))
+            .await
+            .unwrap();
+        let insert = |id| format!("INSERT INTO {table} VALUES ({id})");
+        let rejected = Some("unexpected message");
+        let steps = [
+            ("BEGIN".into(), "active", None),
+            (insert(1), "active", None),
+            (ABANDONED_THEN_FAILED.into(), "failed", rejected),
+            ("SELECT 1".into(), "failed", Some("aborted")),
+            ("COMMIT".into(), "idle", Some("not saved")),
+            // Without a later server error the transaction is healthy.
+            ("BEGIN".into(), "active", None),
+            (insert(2), "active", None),
+            (ABANDONED.into(), "active", rejected),
+            ("COMMIT".into(), "idle", None),
+        ];
+        let mut seen = Vec::new();
+        for (sql, ..) in &steps {
+            let (events, outcome) = tab_run(&driver, &owner, sql.clone()).await;
+            seen.push((reported_state(&events), outcome.error));
+        }
+        owner.close();
+        let (rows, _, _) = driver
+            .execute_query(&format!("SELECT string_agg(id::text, ',') FROM {table}"))
+            .await
+            .unwrap();
+        driver
+            .execute_query(&format!("DROP TABLE {table}"))
+            .await
+            .unwrap();
+        for ((sql, state, expected), (seen_state, error)) in steps.iter().zip(&seen) {
+            assert_eq!(seen_state, state, "{sql}: {seen:?}");
+            assert!(
+                match (expected, error) {
+                    (None, None) => true,
+                    (Some(expected), Some(error)) => error.contains(expected),
+                    _ => false,
+                },
+                "{sql}: {seen:?}"
+            );
+        }
+        assert_eq!(text(&rows, 0, 0).as_deref(), Some("2"));
+    });
+}
+
+/// Inserts a row in a tab transaction, runs `last_steps`, loses the connection through `lose` or
+/// the statement it returns, and checks that the tab reports the closed session and starts over with a fresh one.
+async fn check_lost_connection(
+    name: &str,
+    last_steps: &[(&str, &str, Option<&str>)],
+    lose: impl AsyncFnOnce(&Arc<dyn DatabaseDriver>, String) -> &'static str,
+) {
+    let Some(cfg) = config() else {
+        return;
+    };
+    let driver: Arc<dyn DatabaseDriver> = Arc::new(PostgresDriver::new(cfg));
+    let owner = Arc::new(db_wire::script::TabSession::default());
+    let table = format!("fastdb_{name}_{}", std::process::id());
+    driver
+        .execute_query(&format!("CREATE TABLE {table} (id int)"))
+        .await
+        .unwrap();
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    check_states(
+        &driver,
+        &owner,
+        &[("BEGIN", "active", None), (&insert, "active", None)],
+    )
+    .await;
+    let (events, _) = tab_run(&driver, &owner, "SELECT pg_backend_pid()".into()).await;
+    let pid = events
+        .iter()
+        .find_map(|event| match event {
+            ScriptEvent::Stream(StreamEvent::SchemaReady(pager)) => text(pager, 0, 0),
+            _ => None,
+        })
+        .unwrap();
+    check_states(&driver, &owner, last_steps).await;
+    let last_statement = lose(&driver, pid).await;
+    let (events, lost) = tab_run(&driver, &owner, last_statement.into()).await;
+    let next = tab_run(&driver, &owner, "SELECT 1".into()).await;
+    owner.close();
+    let (rows, _, _) = driver
+        .execute_query(&format!("SELECT count(*) FROM {table}"))
+        .await
+        .unwrap();
+    driver
+        .execute_query(&format!("DROP TABLE {table}"))
+        .await
+        .unwrap();
+    assert!(lost.error.is_some(), "{lost:?}");
+    assert!(lost.cleanup_error.is_none(), "{lost:?}");
+    assert_eq!(reported_state(&events), "none", "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ScriptEvent::CleaningUp)),
+        "{events:?}"
+    );
+    assert_eq!(text(&rows, 0, 0).as_deref(), Some("0"));
+    assert!(next.1.error.is_none(), "{next:?}");
+    assert_eq!(reported_state(&next.0), "idle");
+}
+
+#[test]
+fn connection_lost_by_a_statement_closes_the_tab_session() {
+    db_wire::get_runtime().block_on(check_lost_connection(
+        "lost_by_statement",
+        &[],
+        async |_, _| "SELECT pg_terminate_backend(pg_backend_pid())",
+    ));
+}
+
+/// Ends another connection's backend and waits until the server has removed it.
+async fn terminate(driver: &Arc<dyn DatabaseDriver>, pid: &str) {
+    driver
+        .execute_query(&format!("SELECT pg_terminate_backend({pid})"))
+        .await
+        .unwrap();
+    let remaining = format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (rows, _, _) = driver.execute_query(&remaining).await.unwrap();
+            if text(&rows, 0, 0).as_deref() == Some("0") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the terminated backend is still running");
+}
+
+#[test]
+fn connection_lost_while_idle_in_a_transaction_closes_the_tab_session() {
+    db_wire::get_runtime().block_on(async {
+        check_lost_connection("lost_while_idle", &[], async |driver, pid| {
+            terminate(driver, &pid).await;
+            "COMMIT"
+        })
+        .await;
+        let failure = ("SELECT missing_column", "failed", Some("missing_column"));
+        check_lost_connection("lost_while_failed", &[failure], async |driver, pid| {
+            terminate(driver, &pid).await;
+            "SELECT 1"
+        })
+        .await;
+    });
+}
+
+#[test]
+fn read_only_session_reports_the_failed_transaction() {
+    let Some(mut cfg) = config() else {
+        return;
+    };
+    cfg.read_only = true;
+    db_wire::get_runtime().block_on(async {
+        let driver: Arc<dyn DatabaseDriver> = Arc::new(PostgresDriver::new(cfg));
+        let owner = Arc::new(db_wire::script::TabSession::default());
+        check_states(
+            &driver,
+            &owner,
+            &[
+                ("BEGIN", "active", None),
+                ("DELETE FROM missing_table", "active", Some("read-only")),
+                ("SELECT missing_column", "failed", Some("missing_column")),
+                ("SELECT 1", "failed", Some("aborted")),
+                ("COMMIT", "idle", Some("not saved")),
+                ("SELECT 1", "idle", None),
             ],
         )
         .await;
@@ -814,11 +1012,7 @@ fn failed_insert_batch_marks_the_transaction_failed() {
         session.insert_batch(batch()).await.unwrap_err();
         assert!(session.transaction_failed());
         let commit = run("COMMIT").await.unwrap_err();
-        assert_eq!(
-            commit.to_string(),
-            db_wire::script::FAILED_COMMIT_ERROR,
-            "{commit:#}"
-        );
+        assert!(commit.to_string().contains("not saved"), "{commit:#}");
         assert_eq!(session.in_transaction(), Some(false));
 
         // begin_transfer opens the transaction itself, then rejects the missing destination.

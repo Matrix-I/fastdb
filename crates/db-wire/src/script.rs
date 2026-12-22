@@ -5,10 +5,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 use std::{sync::Arc, time::Duration};
 
-/// Reported when the server answers COMMIT by rolling back a transaction that had already failed.
-pub const FAILED_COMMIT_ERROR: &str =
-    "The transaction had already failed, so the server rolled it back; its changes were not saved";
-
 #[async_trait]
 pub trait ScriptSession: Send + Sync {
     /// Begin and validate a transactional transfer on this physical session.

@@ -1,4 +1,5 @@
 //! Checked table writes on the physical session owned by a table tab.
+use super::transaction_mode::FAILED_TRANSACTION_STATE;
 use db_wire::script::{ScriptControl, ScriptEvent, TabSession, run_tab_script};
 use db_wire::{DatabaseDriver, DbDriverKind, QueryResultPager, StreamEvent};
 use std::sync::{Arc, Weak};
@@ -32,6 +33,19 @@ impl std::fmt::Debug for Statement {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct StatementError {
+    message: String,
+    /// The transaction state the driver reported last, if it reported any.
+    state: Option<&'static str>,
+}
+
+impl std::fmt::Display for StatementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub(super) struct Outcome {
     pub state: String,
     pub error: Option<String>,
@@ -56,7 +70,7 @@ pub(super) async fn statement(
     driver: Arc<dyn DatabaseDriver>,
     owner: Weak<TabSession>,
     sql: String,
-) -> Result<Statement, String> {
+) -> Result<Statement, StatementError> {
     let (tx, rx) = flume::bounded(EVENT_CAPACITY);
     let control = Arc::new(ScriptControl::with_timeout(Some(STATEMENT_TIMEOUT)));
     let run = run_tab_script(driver, vec![sql], control, tx, owner.clone());
@@ -64,6 +78,7 @@ pub(super) async fn statement(
         let mut result = Statement::default();
         let mut finished = None;
         let mut stream_error = None;
+        let mut state = None;
         while let Ok(event) = rx.recv_async().await {
             match event {
                 ScriptEvent::Stream(StreamEvent::SchemaReady(pager)) => result.pager = Some(pager),
@@ -71,7 +86,12 @@ pub(super) async fn statement(
                     result.affected = affected_rows
                 }
                 ScriptEvent::Stream(StreamEvent::Error(error)) => stream_error = Some(error),
-                ScriptEvent::TransactionState { active } => result.active = Some(active),
+                ScriptEvent::TransactionState { active } => {
+                    result.active = Some(active);
+                    state = Some(if active { "In transaction" } else { "Idle" });
+                }
+                ScriptEvent::TransactionFailed => state = Some(FAILED_TRANSACTION_STATE),
+                ScriptEvent::CleaningUp => state = Some("Session closed"),
                 ScriptEvent::Finished(outcome) => {
                     finished = Some(outcome);
                     break;
@@ -79,18 +99,20 @@ pub(super) async fn statement(
                 _ => {}
             }
         }
-        let outcome = finished.ok_or("Table session stopped before completion")?;
+        let failed = |message| StatementError { message, state };
+        let outcome =
+            finished.ok_or_else(|| failed("Table session stopped before completion".into()))?;
         if outcome.cancelled || outcome.cleanup_error.is_some() {
-            return Err(format!(
+            return Err(failed(format!(
                 "Table session closed: {}",
                 outcome
                     .error
                     .or(outcome.cleanup_error)
                     .unwrap_or_else(|| "operation cancelled".into())
-            ));
+            )));
         }
         if let Some(error) = outcome.error.or(stream_error) {
-            return Err(error);
+            return Err(failed(error));
         }
         Ok(result)
     };
@@ -105,10 +127,12 @@ pub(super) async fn statement(
             if let Some(owner) = owner.upgrade() {
                 owner.close();
             }
-            Err(
-                "Table session timed out and was closed; transaction outcome may be uncertain"
-                    .into(),
-            )
+            Err(StatementError {
+                message:
+                    "Table session timed out and was closed; transaction outcome may be uncertain"
+                        .into(),
+                state: Some("Session closed"),
+            })
         }
     }
 }
@@ -136,6 +160,30 @@ fn savepoint_sql(provider: DbDriverKind) -> (String, String, Option<String>) {
             Some(format!("RELEASE SAVEPOINT {SAVEPOINT}")),
         ),
     }
+}
+
+/// The outcome of a batch that could not set its savepoint, so none of its edits ran.
+fn savepoint_failure(
+    owner: &Weak<TabSession>,
+    provider: DbDriverKind,
+    initial_state: &str,
+    error: StatementError,
+) -> Outcome {
+    if provider != DbDriverKind::Postgres {
+        return Outcome::failed("In transaction", error.message);
+    }
+    if initial_state == "In transaction" {
+        return Outcome::failed(error.state.unwrap_or("Session closed"), error.message);
+    }
+    // The batch opened the transaction itself, so closing the session loses nothing earlier.
+    // Auto-Commit offers no Rollback to end it otherwise.
+    if let Some(owner) = owner.upgrade() {
+        owner.close();
+    }
+    Outcome::failed(
+        "Session closed",
+        format!("Batch could not start; session closed: {error}"),
+    )
 }
 
 pub(super) async fn apply(
@@ -173,14 +221,18 @@ pub(super) async fn apply(
         if !active {
             match statement(driver.clone(), owner.clone(), "BEGIN".into()).await {
                 Ok(_) => active = true,
-                Err(error) => return Outcome::failed(&initial_state, error),
+                Err(error) => {
+                    let state = error
+                        .state
+                        .filter(|_| provider == DbDriverKind::Postgres)
+                        .unwrap_or(&initial_state);
+                    return Outcome::failed(state, error.message);
+                }
             }
         }
         let (save, rollback, release) = savepoint_sql(provider);
         if let Err(error) = statement(driver.clone(), owner.clone(), save).await {
-            // A failed statement, this one or an earlier read, also fails a PostgreSQL transaction.
-            let state = super::pinned_script::transaction_error_state(provider);
-            return Outcome::failed(state.unwrap_or("In transaction"), error);
+            return savepoint_failure(&owner, provider, &initial_state, error);
         }
         let mut failure = None;
         for sql in statements {
@@ -193,8 +245,18 @@ pub(super) async fn apply(
                     ));
                     break;
                 }
+                // Rolling back to the savepoint would open a new connection just to fail.
+                Err(error)
+                    if provider == DbDriverKind::Postgres
+                        && error.state == Some("Session closed") =>
+                {
+                    return Outcome::failed(
+                        "Session closed",
+                        format!("{error}; the session was closed. Reload before retrying."),
+                    );
+                }
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Some(error.message);
                     break;
                 }
             }
@@ -213,7 +275,9 @@ pub(super) async fn apply(
                         format!("{error}; batch cleanup failed; transaction closed: {cleanup}"),
                     );
                 }
-                if initial_state == "Idle" && boundary == Boundary::Commit {
+                let opened_here = initial_state == "Idle"
+                    || (provider == DbDriverKind::Postgres && initial_state == "Session closed");
+                if opened_here && boundary == Boundary::Commit {
                     let _ = statement(driver, owner, "ROLLBACK".into()).await;
                     return Outcome::failed("Idle", error);
                 }
@@ -250,9 +314,20 @@ pub(super) async fn apply(
     }
     if boundary == Boundary::Commit && active {
         if let Err(error) = statement(driver, owner.clone(), "COMMIT".into()).await {
-            // The server confirmed this outcome, so the session stays usable.
-            if error == db_wire::script::FAILED_COMMIT_ERROR {
-                return Outcome::failed("Idle", format!("{error}. Reload the table."));
+            // Idle on an open session: the server ended the transaction, for example because of a
+            // deferred constraint, so the outcome is certain and the session stays usable.
+            if provider == DbDriverKind::Postgres && error.state == Some("Idle") {
+                let earlier_edits = if initial_state == "In transaction" {
+                    ", so any edits saved earlier in this transaction were not saved"
+                } else {
+                    ""
+                };
+                return Outcome::failed(
+                    "Idle",
+                    format!(
+                        "The server rolled back the commit{earlier_edits}; reload the table: {error}"
+                    ),
+                );
             }
             if let Some(owner) = owner.upgrade() {
                 owner.close();
@@ -269,9 +344,13 @@ pub(super) async fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::{Boundary, apply, statement};
-    use db_wire::script::TabSession;
-    use db_wire::{ConnectionConfig, DbDriverKind, create_driver};
+    use super::{
+        Boundary, FAILED_TRANSACTION_STATE, StatementError, apply, savepoint_failure, statement,
+    };
+    use crate::workspace::TabState;
+    use crate::workspace::table_transaction::TableAction;
+    use db_wire::script::{ScriptEvent, TabSession, run_tab_script};
+    use db_wire::{ConnectionConfig, DatabaseDriver, DbDriverKind, StreamEvent, create_driver};
     use std::sync::Arc;
 
     #[test]
@@ -637,7 +716,7 @@ mod tests {
             // Next statement fails cleanly
             let next = statement(driver.clone(), weak_owner.clone(), "SELECT 1".into()).await;
             assert!(next.is_err());
-            let err_msg = next.unwrap_err();
+            let err_msg = next.unwrap_err().message;
             assert!(
                 err_msg.contains("closed")
                     || err_msg.contains("stopped")
@@ -841,8 +920,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn postgres_commit_after_a_failed_read_reports_that_edits_were_not_saved() {
+    fn postgres_driver() -> Option<Arc<dyn DatabaseDriver>> {
         let env = |key: &str| std::env::var(format!("FASTDB_TEST_PG_{key}"));
         let Ok(port) = env("PORT") else {
             assert!(
@@ -850,7 +928,7 @@ mod tests {
                 "FASTDB_TEST_PG_PORT required"
             );
             eprintln!("skipped: FASTDB_TEST_PG_PORT not set");
-            return;
+            return None;
         };
         let config = ConnectionConfig {
             driver: DbDriverKind::Postgres,
@@ -862,8 +940,15 @@ mod tests {
             use_unix_socket: false,
             ..Default::default()
         };
+        Some(create_driver(config).unwrap())
+    }
+
+    #[test]
+    fn postgres_commit_after_a_failed_read_reports_that_edits_were_not_saved() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
         db_wire::get_runtime().block_on(async {
-            let driver = create_driver(config).unwrap();
             let owner = Arc::new(TabSession::default());
             let other = Arc::new(TabSession::default());
             let run_other = |sql: String| statement(driver.clone(), Arc::downgrade(&other), sql);
@@ -919,7 +1004,7 @@ mod tests {
 
             assert!(saved.error.is_none(), "{:?}", saved.error);
             assert_eq!(saved.state, "In transaction");
-            assert!(read.unwrap_err().contains("missing_column"));
+            assert!(read.unwrap_err().message.contains("missing_column"));
             assert_eq!(stored.as_deref(), Some(b"original".as_slice()));
             assert!(
                 committed
@@ -932,10 +1017,486 @@ mod tests {
             );
             assert_eq!(committed.state, "Idle");
             assert!(refused.error.is_some());
-            assert_eq!(
-                refused.state,
-                super::super::transaction_mode::FAILED_TRANSACTION_STATE
+            assert_eq!(refused.state, FAILED_TRANSACTION_STATE);
+        });
+    }
+
+    #[test]
+    fn postgres_commit_that_a_deferred_constraint_rejects_keeps_the_session() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            let owner = Arc::new(TabSession::default());
+            let run = |sql: &str| statement(driver.clone(), Arc::downgrade(&owner), sql.into());
+            // A temporary table exists only in this session, so it also tells whether the
+            // session is still the same one afterwards.
+            run("CREATE TEMP TABLE parents (id int PRIMARY KEY, \
+                 parent int REFERENCES parents DEFERRABLE INITIALLY DEFERRED)")
+            .await
+            .unwrap();
+            let write = |state: &str, sql: &str, boundary| {
+                apply(
+                    driver.clone(),
+                    Arc::downgrade(&owner),
+                    DbDriverKind::Postgres,
+                    state.into(),
+                    vec![sql.into()],
+                    boundary,
+                )
+            };
+            let invalid = "INSERT INTO parents VALUES (1, 99)";
+            let rejected = write("Idle", invalid, Boundary::Commit).await;
+            let valid = "INSERT INTO parents VALUES (3, 3)";
+            let saved = write("Idle", valid, Boundary::Save).await;
+            let rejected_later = write("In transaction", invalid, Boundary::Commit).await;
+            let valid = "INSERT INTO parents VALUES (2, 2)";
+            let accepted = write("Idle", valid, Boundary::Commit).await;
+            let stored = run("SELECT string_agg(id::text, ',') FROM parents").await;
+            owner.close();
+
+            let error = rejected.error.unwrap();
+            assert!(error.contains("rolled back the commit"), "{error}");
+            assert!(error.contains("foreign key"), "{error}");
+            assert!(!error.contains("saved earlier"), "{error}");
+            assert_eq!(rejected.state, "Idle");
+            assert!(saved.error.is_none(), "{:?}", saved.error);
+            let error = rejected_later.error.unwrap();
+            assert!(error.contains("rolled back the commit"), "{error}");
+            assert!(
+                error.contains("so any edits saved earlier in this transaction were not saved"),
+                "{error}"
             );
+            assert_eq!(rejected_later.state, "Idle");
+            assert!(accepted.error.is_none(), "{:?}", accepted.error);
+            assert_eq!(
+                stored.unwrap().pager.unwrap().get_cell(0, 0).as_deref(),
+                Some(b"2".as_slice())
+            );
+        });
+    }
+
+    /// Ends the server process of `owner`'s session and waits until it is gone.
+    async fn terminate_backend(driver: &Arc<dyn DatabaseDriver>, owner: &Arc<TabSession>) {
+        let other = Arc::new(TabSession::default());
+        let first_cell = async |owner: &Arc<TabSession>, sql: String| {
+            let result = statement(driver.clone(), Arc::downgrade(owner), sql).await;
+            String::from_utf8(result.unwrap().pager.unwrap().get_cell(0, 0).unwrap()).unwrap()
+        };
+        let pid = first_cell(owner, "SELECT pg_backend_pid()".into()).await;
+        first_cell(&other, format!("SELECT pg_terminate_backend({pid})")).await;
+        let gone = format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while first_cell(&other, gone.clone()).await != "0" {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the terminated backend is still running");
+        other.close();
+    }
+
+    #[test]
+    fn postgres_savepoint_on_a_lost_connection_reports_the_closed_session() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            let owner = Arc::new(TabSession::default());
+            let run = |sql: &str| statement(driver.clone(), Arc::downgrade(&owner), sql.into());
+            run("BEGIN").await.unwrap();
+            terminate_backend(&driver, &owner).await;
+
+            let lost = apply(
+                driver.clone(),
+                Arc::downgrade(&owner),
+                DbDriverKind::Postgres,
+                "In transaction".into(),
+                vec!["SELECT 1".into()],
+                Boundary::Save,
+            )
+            .await;
+            let killed = run("SELECT pg_terminate_backend(pg_backend_pid())").await;
+            owner.close();
+            assert!(lost.error.is_some());
+            assert_eq!(lost.state, "Session closed");
+            assert_eq!(killed.unwrap_err().state, Some("Session closed"));
+        });
+    }
+
+    /// Runs `boundary` on `tab` as the workspace does, writing `sql` when edits are staged.
+    async fn act(
+        driver: &Arc<dyn DatabaseDriver>,
+        tab: &mut TabState,
+        boundary: Boundary,
+        sql: &str,
+    ) -> Option<String> {
+        let provider = DbDriverKind::Postgres;
+        match tab.plan_table_transaction(provider, boundary) {
+            TableAction::Refuse(message) => return Some(message.into()),
+            action => assert_eq!(action, TableAction::Run),
+        }
+        let dirty = tab.current_result.grid.changeset.is_dirty();
+        let outcome = apply(
+            driver.clone(),
+            Arc::downgrade(&tab.tab_session),
+            provider,
+            tab.transaction_state.clone(),
+            dirty.then(|| sql.into()).into_iter().collect(),
+            boundary,
+        )
+        .await;
+        let error = tab.record_table_outcome(provider, boundary, outcome);
+        if error.is_none() {
+            tab.current_result.grid.clear_saved_edits();
+        }
+        error
+    }
+
+    fn stage_edit(tab: &mut TabState) {
+        let grid = &mut tab.current_result.grid;
+        grid.stage(|changes| changes.set_cell(0, 0, None, Some("edit".into())));
+    }
+
+    #[test]
+    fn postgres_lost_transaction_is_reported_once_and_keeps_the_staged_edits() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            for repeated in [Boundary::Commit, Boundary::Save] {
+                let other = Arc::new(TabSession::default());
+                let run_other =
+                    |sql: String| statement(driver.clone(), Arc::downgrade(&other), sql);
+                let table = format!("fastdb_lost_transaction_{}", std::process::id());
+                run_other(format!("CREATE TABLE {table} (name text)"))
+                    .await
+                    .unwrap();
+                let insert = |name: &str| format!("INSERT INTO {table} VALUES ('{name}')");
+                let mut tab = TabState::blank(1);
+
+                stage_edit(&mut tab);
+                let saved = act(&driver, &mut tab, Boundary::Save, &insert("A")).await;
+                stage_edit(&mut tab);
+                terminate_backend(&driver, &tab.tab_session).await;
+                let lost = act(&driver, &mut tab, Boundary::Commit, &insert("B")).await;
+                let lost_state = tab.transaction_state.clone();
+                let refused = act(&driver, &mut tab, repeated, &insert("B")).await;
+                let kept = tab.current_result.grid.changeset.is_dirty();
+                let refused_state = tab.transaction_state.clone();
+                let written = act(&driver, &mut tab, repeated, &insert("B")).await;
+                let committed = match repeated {
+                    Boundary::Save => act(&driver, &mut tab, Boundary::Commit, "").await,
+                    _ => None,
+                };
+                let names = format!("SELECT string_agg(name, ',') FROM {table}");
+                let stored = run_other(names)
+                    .await
+                    .unwrap()
+                    .pager
+                    .unwrap()
+                    .get_cell(0, 0);
+                tab.tab_session.close();
+                run_other(format!("DROP TABLE {table}")).await.unwrap();
+                other.close();
+
+                assert_eq!(saved, None);
+                let lost = lost.unwrap();
+                assert!(
+                    lost.contains("saved earlier in this transaction may be lost"),
+                    "{lost}"
+                );
+                assert_eq!(lost_state, "Session closed");
+                let refused = refused.expect("the lost edits were not reported");
+                assert!(
+                    refused.contains("saved earlier in it may be lost"),
+                    "{refused}"
+                );
+                assert!(kept, "the refusal dropped the staged edits");
+                assert_eq!(refused_state, "Session closed");
+                assert_eq!(written, None);
+                assert_eq!(committed, None);
+                assert_eq!(tab.transaction_state, "Idle");
+                assert_eq!(stored.as_deref(), Some(b"B".as_slice()), "{repeated:?}");
+            }
+        });
+    }
+
+    /// Reads into `tab` on its session with the event handling of `start_table_query`.
+    async fn read_table(driver: &Arc<dyn DatabaseDriver>, tab: &mut TabState, sql: String) {
+        let provider = DbDriverKind::Postgres;
+        let (tx, rx) = flume::unbounded();
+        let owner = Arc::downgrade(&tab.tab_session);
+        tab.begin_fetch(true, false);
+        run_tab_script(driver.clone(), vec![sql], Default::default(), tx, owner).await;
+        let (mut completed, mut stream_error) = (None, None);
+        for event in rx.drain() {
+            match event {
+                ScriptEvent::Stream(event @ StreamEvent::Completed { .. }) => {
+                    completed = Some(event)
+                }
+                ScriptEvent::Stream(StreamEvent::Error(error)) => stream_error = Some(error),
+                ScriptEvent::Finished(outcome) => {
+                    tab.finish_table_read(provider, outcome, completed.take(), stream_error.take())
+                }
+                event => assert_eq!(tab.apply_table_read_event(provider, event), None),
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_reload_filter_and_sort_do_not_hide_a_lost_transaction() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            for repeated in [Boundary::Commit, Boundary::Save] {
+                let other = Arc::new(TabSession::default());
+                let run_other =
+                    |sql: String| statement(driver.clone(), Arc::downgrade(&other), sql);
+                let table = format!("fastdb_lost_reload_{}", std::process::id());
+                run_other(format!("CREATE TABLE {table} (name text)"))
+                    .await
+                    .unwrap();
+                let insert = |name: &str| format!("INSERT INTO {table} VALUES ('{name}')");
+                let mut tab = TabState::blank(1);
+
+                stage_edit(&mut tab);
+                let saved = act(&driver, &mut tab, Boundary::Save, &insert("A")).await;
+                terminate_backend(&driver, &tab.tab_session).await;
+                let mut reads = Vec::new();
+                // The first read finds the lost connection; reload, filter and sort then succeed.
+                for clause in ["", "", " WHERE name = 'A'", " ORDER BY name"] {
+                    let sql = format!("SELECT * FROM {table}{clause}");
+                    read_table(&driver, &mut tab, sql).await;
+                    let failed = tab.current_result.last_error.is_some();
+                    reads.push((failed, tab.transaction_state.clone(), tab.lost_transaction));
+                }
+                stage_edit(&mut tab);
+                let refused = act(&driver, &mut tab, repeated, &insert("B")).await;
+                let kept = tab.current_result.grid.changeset.is_dirty();
+                let written = if kept {
+                    act(&driver, &mut tab, repeated, &insert("B")).await
+                } else {
+                    None
+                };
+                let committed = match repeated {
+                    Boundary::Save => act(&driver, &mut tab, Boundary::Commit, "").await,
+                    _ => None,
+                };
+                let names = format!("SELECT string_agg(name, ',') FROM {table}");
+                let stored = run_other(names)
+                    .await
+                    .unwrap()
+                    .pager
+                    .unwrap()
+                    .get_cell(0, 0);
+                tab.tab_session.close();
+                run_other(format!("DROP TABLE {table}")).await.unwrap();
+                other.close();
+
+                assert_eq!(saved, None);
+                let read = |failed, state: &str| (failed, state.to_string(), true);
+                let idle = read(false, "Idle");
+                assert_eq!(
+                    reads,
+                    [
+                        read(true, "Session closed"),
+                        idle.clone(),
+                        idle.clone(),
+                        idle
+                    ]
+                );
+                let refused = refused.expect("the reads hid the lost transaction");
+                assert!(
+                    refused.contains("saved earlier in it may be lost"),
+                    "{refused}"
+                );
+                assert!(kept, "the refusal dropped the staged edits");
+                assert_eq!(written, None);
+                assert_eq!(committed, None);
+                assert_eq!(stored.as_deref(), Some(b"B".as_slice()), "{repeated:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn postgres_auto_commit_save_runs_again_after_a_lost_session() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            let mut tab = TabState::blank(1);
+            // Loses the batch's own transaction, first from Idle and then from Session closed.
+            let kill = "SELECT pg_terminate_backend(pg_backend_pid())";
+            for state in ["Idle", "Session closed"] {
+                assert_eq!(tab.transaction_state, state);
+                stage_edit(&mut tab);
+                let lost = act(&driver, &mut tab, Boundary::Commit, kill)
+                    .await
+                    .unwrap();
+                assert!(!lost.contains("saved earlier"), "{lost}");
+                assert!(!tab.lost_transaction);
+            }
+            // Affects exactly one row, like an edit.
+            let edit = "CREATE TEMP TABLE edited AS SELECT 1";
+            let written = act(&driver, &mut tab, Boundary::Commit, edit).await;
+            tab.tab_session.close();
+            assert_eq!(written, None);
+            assert_eq!(tab.transaction_state, "Idle");
+        });
+    }
+
+    // The next tests also pass another provider for the same server: it must keep its outcome.
+
+    #[test]
+    fn postgres_failed_batch_after_a_closed_session_ends_its_own_transaction() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            for (provider, state, active) in [
+                (DbDriverKind::Postgres, "Idle", false),
+                (DbDriverKind::MySql, "In transaction", true),
+            ] {
+                let owner = Arc::new(TabSession::default());
+                let failed = apply(
+                    driver.clone(),
+                    Arc::downgrade(&owner),
+                    provider,
+                    "Session closed".into(),
+                    vec!["SELECT 1 / 0".into()],
+                    Boundary::Commit,
+                )
+                .await;
+                let next = statement(driver.clone(), Arc::downgrade(&owner), "SELECT 1".into())
+                    .await
+                    .unwrap();
+                owner.close();
+                assert!(failed.error.unwrap().contains("division by zero"));
+                assert_eq!(failed.state, state, "{provider:?}");
+                assert_eq!(next.active, Some(active), "{provider:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn postgres_edit_that_loses_the_connection_needs_no_batch_rollback() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            for (provider, rolls_back) in
+                [(DbDriverKind::Postgres, false), (DbDriverKind::MySql, true)]
+            {
+                let owner = Arc::new(TabSession::default());
+                let lost = apply(
+                    driver.clone(),
+                    Arc::downgrade(&owner),
+                    provider,
+                    "Idle".into(),
+                    vec!["SELECT pg_terminate_backend(pg_backend_pid())".into()],
+                    Boundary::Commit,
+                )
+                .await;
+                owner.close();
+                let error = lost.error.unwrap();
+                assert_eq!(lost.state, "Session closed");
+                assert!(error.contains("terminating connection"), "{error}");
+                assert!(error.contains("Reload before retrying"), "{error}");
+                assert_eq!(
+                    error.contains("batch rollback failed"),
+                    rolls_back,
+                    "{error}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn postgres_batch_on_a_lost_idle_session_reports_the_closed_session() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            for (provider, state) in [
+                (DbDriverKind::Postgres, "Session closed"),
+                (DbDriverKind::MySql, "Idle"),
+            ] {
+                let owner = Arc::new(TabSession::default());
+                terminate_backend(&driver, &owner).await;
+                let lost = apply(
+                    driver.clone(),
+                    Arc::downgrade(&owner),
+                    provider,
+                    "Idle".into(),
+                    vec!["SELECT 1".into()],
+                    Boundary::Commit,
+                )
+                .await;
+                owner.close();
+                assert!(lost.error.is_some());
+                assert_eq!(lost.state, state, "{provider:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn savepoint_failure_keeps_only_a_transaction_that_was_already_open() {
+        let owner = std::sync::Weak::new();
+        let failed = |state| StatementError {
+            message: "refused".into(),
+            state,
+        };
+        for reported in [FAILED_TRANSACTION_STATE, "In transaction", "Session closed"] {
+            let outcome = |initial_state| {
+                savepoint_failure(
+                    &owner,
+                    DbDriverKind::Postgres,
+                    initial_state,
+                    failed(Some(reported)),
+                )
+            };
+            assert_eq!(outcome("In transaction").state, reported);
+            // Auto-Commit offers no Rollback, so its own transaction must not stay open.
+            assert_eq!(outcome("Idle").state, "Session closed");
+            assert_eq!(outcome("Session closed").state, "Session closed");
+            for initial_state in ["Idle", "In transaction"] {
+                let other = savepoint_failure(
+                    &owner,
+                    DbDriverKind::MySql,
+                    initial_state,
+                    failed(Some(reported)),
+                );
+                assert_eq!(other.state, "In transaction");
+                assert_eq!(other.error.as_deref(), Some("refused"));
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_savepoint_failure_ends_the_transaction_of_its_own_batch() {
+        let Some(driver) = postgres_driver() else {
+            return;
+        };
+        db_wire::get_runtime().block_on(async {
+            let owner = Arc::new(TabSession::default());
+            let run = |sql: &str| statement(driver.clone(), Arc::downgrade(&owner), sql.into());
+            run("CREATE TEMP TABLE batch_rows (id int)").await.unwrap();
+            run("BEGIN").await.unwrap();
+            let error = run("SAVEPOINT").await.unwrap_err();
+            assert_eq!(error.state, Some(FAILED_TRANSACTION_STATE));
+            savepoint_failure(
+                &Arc::downgrade(&owner),
+                DbDriverKind::Postgres,
+                "Idle",
+                error,
+            );
+            // Only a fresh session has neither the transaction nor the table.
+            let error = run("SELECT * FROM batch_rows").await.unwrap_err();
+            owner.close();
+            assert!(error.message.contains("does not exist"), "{error}");
+            assert_eq!(error.state, Some("Idle"));
         });
     }
 }
