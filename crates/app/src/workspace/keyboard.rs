@@ -1,5 +1,7 @@
 use ui_core::history::UndoKey;
 
+use super::script_lines::LineCommand;
+use super::script_menu::ScriptCommand;
 use super::*;
 
 fn clear_navigator_selection_on_escape(
@@ -88,6 +90,22 @@ impl DialogKeys {
 fn is_copy_or_cut_key(keystroke: &Keystroke) -> bool {
     (keystroke.modifiers.platform || keystroke.modifiers.control)
         && (keystroke.key.eq_ignore_ascii_case("c") || keystroke.key.eq_ignore_ascii_case("x"))
+}
+
+/// Shortcuts of the focused SQL editor that run a script command instead of editing text
+fn editor_shortcut(key: &Keystroke) -> Option<ScriptCommand> {
+    let modifiers = &key.modifiers;
+    // Alt combined with Ctrl types characters on some layouts
+    if !(modifiers.platform || modifiers.control) || modifiers.alt {
+        return None;
+    }
+    if key.key == "/" {
+        Some(ScriptCommand::Lines(LineCommand::Comment))
+    } else if key.key.eq_ignore_ascii_case("f") && !modifiers.shift {
+        Some(ScriptCommand::FindReplace)
+    } else {
+        None
+    }
 }
 
 impl Workspace {
@@ -597,6 +615,17 @@ impl Workspace {
                 if tab.file_busy {
                     return;
                 }
+                match editor_shortcut(&event.keystroke) {
+                    Some(ScriptCommand::FindReplace) => {
+                        self.open_script_search(cx);
+                        return;
+                    }
+                    Some(ScriptCommand::Lines(command)) => {
+                        self.edit_script_lines(command, cx);
+                        return;
+                    }
+                    _ => {}
+                }
                 tab.editor.identifier_quote = quote;
                 if !tab.editor.handle_input_key(&event.keystroke, cx) {
                     return;
@@ -952,5 +981,29 @@ mod tests {
         tab.view_mode = DataViewMode::Grid;
         tab.active_subtab = TableSubTab::Properties;
         assert!(!opens_record_view(&tab, &event));
+    }
+
+    #[test]
+    fn find_and_comment_shortcuts_leave_typing_and_format_alone() {
+        use super::super::script_lines::LineCommand;
+        use super::super::script_menu::ScriptCommand;
+        use super::editor_shortcut;
+        let shortcut = |text: &str| editor_shortcut(&Keystroke::parse(text).unwrap());
+        let find = Some(ScriptCommand::FindReplace);
+        let comment = Some(ScriptCommand::Lines(LineCommand::Comment));
+
+        assert_eq!(shortcut("cmd-f"), find);
+        assert_eq!(shortcut("ctrl-f"), find);
+        let mut caps_lock = Keystroke::parse("ctrl-f").unwrap();
+        caps_lock.key = "F".into();
+        assert_eq!(editor_shortcut(&caps_lock), find);
+        assert_eq!(shortcut("cmd-/"), comment);
+        assert_eq!(shortcut("ctrl-/"), comment);
+        // Layouts that type "/" with Shift
+        assert_eq!(shortcut("ctrl-shift-/"), comment);
+
+        for other in ["f", "/", "cmd-shift-f", "ctrl-alt-f", "ctrl-alt-/", "cmd-a"] {
+            assert_eq!(shortcut(other), None, "{other}");
+        }
     }
 }
