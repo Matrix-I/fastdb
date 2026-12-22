@@ -9,9 +9,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Decides whether the change needs verification. The jobs below are required
+  # status checks on main, so they are skipped one by one (a skipped job counts
+  # as passed) instead of with `paths-ignore`, which would leave them pending.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      skip_verify: ${{ steps.diff.outputs.skip_verify }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The base commit is needed for the diff
+          fetch-depth: 0
+      - id: diff
+        name: Check for changes outside Markdown and workflow files
+        env:
+          # A pull request is checked out as a merge commit: its first parent is the base
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          skip_verify=false
+          # --no-renames lists both sides, so renaming code to .md still counts as code.
+          # A failing diff (such as an unknown base) leaves skip_verify=false.
+          if git diff --quiet --no-renames "$BASE" HEAD -- . ':(exclude)*.md' ':(exclude).github/workflows/' &&
+            ! git diff --quiet --no-renames "$BASE" HEAD; then
+            skip_verify=true
+          fi
+          echo "skip_verify=$skip_verify" | tee -a "$GITHUB_OUTPUT"
+
   # Engine and driver crates against live PostgreSQL and MySQL servers
   db-integration:
     name: Engine & drivers (live databases)
+    needs: changes
+    # Also runs when `changes` fails: only an explicit skip_verify=true skips it
+    if: ${{ !cancelled() && needs.changes.outputs.skip_verify != 'true' }}
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -59,6 +93,9 @@ jobs:
   # Full workspace, including the GPUI app, on the primary desktop target
   macos:
     name: Build & test (macOS)
+    needs: changes
+    # Also runs when `changes` fails: only an explicit skip_verify=true skips it
+    if: ${{ !cancelled() && needs.changes.outputs.skip_verify != 'true' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -79,6 +116,9 @@ jobs:
   linux-app:
     # Required status check on main: rename only together with the ruleset
     name: Build app (Linux)
+    needs: changes
+    # Also runs when `changes` fails: only an explicit skip_verify=true skips it
+    if: ${{ !cancelled() && needs.changes.outputs.skip_verify != 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
