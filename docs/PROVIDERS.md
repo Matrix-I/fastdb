@@ -443,6 +443,8 @@ TRANSACTION, SAVEPOINT, ROLLBACK TO [SAVEPOINT] and RELEASE [SAVEPOINT].
 BEGIN options, chaining and prepared transactions remain unsupported.
 
 SQL errors stop remaining statements and retain the session for recovery.
+COMMIT of a failed transaction is reported as an error, because the server rolls it
+back, and a lost connection closes the tab session.
 Cancel drops the current query future before its session-local cancellation,
 waits for acknowledgement, then rolls back and closes the connection. Cancellation
 and cleanup each have a five-second bound. Closing the tab or disconnecting also
@@ -463,9 +465,11 @@ FASTDB_TLS_PG_PORT=5433 FASTDB_TLS_CA=/path/to/ca.pem \
 
 Live tests cover backend identity, temporary tables/settings, commit/rollback,
 error/cancellation cleanup, no leakage to row-edit/normal sessions, and terminal
-connection loss without replay. TLS tests cover private CA/hostname validation,
-encrypted sessions and session-local cancellation. Environment-based skipping
-and the existing CI requirement flags remain unchanged.
+connection loss without replay. They also cover the reported error of a COMMIT of a
+failed transaction and the closed tab session after a lost connection. TLS tests
+cover private CA/hostname validation, encrypted sessions and session-local
+cancellation. Environment-based skipping and the existing CI requirement flags
+remain unchanged.
 
 
 ## ER diagram relationships

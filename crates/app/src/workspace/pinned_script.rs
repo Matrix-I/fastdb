@@ -101,6 +101,7 @@ impl Workspace {
             self.tab_provider(index),
             self.tabs[index].manual_transactions,
             &self.tabs[index].transaction_state,
+            self.tabs[index].lost_transaction,
             tab_id,
             statements,
             &mut self.pending_redactions,
@@ -164,7 +165,7 @@ impl Workspace {
             return;
         };
         if tab.transaction_state == "Session closed" {
-            tab.transaction_state = "Idle".into();
+            tab.set_transaction_state("Idle");
         }
         tab.pending_statements.clear();
         tab.current_result.last_error = None;
@@ -269,10 +270,10 @@ impl Workspace {
         let tab = &mut self.tabs[index];
         match event {
             ScriptEvent::TransactionState { active } => {
-                tab.transaction_state = if active { "In transaction" } else { "Idle" }.into();
+                tab.record_script_state(kind, if active { "In transaction" } else { "Idle" });
             }
             ScriptEvent::TransactionFailed => {
-                tab.transaction_state = "Transaction failed; Rollback required".into();
+                tab.record_script_state(kind, failed_transaction_state(provider));
             }
             ScriptEvent::StatementStarted { sql } => {
                 let logged_sql = control.redact_sql(&sql);
@@ -294,13 +295,13 @@ impl Workspace {
                     && let Some(state) =
                         super::transaction_mode::transaction_transition(provider, sql)
                 {
-                    tab.transaction_state = state.into();
+                    tab.set_transaction_state(state);
                 }
                 let event = redact_stream_event(event, |text| control.redact_error(text));
                 tab.apply_stream_event(event);
             }
             ScriptEvent::CleaningUp => {
-                tab.transaction_state = "Session closed".into();
+                tab.set_transaction_state("Session closed");
                 tab.script_status =
                     Some("Closing script session and rolling back any open transaction…".into());
             }
@@ -334,12 +335,7 @@ impl Workspace {
                     ));
                 }
                 if outcome.cancelled || outcome.cleanup_error.is_some() {
-                    tab.transaction_state = "Session closed".into();
-                } else if outcome.error.is_some()
-                    && tab.transaction_state == "In transaction"
-                    && let Some(state) = transaction_error_state(provider)
-                {
-                    tab.transaction_state = state.into();
+                    tab.set_transaction_state("Session closed");
                 }
                 let message = if !outcome.cancelled
                     && outcome.error.is_none()
@@ -363,6 +359,17 @@ impl Workspace {
     }
 }
 
+impl TabState {
+    /// Records the state the driver reported. After a lost transaction that is a new session, but
+    /// only the user's own SQL settles the loss; a setting or schema change must not hide it.
+    fn record_script_state(&mut self, kind: &ExecutionKind, state: &str) {
+        self.set_transaction_state(state);
+        if matches!(kind, ExecutionKind::Script | ExecutionKind::Plan { .. }) {
+            self.lost_transaction = false;
+        }
+    }
+}
+
 fn schema_readback_matches(
     pager: Option<&db_wire::QueryResultPager>,
     expected: &str,
@@ -380,6 +387,12 @@ fn schema_readback_matches(
         })
 }
 
+/// Shown when the driver reports that the transaction needs a rollback.
+fn failed_transaction_state(provider: DbDriverKind) -> &'static str {
+    transaction_error_state(provider).unwrap_or("Transaction failed; Rollback required")
+}
+
+/// Providers whose failed transaction can also recover through ROLLBACK TO.
 fn transaction_error_state(provider: DbDriverKind) -> Option<&'static str> {
     match provider {
         DbDriverKind::Postgres => Some(super::transaction_mode::FAILED_TRANSACTION_STATE),
@@ -404,12 +417,21 @@ fn plan_tab_transactions(
     provider: DbDriverKind,
     manual: bool,
     initial_state: &str,
+    lost_transaction: bool,
     tab_id: u64,
     statements: Vec<String>,
     pending_redactions: &mut Option<(u64, db_wire::sql_observer::RedactionRules)>,
 ) -> Result<Vec<String>, String> {
     let result =
-        super::transaction_mode::manual_statements(provider, manual, initial_state, statements);
+        super::transaction_mode::check_lost_transaction(provider, lost_transaction, &statements)
+            .and_then(|()| {
+                super::transaction_mode::manual_statements(
+                    provider,
+                    manual,
+                    initial_state,
+                    statements,
+                )
+            });
     if result.is_err()
         && pending_redactions
             .as_ref()
@@ -442,12 +464,86 @@ fn redact_script_outcome(outcome: ScriptOutcome, control: &ScriptControl) -> Scr
 #[cfg(test)]
 mod tests {
     use super::{
-        outcome_message, plan_tab_transactions, redact_script_outcome, redact_stream_event,
+        ExecutionKind, outcome_message, plan_tab_transactions, redact_script_outcome,
+        redact_stream_event,
     };
     use crate::workspace::TabState;
     use db_wire::StreamEvent;
     use db_wire::script::{ScriptControl, ScriptOutcome};
     use db_wire::sql_observer::{RedactionRules, redact_error};
+
+    #[test]
+    fn failed_state_offers_savepoint_recovery_only_where_the_provider_has_it() {
+        use crate::workspace::transaction_mode::{FAILED_TRANSACTION_STATE, manual_statements};
+        use db_wire::DbDriverKind;
+        let state = super::failed_transaction_state(DbDriverKind::Postgres);
+        assert_eq!(state, FAILED_TRANSACTION_STATE);
+        assert_eq!(
+            manual_statements(
+                DbDriverKind::Postgres,
+                true,
+                state,
+                vec!["ROLLBACK TO kept".into(), "SELECT 1".into()],
+            )
+            .unwrap(),
+            ["ROLLBACK TO kept", "SELECT 1"]
+        );
+        for provider in [DbDriverKind::SqlServer, DbDriverKind::MySql] {
+            assert_eq!(
+                super::failed_transaction_state(provider),
+                "Transaction failed; Rollback required"
+            );
+        }
+    }
+
+    #[test]
+    fn script_commit_is_refused_only_after_a_lost_transaction() {
+        use crate::workspace::session_controls::SessionSetting;
+        use crate::workspace::transaction_mode::FAILED_TRANSACTION_STATE;
+        use db_wire::DbDriverKind::{Postgres, Sqlite};
+        for manual in [false, true] {
+            let commit = |tab: &TabState, provider| {
+                plan_tab_transactions(
+                    provider,
+                    manual,
+                    &tab.transaction_state,
+                    tab.lost_transaction,
+                    tab.id,
+                    vec!["COMMIT".into()],
+                    &mut None,
+                )
+            };
+            let mut tab = TabState::blank(1);
+            tab.set_transaction_state("Session closed");
+            assert_eq!(commit(&tab, Postgres).unwrap(), ["COMMIT"]);
+            for open in ["In transaction", FAILED_TRANSACTION_STATE] {
+                tab.record_script_state(&ExecutionKind::Script, open);
+                tab.set_transaction_state("Session closed");
+                assert!(commit(&tab, Postgres).is_err());
+                assert_eq!(commit(&tab, Sqlite).unwrap(), ["COMMIT"]);
+                // The next run starts from Idle; if its session cannot open, nothing is reported.
+                tab.set_transaction_state("Idle");
+                assert!(commit(&tab, Postgres).is_err());
+                tab.set_transaction_state("Session closed");
+                assert!(commit(&tab, Postgres).is_err());
+                for kind in [
+                    ExecutionKind::Settings(SessionSetting::AutoCommit(true)),
+                    ExecutionKind::Schema("public".into()),
+                ] {
+                    tab.record_script_state(&kind, "Idle");
+                    assert!(commit(&tab, Postgres).is_err());
+                }
+                for kind in [
+                    ExecutionKind::Script,
+                    ExecutionKind::Plan { analyze: false },
+                ] {
+                    tab.lost_transaction = true;
+                    tab.record_script_state(&kind, "Idle");
+                    assert_eq!(commit(&tab, Postgres).unwrap(), ["COMMIT"]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn transaction_errors_do_not_assume_postgres_failure_semantics() {
@@ -575,6 +671,7 @@ mod tests {
             db_wire::DbDriverKind::Postgres,
             true,
             "Unknown state",
+            false,
             7,
             vec!["SELECT 'secret'".into()],
             &mut pending,
@@ -590,6 +687,7 @@ mod tests {
             db_wire::DbDriverKind::Postgres,
             true,
             "Unknown state",
+            false,
             7,
             vec!["SELECT 'secret'".into()],
             &mut other_tab_pending,

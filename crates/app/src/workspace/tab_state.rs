@@ -53,12 +53,16 @@ pub struct TabState {
     pub connection_id: Option<String>,
     /// Text last written to the script file, to tell whether the editor has unsaved changes
     pub saved_text: String,
-    pub saved_revision: u64,
+    /// Editor revision last written to the file; `None` for a draft that was never saved there
+    pub saved_revision: Option<u64>,
     pub(super) results: Vec<ResultState>,
     pub(super) active_result: usize,
     pub(super) tab_session: Arc<db_wire::script::TabSession>,
     pub(super) context_session: Option<ConnectionSession>,
     pub(super) transaction_state: String,
+    /// The session closed while a transaction was open or failed, and no refusal has told
+    /// the user yet. Rollback, or the user's own SQL in a script tab, also settles it.
+    pub(super) lost_transaction: bool,
     pub(super) manual_transactions: bool,
     pub(super) session_isolation: Option<super::session_controls::IsolationLevel>,
     pub(super) script_status: Option<String>,
@@ -300,14 +304,15 @@ impl TabState {
 
     /// Whether a script tab's editor holds changes not yet written to its file
     pub fn mark_saved(&mut self, revision: u64, text: String) {
-        if revision >= self.saved_revision {
-            self.saved_revision = revision;
+        if self.saved_revision.is_none_or(|saved| revision >= saved) {
+            self.saved_revision = Some(revision);
             self.saved_text = text;
         }
     }
     pub fn is_dirty(&self) -> bool {
         self.column_editor.as_ref().is_some_and(|c| c.dirty())
-            || (self.script_path.is_some() && self.editor.buffer.revision() != self.saved_revision)
+            || (self.script_path.is_some()
+                && Some(self.editor.buffer.revision()) != self.saved_revision)
     }
 
     /// Whether this tab runs SQL typed in its editor rather than reading a table
@@ -366,13 +371,14 @@ impl TabState {
             script_file_dialog_busy: false,
             connection_id: None,
             saved_text: String::new(),
-            saved_revision: 0,
+            saved_revision: Some(0),
             results: Vec::new(),
             active_result: 0,
             pending_statements: Default::default(),
             tab_session: Arc::default(),
             context_session: None,
             transaction_state: "Idle".into(),
+            lost_transaction: false,
             manual_transactions: false,
             session_isolation: None,
             script_status: None,
@@ -718,6 +724,17 @@ impl TabState {
 }
 
 impl TabState {
+    /// Every change of the transaction state goes through here, so that no lost transaction is
+    /// missed. Only the PostgreSQL decisions read the flag.
+    pub(super) fn set_transaction_state(&mut self, state: &str) {
+        if state == "Session closed"
+            && !matches!(self.transaction_state.as_str(), "Idle" | "Session closed")
+        {
+            self.lost_transaction = true;
+        }
+        self.transaction_state = state.into();
+    }
+
     pub(super) fn finish_row_save(
         &mut self,
         saved: &ui_grid::Changeset,

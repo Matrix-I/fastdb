@@ -83,16 +83,117 @@ block = { path = "vendor/block" }
 proc-macro-error2 = { path = "vendor/proc-macro-error2" }
 
 # Unoptimized GPUI makes every re-render (one per key press or hover change) visibly slow,
-# so dev builds optimize dependencies fully and our own crates lightly.
+# so dev builds optimize dependencies and, lightly, our own crates.
 # Debug info is the main source of target/ growth: keep only line tables for our crates
 # (backtraces still show file:line) and none for dependencies.
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 2
 debug = false
+
+# Proc macros, build scripts and what only they use never reach the binary, so
+# optimizing them just slows clean builds. `package."*"` also covers them and
+# wins over `build-override`, so each one is named here. Leave out crates the app
+# links on any platform (`libloading` and `winnow` are build-only on macOS but not
+# on Linux). A crate that leaves the graph makes cargo warn: drop its line.
+[profile.dev.package]
+ar_archive_writer.opt-level = 0
+arg_enum_proc_macro.opt-level = 0
+async-recursion.opt-level = 0
+async-trait.opt-level = 0
+autocfg.opt-level = 0
+bindgen.opt-level = 0
+blade-macros.opt-level = 0
+built.opt-level = 0
+bytemuck_derive.opt-level = 0
+cbindgen.opt-level = 0
+cc.opt-level = 0
+cexpr.opt-level = 0
+cfg_aliases.opt-level = 0
+clang-sys.opt-level = 0
+cmake.opt-level = 0
+convert_case.opt-level = 0
+ctor-proc-macro.opt-level = 0
+curve25519-dalek-derive.opt-level = 0
+darling.opt-level = 0
+darling_core.opt-level = 0
+darling_macro.opt-level = 0
+derive_more.opt-level = 0
+displaydoc.opt-level = 0
+dtor-proc-macro.opt-level = 0
+enumflags2_derive.opt-level = 0
+equator-macro.opt-level = 0
+find-msvc-tools.opt-level = 0
+foreign-types-macros.opt-level = 0
+frunk_derives.opt-level = 0
+frunk_proc_macro_helpers.opt-level = 0
+frunk_proc_macros.opt-level = 0
+futures-macro.opt-level = 0
+glob.opt-level = 0
+gpui-macros.opt-level = 0
+gpui_derive_refineable.opt-level = 0
+gpui_perf.opt-level = 0
+gpui_util_macros.opt-level = 0
+heck.opt-level = 0
+hidden-trait.opt-level = 0
+ident_case.opt-level = 0
+jobserver.opt-level = 0
+minimal-lexical.opt-level = 0
+multiversion_no_op.opt-level = 0
+mysql-common-derive.opt-level = 0
+noop_proc_macro.opt-level = 0
+num-derive.opt-level = 0
+object.opt-level = 0
+openssl-macros.opt-level = 0
+paste.opt-level = 0
+pastey.opt-level = 0
+pin-project-internal.opt-level = 0
+pkg-config.opt-level = 0
+prettyplease.opt-level = 0
+proc-macro-crate.opt-level = 0
+proc-macro-error-attr2.opt-level = 0
+proc-macro-error2.opt-level = 0
+proc-macro2.opt-level = 0
+profiling-procmacros.opt-level = 0
+quick-xml.opt-level = 0
+quote.opt-level = 0
+ref-cast-impl.opt-level = 0
+rust-embed-impl.opt-level = 0
+rustc_version.opt-level = 0
+rustversion.opt-level = 0
+schemars_derive.opt-level = 0
+serde_derive.opt-level = 0
+serde_derive_internals.opt-level = 0
+serde_repr.opt-level = 0
+serde_spanned.opt-level = 0
+simd_helpers.opt-level = 0
+stacksafe-macro.opt-level = 0
+strsim.opt-level = 0
+strum_macros.opt-level = 0
+subprocess.opt-level = 0
+syn.opt-level = 0
+synstructure.opt-level = 0
+thiserror-impl.opt-level = 0
+tokio-macros.opt-level = 0
+toml.opt-level = 0
+toml_datetime.opt-level = 0
+toml_edit.opt-level = 0
+toml_parser.opt-level = 0
+toml_write.opt-level = 0
+tracing-attributes.opt-level = 0
+vcpkg.opt-level = 0
+version_check.opt-level = 0
+wayland-scanner.opt-level = 0
+yoke-derive.opt-level = 0
+zbus_macros.opt-level = 0
+zerocopy-derive.opt-level = 0
+zerofrom-derive.opt-level = 0
+zerovec-derive.opt-level = 0
+zvariant_derive.opt-level = 0
 
 [profile.release]
 opt-level = 3
@@ -100,3 +201,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Local performance checks: release settings with thin LTO to shorten the build.
+[profile.fast-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

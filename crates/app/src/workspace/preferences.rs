@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use ui_core::theme::Theme;
@@ -250,17 +250,212 @@ pub fn save_workspace_session(config_dir: &Path, session: &WorkspaceSession) -> 
 use super::{Context, NAVIGATOR_DEFAULT_WIDTH, ScriptFile, TabState, Workspace};
 use std::sync::Arc;
 
+/// How a script tab whose file cannot be read at startup is restored. A failed read is never
+/// treated as an empty script: autosave would then replace the file with the tab's text.
+enum UnreadableScript {
+    /// No text to keep: an empty tab on the same path that takes no input and is never saved
+    Locked,
+    /// The unsaved text is written to this unused path, away from the file that was not read
+    Recovered(PathBuf),
+    /// The file is gone, so the unsaved text can be saved to its path again
+    Missing,
+}
+
+impl UnreadableScript {
+    fn new(
+        path: &Path,
+        error: &std::io::Error,
+        unsaved_text: &str,
+        used: &HashSet<PathBuf>,
+    ) -> Self {
+        if unsaved_text.is_empty() {
+            Self::Locked
+        } else if error.kind() == std::io::ErrorKind::NotFound {
+            Self::Missing
+        } else {
+            Self::Recovered(recovered_path(path, used))
+        }
+    }
+
+    fn message(&self, path: &Path, error: &std::io::Error) -> String {
+        let failure = format!("Cannot read {}: {error}", path.display());
+        match self {
+            Self::Locked => format!(
+                "{failure}. The file was not changed and this tab is locked: close it and open \
+                 the script again once it can be read."
+            ),
+            Self::Recovered(target) => format!(
+                "{failure}. The file was not changed; the unsaved text is kept in this tab as {}.",
+                target.display()
+            ),
+            Self::Missing => {
+                format!(
+                    "{failure}. The file is missing; the unsaved text will be saved to it again."
+                )
+            }
+        }
+    }
+}
+
+/// First of `<stem>-recovered.sql`, `<stem>-recovered-2.sql`, ... next to `path` that neither
+/// exists nor is in `used`. A path that cannot be checked counts as free, so the search ends.
+fn recovered_path(path: &Path, used: &HashSet<PathBuf>) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut number = 1u64;
+    loop {
+        let name = match number {
+            1 => format!("{stem}-recovered.sql"),
+            _ => format!("{stem}-recovered-{number}.sql"),
+        };
+        let candidate = path.with_file_name(name);
+        if !used.contains(&candidate) && std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// Loads the saved session and rebuilds its script tabs, keyed by their index in
+/// `WorkspaceSession::tabs`. The caller assigns the tab ids. A draft recovered from an
+/// unreadable script is written to its new file and the stored session is pointed at that
+/// file: autosave updates only the file, so after a crash a draft left in the session would
+/// replace the newer text.
+fn restore_script_tabs(
+    config_dir: &Path,
+    theme: &Theme,
+    preferences: &Preferences,
+    mut cache_for: impl FnMut(&str) -> Arc<sql_intel::SchemaCache>,
+) -> Option<(WorkspaceSession, HashMap<usize, TabState>)> {
+    let mut session = load_workspace_session(config_dir)?;
+    // Paths the restored tabs save to, so that no two tabs share one
+    let mut used: HashSet<PathBuf> = session
+        .tabs
+        .iter()
+        .filter_map(|tab| match tab {
+            PersistedTab::Script { script_path, .. } => script_path.clone(),
+            PersistedTab::Table { .. } => None,
+        })
+        .collect();
+    let mut scripts = HashMap::new();
+    let mut session_changed = false;
+    for (index, tab) in session.tabs.iter_mut().enumerate() {
+        let PersistedTab::Script {
+            connection_id,
+            title,
+            script_path,
+            unsaved_text,
+            editor_focused,
+        } = tab
+        else {
+            continue;
+        };
+        let conn_id = connection_id.clone().unwrap_or_default();
+        let cache = if !conn_id.is_empty() {
+            cache_for(&conn_id)
+        } else {
+            Arc::new(sql_intel::SchemaCache::new().expect("schema cache"))
+        };
+        let mut script_file = ScriptFile {
+            name: title.clone(),
+            connection_id: conn_id,
+            path: script_path.clone().unwrap_or_default(),
+            modified: std::time::SystemTime::now(),
+            preview: String::new(),
+        };
+        let mut draft = unsaved_text.clone();
+        let mut locked = false;
+        let mut read_error = None;
+        // A temporary tab has no file, stored as no path or as an empty one
+        let disk_text = if script_file.path.as_os_str().is_empty() {
+            String::new()
+        } else {
+            match std::fs::read_to_string(&script_file.path) {
+                Ok(text) => text,
+                Err(error) => {
+                    let outcome = UnreadableScript::new(
+                        &script_file.path,
+                        &error,
+                        draft.as_deref().unwrap_or_default(),
+                        &used,
+                    );
+                    let mut message = outcome.message(&script_file.path, &error);
+                    let mut saved_draft = None;
+                    match outcome {
+                        UnreadableScript::Locked => {
+                            draft = None;
+                            locked = true;
+                        }
+                        UnreadableScript::Recovered(target) => {
+                            script_file.name = target
+                                .file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into();
+                            let text = draft.as_deref().unwrap_or_default();
+                            match super::script_saves::atomic_write(&target, text) {
+                                Ok(()) => {
+                                    saved_draft = draft.take();
+                                    *unsaved_text = None;
+                                }
+                                Err(error) => {
+                                    message.push_str(&format!(" The copy is not saved: {error}"));
+                                }
+                            }
+                            *title = script_file.name.clone();
+                            *script_path = Some(target.clone());
+                            session_changed = true;
+                            used.insert(target.clone());
+                            script_file.path = target;
+                        }
+                        UnreadableScript::Missing => {}
+                    }
+                    read_error = Some(message);
+                    saved_draft.unwrap_or_default()
+                }
+            }
+        };
+        // A draft that is in no file has no disk text to undo to: the draft itself is the start
+        let only_draft = draft.as_deref().filter(|_| read_error.is_some());
+        let initial = only_draft.unwrap_or(&disk_text);
+        let mut t = TabState::script(0, &script_file, initial, theme.clone(), cache);
+        if only_draft.is_some() {
+            t.saved_text.clear();
+            t.saved_revision = None;
+        } else if let Some(unsaved) = &draft
+            && *unsaved != disk_text
+        {
+            let len = t.editor.buffer.text().len();
+            t.editor.buffer.replace_range(0, len, unsaved);
+        }
+        // Blocks typing, autosave, Rename and Delete, which would all write this empty text
+        // over the file. Only a clean tab may stay busy: Quit waits for dirty ones.
+        t.file_busy = locked;
+        t.current_result.last_error = read_error;
+        t.editor.font_size = preferences.editor_font_size;
+        t.editor.font_family = preferences.editor_font_family.clone();
+        t.editor_focused = *editor_focused;
+        scripts.insert(index, t);
+    }
+    if session_changed && let Err(error) = save_workspace_session(config_dir, &session) {
+        tracing::warn!("Failed to save workspace session: {error}");
+    }
+    Some((session, scripts))
+}
+
 impl Workspace {
     pub(super) fn restore_session(&mut self, cx: &mut Context<Self>) {
         let config_dir = platform_hal::paths::config_dir();
-        let Some(session) = load_workspace_session(&config_dir) else {
+        let restored = restore_script_tabs(&config_dir, &self.theme, &self.preferences, |owner| {
+            self.connections.session_mut(owner).schema_cache.clone()
+        });
+        let Some((session, mut scripts)) = restored else {
             return;
         };
         self.layout.navigator_width = session.restored_navigator_width();
         self.layout.value_panel_width = session.value_panel_width.clamp(180.0, 1000.0);
         self.layout.show_right_panels = session.show_right_panels;
 
-        for tab in session.tabs {
+        for (index, tab) in session.tabs.into_iter().enumerate() {
             match tab {
                 PersistedTab::Table {
                     connection_id,
@@ -293,60 +488,11 @@ impl Workspace {
                     t.active_property_section = active_property_section;
                     self.tabs.push(t);
                 }
-                PersistedTab::Script {
-                    connection_id,
-                    title,
-                    script_path,
-                    unsaved_text,
-                    editor_focused,
-                } => {
-                    let conn_id = connection_id.unwrap_or_default();
-                    let cache = if !conn_id.is_empty() {
-                        self.connections.session_mut(&conn_id).schema_cache.clone()
-                    } else {
-                        Arc::new(sql_intel::SchemaCache::new().expect("schema cache"))
+                PersistedTab::Script { .. } => {
+                    let Some(mut t) = scripts.remove(&index) else {
+                        continue;
                     };
-                    let id = self.allocate_tab_id();
-                    let script_file = if let Some(ref path) = script_path {
-                        ScriptFile {
-                            name: title.clone(),
-                            connection_id: conn_id.clone(),
-                            path: path.clone(),
-                            modified: std::time::SystemTime::now(),
-                            preview: String::new(),
-                        }
-                    } else {
-                        ScriptFile {
-                            name: title.clone(),
-                            connection_id: conn_id.clone(),
-                            path: PathBuf::new(),
-                            modified: std::time::SystemTime::now(),
-                            preview: String::new(),
-                        }
-                    };
-                    let (disk_text, has_unsaved) = if let Some(unsaved) = unsaved_text {
-                        let disk = if let Some(ref path) = script_path {
-                            std::fs::read_to_string(path).unwrap_or_default()
-                        } else {
-                            String::new()
-                        };
-                        (disk, Some(unsaved))
-                    } else if let Some(ref path) = script_path {
-                        (std::fs::read_to_string(path).unwrap_or_default(), None)
-                    } else {
-                        (String::new(), None)
-                    };
-                    let mut t =
-                        TabState::script(id, &script_file, &disk_text, self.theme.clone(), cache);
-                    if let Some(unsaved) = has_unsaved
-                        && unsaved != disk_text
-                    {
-                        let len = t.editor.buffer.text().len();
-                        t.editor.buffer.replace_range(0, len, &unsaved);
-                    }
-                    t.editor.font_size = self.preferences.editor_font_size;
-                    t.editor.font_family = self.preferences.editor_font_family.clone();
-                    t.editor_focused = editor_focused;
+                    t.id = self.allocate_tab_id();
                     self.tabs.push(t);
                 }
             }
@@ -683,5 +829,478 @@ mod tests {
         assert_eq!(script_tab.transaction_state, "Idle");
         assert!(script_tab.is_dirty());
         assert_eq!(script_tab.editor.buffer.text(), "SELECT 1;");
+    }
+
+    /// Saves a session with one script tab over a file holding `disk`, then restores it.
+    fn restore_one_script(
+        dir: &Path,
+        disk: &[u8],
+        unsaved_text: Option<&str>,
+    ) -> (PathBuf, TabState) {
+        let path = dir.join("Script-1.sql");
+        std::fs::write(&path, disk).unwrap();
+        let tab = restore_scripts(dir, &[(Some(&path), unsaved_text)]).remove(0);
+        (path, tab)
+    }
+
+    /// Saves a session with these script tabs (path, unsaved text), then restores them in order.
+    fn restore_scripts(dir: &Path, tabs: &[(Option<&Path>, Option<&str>)]) -> Vec<TabState> {
+        let session = WorkspaceSession {
+            tabs: tabs
+                .iter()
+                .map(|(path, unsaved_text)| PersistedTab::Script {
+                    connection_id: Some("owner".into()),
+                    title: "Script-1".into(),
+                    script_path: path.map(Into::into),
+                    unsaved_text: unsaved_text.map(Into::into),
+                    editor_focused: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        save_workspace_session(dir, &session).unwrap();
+        let mut scripts = restore_again(dir);
+        (0..tabs.len())
+            .map(|index| scripts.remove(&index).expect("the tab must not vanish"))
+            .collect()
+    }
+
+    /// Launches from the session file already in `dir`.
+    fn restore_again(dir: &Path) -> HashMap<usize, TabState> {
+        restore_script_tabs(dir, &Theme::dark(), &Preferences::default(), |_| {
+            Arc::new(sql_intel::SchemaCache::new().unwrap())
+        })
+        .unwrap()
+        .1
+    }
+
+    /// An empty tab that cannot write to `path` but keeps it for the next launch
+    fn assert_locked(tab: &mut TabState, path: &Path) {
+        type_into(tab, "x");
+        assert_eq!(tab.editor.buffer.text(), "");
+        assert!(tab.file_busy);
+        // `save_session` stores unsaved text only for dirty tabs, so the tab persists unchanged
+        assert!(!tab.is_dirty());
+        assert_eq!(tab.script_path.as_deref(), Some(path));
+        assert_eq!(tab.title, "Script-1");
+        let error = tab.current_result.last_error.as_deref().unwrap();
+        assert!(
+            error.starts_with(&format!("Cannot read {}: ", path.display())),
+            "{error}"
+        );
+        assert!(error.contains("locked"), "{error}");
+    }
+
+    /// Types into the tab as the key router does: a busy tab takes no input.
+    fn type_into(tab: &mut TabState, text: &str) {
+        if !tab.file_busy {
+            tab.editor.insert_text(text);
+        }
+    }
+
+    /// Writes what `Workspace::save_then` would write for this tab (autosave, run, close, quit).
+    fn save_dirty_tab(tab: &TabState) {
+        if !tab.file_busy
+            && tab.is_dirty()
+            && let Some(path) = &tab.script_path
+        {
+            let _ = crate::workspace::script_saves::atomic_write(path, &tab.editor.buffer.text());
+        }
+    }
+
+    const NOT_UTF8: &[u8] = b"SELECT 1; -- \xff\xfe";
+
+    #[test]
+    fn restoring_an_unreadable_script_reports_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tab) = restore_one_script(dir.path(), NOT_UTF8, None);
+        assert!(
+            tab.current_result.last_error.is_some(),
+            "the failed read is silent and the tab shows {:?}",
+            tab.editor.buffer.text()
+        );
+    }
+
+    #[test]
+    fn editing_a_tab_restored_from_an_unreadable_script_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut tab) = restore_one_script(dir.path(), NOT_UTF8, None);
+        type_into(&mut tab, "x");
+        save_dirty_tab(&tab);
+        assert_eq!(std::fs::read(&path).unwrap(), NOT_UTF8);
+    }
+
+    #[test]
+    fn unsaved_text_over_an_unreadable_script_is_kept_with_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tab) = restore_one_script(dir.path(), NOT_UTF8, Some("SELECT 2;"));
+        assert_eq!(tab.editor.buffer.text(), "SELECT 2;");
+        assert!(
+            tab.current_result.last_error.is_some(),
+            "the failed read is silent"
+        );
+    }
+
+    #[test]
+    fn unsaved_text_over_an_unreadable_script_does_not_replace_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, tab) = restore_one_script(dir.path(), NOT_UTF8, Some("SELECT 2;"));
+        save_dirty_tab(&tab);
+        assert_eq!(std::fs::read(&path).unwrap(), NOT_UTF8);
+    }
+
+    #[test]
+    fn a_readable_script_is_restored_clean_and_saves_to_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut tab) = restore_one_script(dir.path(), "SELECT 'é';".as_bytes(), None);
+        assert_eq!(tab.editor.buffer.text(), "SELECT 'é';");
+        assert_eq!(tab.current_result.last_error, None);
+        assert!(!tab.is_dirty());
+        type_into(&mut tab, "-- ");
+        save_dirty_tab(&tab);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("-- "));
+        assert_eq!(saved, tab.editor.buffer.text());
+    }
+
+    #[test]
+    fn unsaved_text_over_a_readable_script_is_restored_dirty_and_saves_to_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, tab) = restore_one_script(dir.path(), b"SELECT 1;", Some("SELECT 2;"));
+        assert_eq!(tab.editor.buffer.text(), "SELECT 2;");
+        assert_eq!(tab.saved_text, "SELECT 1;");
+        assert_eq!(tab.current_result.last_error, None);
+        assert!(tab.is_dirty());
+        save_dirty_tab(&tab);
+        assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 2;");
+    }
+
+    #[test]
+    fn unsaved_text_equal_to_the_script_is_restored_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tab) = restore_one_script(dir.path(), b"SELECT 1;", Some("SELECT 1;"));
+        assert_eq!(tab.editor.buffer.text(), "SELECT 1;");
+        assert!(!tab.is_dirty());
+    }
+
+    #[test]
+    fn an_unreadable_script_without_unsaved_text_is_locked_on_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        for unsaved in [None, Some("")] {
+            let (path, mut tab) = restore_one_script(dir.path(), NOT_UTF8, unsaved);
+            assert_locked(&mut tab, &path);
+            save_dirty_tab(&tab);
+            assert_eq!(std::fs::read(&path).unwrap(), NOT_UTF8);
+        }
+    }
+
+    #[test]
+    fn a_missing_script_without_unsaved_text_is_locked_and_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        let mut tab = restore_scripts(dir.path(), &[(Some(&path), None)]).remove(0);
+        assert_locked(&mut tab, &path);
+        save_dirty_tab(&tab);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn unsaved_text_of_a_missing_script_is_saved_to_its_path_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        let tab = restore_scripts(dir.path(), &[(Some(&path), Some("SELECT 2;"))]).remove(0);
+        assert_eq!(tab.title, "Script-1");
+        assert_eq!(tab.script_path.as_deref(), Some(path.as_path()));
+        assert!(tab.is_dirty() && !tab.file_busy);
+        let error = tab.current_result.last_error.as_deref().unwrap();
+        assert!(error.contains("missing"), "{error}");
+        save_dirty_tab(&tab);
+        assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 2;");
+    }
+
+    #[test]
+    fn unsaved_text_over_an_unreadable_script_is_saved_to_a_recovered_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, tab) = restore_one_script(dir.path(), NOT_UTF8, Some("SELECT 2;"));
+        let recovered = dir.path().join("Script-1-recovered.sql");
+        assert_eq!(tab.title, "Script-1-recovered");
+        assert_eq!(tab.script_path.as_ref(), Some(&recovered));
+        assert!(!tab.is_dirty() && !tab.file_busy);
+        let error = tab.current_result.last_error.as_deref().unwrap();
+        assert!(
+            error.starts_with(&format!("Cannot read {}: ", path.display())),
+            "{error}"
+        );
+        assert!(error.contains("Script-1-recovered.sql"), "{error}");
+        assert_eq!(std::fs::read(&recovered).unwrap(), b"SELECT 2;");
+        assert_eq!(std::fs::read(&path).unwrap(), NOT_UTF8);
+    }
+
+    #[test]
+    fn a_directory_at_the_script_path_is_handled_like_any_unreadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        std::fs::create_dir(&path).unwrap();
+        let mut tabs = restore_scripts(
+            dir.path(),
+            &[(Some(&path), None), (Some(&path), Some("SELECT 2;"))],
+        );
+        assert_locked(&mut tabs[0], &path);
+        assert_eq!(tabs[1].editor.buffer.text(), "SELECT 2;");
+        assert_eq!(
+            tabs[1].script_path,
+            Some(dir.path().join("Script-1-recovered.sql"))
+        );
+        save_dirty_tab(&tabs[1]);
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn recovered_text_never_takes_a_path_on_disk_or_of_another_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        let taken = dir.path().join("Script-1-recovered.sql");
+        let open = dir.path().join("Script-1-recovered-2.sql");
+        std::fs::write(&path, NOT_UTF8).unwrap();
+        std::fs::write(&taken, "SELECT 'kept';").unwrap();
+        // The tab on `open` comes last and its file does not exist yet
+        let tabs = restore_scripts(
+            dir.path(),
+            &[
+                (Some(&path), Some("SELECT 2;")),
+                (Some(&path), Some("SELECT 3;")),
+                (Some(&open), Some("SELECT 4;")),
+            ],
+        );
+        let paths: Vec<_> = tabs.iter().map(|tab| tab.script_path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                Some(dir.path().join("Script-1-recovered-3.sql")),
+                Some(dir.path().join("Script-1-recovered-4.sql")),
+                Some(open),
+            ]
+        );
+        tabs.iter().for_each(save_dirty_tab);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"SELECT 'kept';");
+        assert_eq!(std::fs::read(&path).unwrap(), NOT_UTF8);
+    }
+
+    #[test]
+    fn a_script_tab_without_a_file_is_restored_without_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs = restore_scripts(
+            dir.path(),
+            &[
+                (None, None),
+                (Some(Path::new("")), None),
+                (Some(Path::new("")), Some("SELECT 1;")),
+            ],
+        );
+        for tab in &tabs {
+            assert_eq!(tab.current_result.last_error, None);
+            assert!(!tab.file_busy);
+        }
+        assert_eq!(tabs[2].editor.buffer.text(), "SELECT 1;");
+    }
+
+    /// Undo must not reach a state before the restored draft; `saved` is whether restoring
+    /// already wrote it, and otherwise only a save makes the tab clean.
+    fn assert_draft_survives_undo(mut tab: TabState, saved: bool) {
+        tab.editor.undo();
+        assert_eq!(tab.editor.buffer.text(), "SELECT 2;");
+        assert_eq!(tab.is_dirty(), !saved);
+        type_into(&mut tab, "x");
+        tab.editor.undo();
+        assert_eq!(tab.editor.buffer.text(), "SELECT 2;");
+        assert!(tab.is_dirty());
+        tab.mark_saved(tab.editor.buffer.revision(), tab.editor.buffer.text());
+        assert!(!tab.is_dirty());
+    }
+
+    #[test]
+    fn undo_keeps_a_recovered_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, tab) = restore_one_script(dir.path(), NOT_UTF8, Some("SELECT 2;"));
+        assert_draft_survives_undo(tab, true);
+    }
+
+    #[test]
+    fn undo_keeps_the_draft_of_a_missing_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        let tab = restore_scripts(dir.path(), &[(Some(&path), Some("SELECT 2;"))]).remove(0);
+        assert_draft_survives_undo(tab, false);
+    }
+
+    #[test]
+    fn a_restored_draft_is_clean_once_saved_without_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        let mut tab = restore_scripts(dir.path(), &[(Some(&path), Some("SELECT 2;"))]).remove(0);
+        assert!(tab.is_dirty());
+        tab.mark_saved(tab.editor.buffer.revision(), tab.editor.buffer.text());
+        assert!(!tab.is_dirty());
+    }
+
+    #[test]
+    fn undo_over_a_readable_script_returns_to_the_disk_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut tab) = restore_one_script(dir.path(), b"SELECT 1;", Some("SELECT 2;"));
+        tab.editor.undo();
+        assert_eq!(tab.editor.buffer.text(), "SELECT 1;");
+    }
+
+    #[test]
+    fn a_recovered_tab_not_saved_before_a_crash_keeps_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1-recovered.sql");
+        let session = WorkspaceSession {
+            tabs: vec![PersistedTab::Script {
+                connection_id: Some("owner".into()),
+                title: "Script-1-recovered".into(),
+                script_path: Some(path.clone()),
+                unsaved_text: Some("SELECT 2;".into()),
+                editor_focused: true,
+            }],
+            ..Default::default()
+        };
+        save_workspace_session(dir.path(), &session).unwrap();
+        let tab = restore_again(dir.path()).remove(&0).unwrap();
+        assert_eq!(tab.script_path.as_ref(), Some(&path));
+        assert_eq!(tab.title, "Script-1-recovered");
+        assert_eq!(tab.editor.buffer.text(), "SELECT 2;");
+        save_dirty_tab(&tab);
+        assert_eq!(std::fs::read(&path).unwrap(), b"SELECT 2;");
+    }
+
+    #[test]
+    fn a_crash_after_autosave_keeps_the_text_typed_into_a_recovered_tab() {
+        for repaired in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, mut tab) = restore_one_script(dir.path(), NOT_UTF8, Some("SELECT 2;"));
+            type_into(&mut tab, " -- more");
+            let text = tab.editor.buffer.text();
+            assert_ne!(text, "SELECT 2;");
+            // Autosave writes the file but not the session; then the app crashes
+            save_dirty_tab(&tab);
+            let original = if repaired { b"SELECT 1;" } else { NOT_UTF8 };
+            std::fs::write(&path, original).unwrap();
+
+            let tab = restore_again(dir.path()).remove(&0).unwrap();
+            assert_eq!(tab.editor.buffer.text(), text);
+            assert!(!tab.is_dirty());
+            assert_eq!(tab.current_result.last_error, None);
+            let recovered = dir.path().join("Script-1-recovered.sql");
+            assert_eq!(tab.script_path.as_ref(), Some(&recovered));
+            save_dirty_tab(&tab);
+            assert_eq!(std::fs::read_to_string(&recovered).unwrap(), text);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(!dir.path().join("Script-1-recovered-2.sql").exists());
+        }
+    }
+
+    #[test]
+    fn a_recovery_replaces_only_its_own_entry_in_the_stored_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Script-1.sql");
+        std::fs::write(&path, NOT_UTF8).unwrap();
+        let script =
+            |title: &str, path: PathBuf, unsaved_text: Option<&str>| PersistedTab::Script {
+                connection_id: Some("owner".into()),
+                title: title.into(),
+                script_path: Some(path),
+                unsaved_text: unsaved_text.map(Into::into),
+                editor_focused: false,
+            };
+        let mut session = WorkspaceSession {
+            active_tab: 2,
+            navigator_width: 300.0,
+            tabs: vec![
+                PersistedTab::Table {
+                    connection_id: Some("not loaded".into()),
+                    schema: "public".into(),
+                    table: "orders".into(),
+                    filter_sql: "id = 1".into(),
+                    active_subtab: TableSubTab::Data,
+                    active_property_section: PropertySection::Columns,
+                    fetch_size: 150,
+                },
+                script("Script-1", path, Some("SELECT 2;")),
+                script("Gone", dir.path().join("Gone.sql"), Some("SELECT 3;")),
+            ],
+            ..Default::default()
+        };
+        save_workspace_session(dir.path(), &session).unwrap();
+        restore_again(dir.path());
+        session.tabs[1] = script(
+            "Script-1-recovered",
+            dir.path().join("Script-1-recovered.sql"),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_value(load_workspace_session(dir.path()).unwrap()).unwrap(),
+            serde_json::to_value(&session).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_stored_session_is_not_rewritten_without_a_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let [readable, locked, missing] =
+            ["Readable.sql", "Locked.sql", "Missing.sql"].map(|name| dir.path().join(name));
+        std::fs::write(&readable, "SELECT 1;").unwrap();
+        std::fs::write(&locked, NOT_UTF8).unwrap();
+        let session = WorkspaceSession {
+            tabs: [
+                (&readable, Some("SELECT 2;")),
+                (&locked, None),
+                (&missing, Some("SELECT 3;")),
+            ]
+            .map(|(path, unsaved_text)| PersistedTab::Script {
+                connection_id: None,
+                title: "Script".into(),
+                script_path: Some(path.clone()),
+                unsaved_text: unsaved_text.map(Into::into),
+                editor_focused: true,
+            })
+            .into(),
+            ..Default::default()
+        };
+        // Compact JSON: any rewrite would store it pretty-printed
+        let stored = serde_json::to_vec(&session).unwrap();
+        let file = workspace_session_path(dir.path());
+        std::fs::write(&file, &stored).unwrap();
+        assert_eq!(restore_again(dir.path()).len(), 3);
+        assert_eq!(std::fs::read(&file).unwrap(), stored);
+    }
+
+    #[test]
+    fn a_recovered_copy_that_cannot_be_written_stays_an_unsaved_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        // `atomic_write` cannot create its temporary file over this directory
+        std::fs::create_dir(dir.path().join("Script-1-recovered.fastdb-tmp")).unwrap();
+        let (path, tab) = restore_one_script(dir.path(), NOT_UTF8, Some("SELECT 2;"));
+        let recovered = dir.path().join("Script-1-recovered.sql");
+        assert_eq!(tab.script_path.as_ref(), Some(&recovered));
+        let error = tab.current_result.last_error.clone().unwrap();
+        assert!(
+            error.starts_with(&format!("Cannot read {}: ", path.display())),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("Cannot save {}: ", recovered.display())),
+            "{error}"
+        );
+        assert!(!recovered.exists());
+        assert_draft_survives_undo(tab, false);
+        assert_eq!(std::fs::read(&path).unwrap(), NOT_UTF8);
+
+        // The session holds the draft under its new path, so the next launch keeps it too
+        let tab = restore_again(dir.path()).remove(&0).unwrap();
+        assert_eq!(tab.title, "Script-1-recovered");
+        assert_eq!(tab.script_path.as_ref(), Some(&recovered));
+        assert_eq!(tab.editor.buffer.text(), "SELECT 2;");
+        assert!(tab.is_dirty());
     }
 }
