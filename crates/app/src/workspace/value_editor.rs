@@ -179,8 +179,24 @@ fn stage_value(editor: ValueEditor, value: Option<String>, grid: &mut ui_grid::V
     }
 }
 
+/// Whether the focused grid cell can be shown in the Value Editor
+pub(super) fn can_open(tab: &TabState) -> bool {
+    let grid = &tab.current_result.grid;
+    let (Some(focus), Some(pager)) = (grid.selection.focus, grid.pager.as_ref()) else {
+        return false;
+    };
+    if grid.editing_cell.is_some()
+        || focus.row >= grid.row_count()
+        || focus.col >= pager.columns.len()
+    {
+        return false;
+    }
+    let row = grid.changeset.resolve_row(focus.row);
+    !matches!(row, RowRef::Fetched(row) if grid.changeset.is_deleted(row))
+        && StagedCell::lookup(&grid.changeset, row, focus.col).is_some()
+}
+
 impl Workspace {
-    #[allow(dead_code)]
     pub(super) fn open_value_editor(&mut self, cx: &mut Context<Self>) {
         if self.execution_busy(cx) || self.value_editor.is_some() {
             return;
@@ -189,6 +205,9 @@ impl Workspace {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if !can_open(tab) {
+            return;
+        }
         let (Some(focus), Some(pager), Some(driver)) = (
             tab.current_result.grid.selection.focus,
             tab.current_result.grid.pager.clone(),
@@ -196,11 +215,6 @@ impl Workspace {
         ) else {
             return;
         };
-        if tab.current_result.grid.editing_cell.is_some()
-            || focus.row >= tab.current_result.grid.row_count()
-        {
-            return;
-        }
         let Some(column) = pager.columns.get(focus.col) else {
             return;
         };
@@ -213,10 +227,6 @@ impl Workspace {
                     .and_then(|origin| origin.columns.get(focus.col))
                     .is_some_and(|column| column.writable && !column.key));
         let row = tab.current_result.grid.changeset.resolve_row(focus.row);
-        if matches!(row, RowRef::Fetched(row) if tab.current_result.grid.changeset.is_deleted(row))
-        {
-            return;
-        }
         let Some(cell) = StagedCell::lookup(&tab.current_result.grid.changeset, row, focus.col)
         else {
             return;
@@ -968,5 +978,40 @@ mod tests {
             .is_err()
         );
         assert!(read_value(read(Some(&[0xff]), DataType::Text, DbDriverKind::Sqlite)).is_err());
+    }
+
+    #[test]
+    fn value_editor_opens_only_for_a_loaded_cell_that_is_not_being_edited_or_deleted() {
+        use super::super::TabState;
+        use ui_core::theme::Theme;
+        use ui_grid::{GridSelection, VirtualDataGrid};
+
+        let pager = read(Some(b"note"), DataType::Text, DbDriverKind::Postgres).pager;
+        let mut tab = TabState::blank(1);
+        assert!(!super::can_open(&tab), "no result");
+        tab.current_result.grid = VirtualDataGrid::new(Some(pager), Theme::dark());
+        assert!(!super::can_open(&tab), "no selection");
+
+        tab.current_result.grid.selection = GridSelection::single(0, 0);
+        assert!(super::can_open(&tab));
+
+        tab.current_result.grid.selection = GridSelection::single(1, 0);
+        assert!(!super::can_open(&tab), "row out of range");
+        tab.current_result.grid.selection = GridSelection::single(0, 1);
+        assert!(!super::can_open(&tab), "column out of range");
+
+        tab.current_result.grid.selection = GridSelection::single(0, 0);
+        tab.current_result.grid.editing_cell = Some(ui_grid::CellEdit {
+            row: 0,
+            col: 0,
+            text: "typing".into(),
+            caret: 6,
+            anchor: None,
+        });
+        assert!(!super::can_open(&tab), "cell edited in place");
+        tab.current_result.grid.editing_cell = None;
+
+        tab.current_result.grid.changeset.deleted_rows.insert(0);
+        assert!(!super::can_open(&tab), "deleted row");
     }
 }

@@ -283,6 +283,12 @@ impl Workspace {
             .map(|cell| cell.format)
             .unwrap_or(ValueFormat::Text);
         let formatted = cell.as_ref().and_then(|cell| cell.formatted.clone());
+        let can_open_editor = self
+            .tabs
+            .get(active_tab_idx)
+            .is_some_and(super::value_editor::can_open)
+            && !self.operations.is_running()
+            && self.tab_session(active_tab_idx).driver.is_some();
         let state = &self.value_panel;
 
         let mut panel = div()
@@ -413,7 +419,21 @@ impl Workspace {
                                     this.copy_text_to_clipboard((*text).clone(), cx);
                                 }))
                             },
-                        )),
+                        ))
+                        .child({
+                            let button = toolbar_button("btn-value-editor", "Value editor", &theme)
+                                .w_auto()
+                                .flex_none()
+                                .px_1p5()
+                                .text_size(px(11.0));
+                            if can_open_editor {
+                                button.on_click(
+                                    cx.listener(|this, _, _, cx| this.open_value_editor(cx)),
+                                )
+                            } else {
+                                button.opacity(0.4).cursor_default()
+                            }
+                        }),
                 )
                 .child(
                     toolbar_button("btn-value-wrap", "⋮", &theme)
