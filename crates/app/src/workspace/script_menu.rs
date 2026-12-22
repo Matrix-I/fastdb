@@ -45,6 +45,21 @@ impl ScriptMenu {
     }
 }
 
+/// The popup for a tab's ⋯ button
+pub(super) fn menu_for_tab(
+    tab: &mut TabState,
+    button_bounds: Bounds<Pixels>,
+    viewport_size: Size<Pixels>,
+) -> ScriptMenu {
+    // A click on the rail leaves completions open, over the menu and the dialogs it opens
+    tab.editor.hide_completions();
+    ScriptMenu {
+        tab_id: tab.id,
+        button_bounds,
+        viewport_size,
+    }
+}
+
 /// What the menu needs to know about its tab
 struct MenuState {
     /// An operation runs somewhere in the workspace
@@ -155,11 +170,10 @@ impl Workspace {
         button_bounds: Bounds<Pixels>,
         viewport_size: Size<Pixels>,
     ) {
-        self.menus.script_menu = Some(ScriptMenu {
-            tab_id,
-            button_bounds,
-            viewport_size,
-        });
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.menus.script_menu = Some(menu_for_tab(tab, button_bounds, viewport_size));
     }
 
     fn script_menu_state(&self, index: usize) -> Option<MenuState> {
@@ -317,7 +331,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, MenuState, ScriptCommand, ScriptMenu, entries};
+    use super::{Entry, MenuState, ScriptCommand, ScriptMenu, entries, menu_for_tab};
     use crate::workspace::script_lines::LineCommand;
     use db_wire::DbDriverKind;
     use db_wire::session_context::ContextKind;
@@ -539,6 +553,18 @@ mod tests {
                 ScriptCommand::Timeout(2),
             ]
         );
+    }
+
+    #[test]
+    fn opening_the_menu_closes_completions() {
+        use crate::workspace::TabState;
+        let mut tab = TabState::blank(7);
+        tab.editor.show_completions = true;
+
+        let menu = menu_for_tab(&mut tab, Default::default(), Default::default());
+
+        assert!(!tab.editor.show_completions);
+        assert!(menu.matches_context(Some(7), Default::default()));
     }
 
     #[test]

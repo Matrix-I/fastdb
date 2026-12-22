@@ -43,31 +43,37 @@ fn replace_all(buffer: &mut ui_editor::RopeyBuffer, needle: &str, replacement: &
     count
 }
 
+/// The dialog for a script tab, its first field taken from a one-line selection
+fn search_for_tab(tab: &mut TabState) -> Option<Search> {
+    if !tab.is_script() || tab.file_busy {
+        return None;
+    }
+    // The completion popup would be painted above the dialog
+    tab.editor.hide_completions();
+    Some(Search {
+        tab: tab.id,
+        fields: [
+            tab.editor
+                .buffer
+                .selected_text()
+                .filter(|s| !s.contains(['\n', '\r']))
+                .unwrap_or_default(),
+            String::new(),
+        ],
+        active: 0,
+        caret: usize::MAX,
+        anchor: Some(0),
+        history: LineHistory::new(),
+        message: String::new(),
+    })
+}
+
 impl Workspace {
     pub(super) fn open_script_search(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self
-            .tabs
-            .get(self.active_tab)
-            .filter(|t| t.is_script() && !t.file_busy)
-        else {
+        let Some(search) = self.tabs.get_mut(self.active_tab).and_then(search_for_tab) else {
             return;
         };
-        self.script_search = Some(Search {
-            tab: tab.id,
-            fields: [
-                tab.editor
-                    .buffer
-                    .selected_text()
-                    .filter(|s| !s.contains(['\n', '\r']))
-                    .unwrap_or_default(),
-                String::new(),
-            ],
-            active: 0,
-            caret: usize::MAX,
-            anchor: Some(0),
-            history: LineHistory::new(),
-            message: String::new(),
-        });
+        self.script_search = Some(search);
         cx.notify();
     }
 
@@ -261,8 +267,28 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_next, replace_all};
+    use super::{TabState, find_next, replace_all, search_for_tab};
     use ui_editor::RopeyBuffer;
+
+    #[test]
+    fn opening_the_search_closes_completions_and_keeps_the_selection() {
+        let mut tab = TabState::blank(1);
+        tab.editor.buffer = RopeyBuffer::new("SELECT * FROM us");
+        tab.editor.buffer.set_cursor_offset(0);
+        tab.editor
+            .buffer
+            .move_selection(true, |b| b.set_cursor_offset(6));
+        tab.editor.show_completions = true;
+
+        let search = search_for_tab(&mut tab).unwrap();
+
+        assert!(!tab.editor.show_completions);
+        assert_eq!(search.fields[0], "SELECT");
+        assert_eq!(tab.editor.buffer.selection(), Some(0..6));
+        assert_eq!(tab.editor.buffer.cursor_offset(), 6);
+        assert_eq!(tab.editor.buffer.text(), "SELECT * FROM us");
+    }
+
     #[test]
     fn literal_unicode_search_wraps_without_changing_text() {
         let mut b = RopeyBuffer::new("名 SELECT 名 select");
