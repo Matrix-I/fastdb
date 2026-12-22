@@ -73,7 +73,7 @@ pub(super) async fn prepare<'a>(client: &Client, sql: &'a str) -> Result<&'a str
     }
 }
 
-fn without_leading_comments(mut sql: &str) -> &str {
+pub(super) fn without_leading_comments(mut sql: &str) -> &str {
     loop {
         sql = sql.trim_start();
         if let Some(comment) = sql.strip_prefix("--") {

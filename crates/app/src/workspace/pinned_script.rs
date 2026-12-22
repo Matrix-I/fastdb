@@ -272,7 +272,7 @@ impl Workspace {
                 tab.transaction_state = if active { "In transaction" } else { "Idle" }.into();
             }
             ScriptEvent::TransactionFailed => {
-                tab.transaction_state = "Transaction failed; Rollback required".into();
+                tab.transaction_state = failed_transaction_state(provider).into();
             }
             ScriptEvent::StatementStarted { sql } => {
                 let logged_sql = control.redact_sql(&sql);
@@ -335,11 +335,6 @@ impl Workspace {
                 }
                 if outcome.cancelled || outcome.cleanup_error.is_some() {
                     tab.transaction_state = "Session closed".into();
-                } else if outcome.error.is_some()
-                    && tab.transaction_state == "In transaction"
-                    && let Some(state) = transaction_error_state(provider)
-                {
-                    tab.transaction_state = state.into();
                 }
                 let message = if !outcome.cancelled
                     && outcome.error.is_none()
@@ -380,7 +375,13 @@ fn schema_readback_matches(
         })
 }
 
-fn transaction_error_state(provider: DbDriverKind) -> Option<&'static str> {
+/// Shown when the driver reports that the transaction needs a rollback.
+fn failed_transaction_state(provider: DbDriverKind) -> &'static str {
+    transaction_error_state(provider).unwrap_or("Transaction failed; Rollback required")
+}
+
+/// Providers whose failed transaction can also recover through ROLLBACK TO.
+pub(super) fn transaction_error_state(provider: DbDriverKind) -> Option<&'static str> {
     match provider {
         DbDriverKind::Postgres => Some(super::transaction_mode::FAILED_TRANSACTION_STATE),
         _ => None,
@@ -448,6 +449,30 @@ mod tests {
     use db_wire::StreamEvent;
     use db_wire::script::{ScriptControl, ScriptOutcome};
     use db_wire::sql_observer::{RedactionRules, redact_error};
+
+    #[test]
+    fn failed_state_offers_savepoint_recovery_only_where_the_provider_has_it() {
+        use crate::workspace::transaction_mode::{FAILED_TRANSACTION_STATE, manual_statements};
+        use db_wire::DbDriverKind;
+        let state = super::failed_transaction_state(DbDriverKind::Postgres);
+        assert_eq!(state, FAILED_TRANSACTION_STATE);
+        assert_eq!(
+            manual_statements(
+                DbDriverKind::Postgres,
+                true,
+                state,
+                vec!["ROLLBACK TO kept".into(), "SELECT 1".into()],
+            )
+            .unwrap(),
+            ["ROLLBACK TO kept", "SELECT 1"]
+        );
+        for provider in [DbDriverKind::SqlServer, DbDriverKind::MySql] {
+            assert_eq!(
+                super::failed_transaction_state(provider),
+                "Transaction failed; Rollback required"
+            );
+        }
+    }
 
     #[test]
     fn transaction_errors_do_not_assume_postgres_failure_semantics() {

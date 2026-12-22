@@ -1,5 +1,6 @@
+use super::transaction_state::{StatementKind, TransactionState};
 use super::*;
-use crate::script::ScriptSession;
+use crate::script::{FAILED_COMMIT_ERROR, ScriptSession};
 
 pub(super) struct PostgresScriptSession {
     client: tokio::sync::Mutex<Option<Client>>,
@@ -7,6 +8,7 @@ pub(super) struct PostgresScriptSession {
     notices: NoticeTarget,
     read_only: bool,
     transfer_relation: std::sync::atomic::AtomicU32,
+    transaction: Mutex<TransactionState>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -22,31 +24,65 @@ impl PostgresScriptSession {
             notices,
             read_only,
             transfer_relation: std::sync::atomic::AtomicU32::new(0),
+            transaction: Mutex::new(TransactionState::Idle),
             task: Mutex::new(Some(connection.task)),
         }
     }
-}
 
-#[async_trait]
-impl ScriptSession for PostgresScriptSession {
-    async fn begin_transfer(
+    fn record_success(&self, kind: StatementKind) {
+        let mut state = self.transaction.lock();
+        *state = state.after_success(kind);
+    }
+
+    /// Only the server can fail a transaction; client-side errors leave its state alone.
+    fn record_error(&self, kind: StatementKind, error: &anyhow::Error) {
+        if let Some(code) = error
+            .downcast_ref::<tokio_postgres::Error>()
+            .and_then(tokio_postgres::Error::code)
+        {
+            let mut state = self.transaction.lock();
+            *state = state.after_error(kind, code);
+        }
+    }
+
+    /// Sends a commit the server can only answer with a rollback, so that the transaction ends,
+    /// and reports that as an error.
+    async fn commit_failed_transaction(
         &self,
+        client: &Client,
+        sql: &str,
+        kind: StatementKind,
+        tx: &flume::Sender<StreamEvent>,
+    ) -> Result<()> {
+        let mut observation = crate::sql_observer::Statement::start("PostgreSQL", sql);
+        let outcome = match client.execute(sql, &[]).await {
+            Ok(_) => {
+                self.record_success(kind);
+                Err(report_error(tx, FAILED_COMMIT_ERROR))
+            }
+            Err(error) => {
+                let reported = report_error(
+                    tx,
+                    format!("Query execution error: {}", pg_error_message(&error)),
+                );
+                let error = anyhow::Error::new(error).context(reported.to_string());
+                self.record_error(kind, &error);
+                Err(error)
+            }
+        };
+        observation.finish(&outcome, None);
+        outcome
+    }
+
+    /// Locks the import destination and checks it still matches the captured mapping.
+    async fn validate_transfer_target(
+        &self,
+        client: &Client,
         schema: &str,
         table: &str,
         expected_object_id: Option<&str>,
         columns: &[ColumnMeta],
     ) -> Result<()> {
-        anyhow::ensure!(!self.read_only, "{}", read_only::DENIED);
-        let guard = self.client.lock().await;
-        let client = guard.as_ref().context("Script session is closed")?;
-        async {
-            crate::sql_observer::observe!(
-                "PostgreSQL",
-                "BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'",
-                |query| client.batch_execute(query,).await
-            )
-        }
-        .await?;
         let target =
             crate::sql::SqlDialect(crate::DbDriverKind::Postgres).qualified_table(schema, table);
         async {
@@ -91,6 +127,35 @@ impl ScriptSession for PostgresScriptSession {
         );
         Ok(())
     }
+}
+
+#[async_trait]
+impl ScriptSession for PostgresScriptSession {
+    async fn begin_transfer(
+        &self,
+        schema: &str,
+        table: &str,
+        expected_object_id: Option<&str>,
+        columns: &[ColumnMeta],
+    ) -> Result<()> {
+        anyhow::ensure!(!self.read_only, "{}", read_only::DENIED);
+        let guard = self.client.lock().await;
+        let client = guard.as_ref().context("Script session is closed")?;
+        async {
+            crate::sql_observer::observe!(
+                "PostgreSQL",
+                "BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'",
+                |query| client.batch_execute(query,).await
+            )
+        }
+        .await
+        .map_err(anyhow::Error::new)
+        .inspect_err(|error| self.record_error(StatementKind::Begin, error))?;
+        self.record_success(StatementKind::Begin);
+        self.validate_transfer_target(client, schema, table, expected_object_id, columns)
+            .await
+            .inspect_err(|error| self.record_error(StatementKind::Ordinary, error))
+    }
 
     async fn insert_batch(&self, batch: crate::transfer::batch::Batch) -> Result<u64> {
         anyhow::ensure!(!self.read_only, "{}", read_only::DENIED);
@@ -101,7 +166,9 @@ impl ScriptSession for PostgresScriptSession {
         let relation = self
             .transfer_relation
             .load(std::sync::atomic::Ordering::SeqCst);
-        super::transfer::insert(client, batch, (relation != 0).then_some(relation)).await
+        super::transfer::insert(client, batch, (relation != 0).then_some(relation))
+            .await
+            .inspect_err(|error| self.record_error(StatementKind::Ordinary, error))
     }
 
     async fn execute_streaming(&self, sql: &str, tx: flume::Sender<StreamEvent>) -> Result<()> {
@@ -109,15 +176,34 @@ impl ScriptSession for PostgresScriptSession {
         let client = guard
             .as_ref()
             .ok_or_else(|| report_error(&tx, "Script session is closed"))?;
+        let kind = StatementKind::of(sql);
         // Never call get_or_connect: a lost session is terminal for this run.
         let sql = if self.read_only {
-            read_only::prepare(client, sql)
-                .await
-                .map_err(|error| report_error(&tx, format!("{error:#}")))?
+            read_only::prepare(client, sql).await.map_err(|error| {
+                self.record_error(kind, &error);
+                report_error(&tx, format!("{error:#}"))
+            })?
         } else {
             sql
         };
-        stream_client(client, sql, tx, Instant::now(), &self.notices, None, false).await
+        if matches!(kind, StatementKind::Commit { .. }) && self.transaction_failed() {
+            return self.commit_failed_transaction(client, sql, kind, &tx).await;
+        }
+        let result =
+            stream_client(client, sql, tx, Instant::now(), &self.notices, None, false).await;
+        match &result {
+            Ok(()) => self.record_success(kind),
+            Err(error) => self.record_error(kind, error),
+        }
+        result
+    }
+
+    fn in_transaction(&self) -> Option<bool> {
+        Some(*self.transaction.lock() != TransactionState::Idle)
+    }
+
+    fn transaction_failed(&self) -> bool {
+        *self.transaction.lock() == TransactionState::Failed
     }
 
     async fn cancel_active_query(&self) -> Result<()> {

@@ -3,6 +3,28 @@ use super::session_controls::SessionSetting;
 use super::table_session::{self, Boundary};
 use super::*;
 
+const FAILED_TRANSACTION_REFUSAL: &str =
+    "The transaction failed, so its changes were not saved; Rollback is required";
+
+/// Why Save or Commit must not run on this tab, if it must not. PostgreSQL would answer COMMIT
+/// by rolling the failed transaction back. Staged edits stay in the grid.
+fn failed_transaction_refusal(
+    provider: db_wire::DbDriverKind,
+    state: &str,
+    boundary: Boundary,
+    has_edits: bool,
+) -> Option<&'static str> {
+    let writes = match boundary {
+        Boundary::Commit => true,
+        Boundary::Save => has_edits,
+        Boundary::Rollback => false,
+    };
+    (writes
+        && provider == db_wire::DbDriverKind::Postgres
+        && state == super::transaction_mode::FAILED_TRANSACTION_STATE)
+        .then_some(FAILED_TRANSACTION_REFUSAL)
+}
+
 impl Workspace {
     pub(super) fn apply_table_transaction(&mut self, boundary: Boundary, cx: &mut Context<Self>) {
         if self.execution_busy(cx) {
@@ -24,6 +46,16 @@ impl Workspace {
         else {
             return;
         };
+        if let Some(refusal) = failed_transaction_refusal(
+            self.tab_provider(index),
+            &tab.transaction_state,
+            boundary,
+            tab.current_result.grid.changeset.is_dirty(),
+        ) {
+            self.tabs[index].current_result.last_error = Some(refusal.into());
+            cx.notify();
+            return;
+        }
         if tab.schema_stale && boundary != Boundary::Rollback {
             self.tabs[index].current_result.last_error =
                 Some("Schema changed; cancel staged edits and reload before saving".into());
@@ -350,5 +382,41 @@ impl Workspace {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Boundary, failed_transaction_refusal};
+    use crate::workspace::transaction_mode::FAILED_TRANSACTION_STATE;
+    use db_wire::DbDriverKind::{Postgres, SqlServer};
+
+    #[test]
+    fn failed_postgres_transaction_refuses_commit_and_save_but_not_rollback() {
+        let refused = |provider, state, boundary, has_edits| {
+            failed_transaction_refusal(provider, state, boundary, has_edits).is_some()
+        };
+        for has_edits in [false, true] {
+            let failed =
+                |boundary| refused(Postgres, FAILED_TRANSACTION_STATE, boundary, has_edits);
+            assert!(failed(Boundary::Commit));
+            assert_eq!(failed(Boundary::Save), has_edits);
+            assert!(!failed(Boundary::Rollback));
+            assert!(!refused(
+                SqlServer,
+                FAILED_TRANSACTION_STATE,
+                Boundary::Commit,
+                has_edits
+            ));
+            for state in ["Idle", "In transaction", "Session closed"] {
+                assert!(!refused(Postgres, state, Boundary::Commit, has_edits));
+            }
+        }
+        let message =
+            failed_transaction_refusal(Postgres, FAILED_TRANSACTION_STATE, Boundary::Commit, false)
+                .unwrap();
+        assert!(message.contains("failed"));
+        assert!(message.contains("not saved"));
+        assert!(message.contains("Rollback is required"));
     }
 }

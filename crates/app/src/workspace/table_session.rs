@@ -178,7 +178,9 @@ pub(super) async fn apply(
         }
         let (save, rollback, release) = savepoint_sql(provider);
         if let Err(error) = statement(driver.clone(), owner.clone(), save).await {
-            return Outcome::failed("In transaction", error);
+            // A failed statement, this one or an earlier read, also fails a PostgreSQL transaction.
+            let state = super::pinned_script::transaction_error_state(provider);
+            return Outcome::failed(state.unwrap_or("In transaction"), error);
         }
         let mut failure = None;
         for sql in statements {
@@ -248,6 +250,10 @@ pub(super) async fn apply(
     }
     if boundary == Boundary::Commit && active {
         if let Err(error) = statement(driver, owner.clone(), "COMMIT".into()).await {
+            // The server confirmed this outcome, so the session stays usable.
+            if error == db_wire::script::FAILED_COMMIT_ERROR {
+                return Outcome::failed("Idle", format!("{error}. Reload the table."));
+            }
             if let Some(owner) = owner.upgrade() {
                 owner.close();
             }
@@ -833,5 +839,103 @@ mod tests {
                 other.close();
             });
         }
+    }
+
+    #[test]
+    fn postgres_commit_after_a_failed_read_reports_that_edits_were_not_saved() {
+        let env = |key: &str| std::env::var(format!("FASTDB_TEST_PG_{key}"));
+        let Ok(port) = env("PORT") else {
+            assert!(
+                std::env::var_os("FASTDB_REQUIRE_DB_TESTS").is_none(),
+                "FASTDB_TEST_PG_PORT required"
+            );
+            eprintln!("skipped: FASTDB_TEST_PG_PORT not set");
+            return;
+        };
+        let config = ConnectionConfig {
+            driver: DbDriverKind::Postgres,
+            host: env("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            port: port.parse().unwrap(),
+            database: env("DATABASE").unwrap_or_else(|_| "postgres".into()),
+            user: env("USER").unwrap_or_else(|_| "postgres".into()),
+            password: env("PASSWORD").ok(),
+            use_unix_socket: false,
+            ..Default::default()
+        };
+        db_wire::get_runtime().block_on(async {
+            let driver = create_driver(config).unwrap();
+            let owner = Arc::new(TabSession::default());
+            let other = Arc::new(TabSession::default());
+            let run_other = |sql: String| statement(driver.clone(), Arc::downgrade(&other), sql);
+            let table = format!("fastdb_failed_read_commit_{}", std::process::id());
+            run_other(format!(
+                "CREATE TABLE {table} AS SELECT 1 AS id, 'original'::text AS name"
+            ))
+            .await
+            .unwrap();
+
+            let saved = apply(
+                driver.clone(),
+                Arc::downgrade(&owner),
+                DbDriverKind::Postgres,
+                "Idle".into(),
+                vec![format!("UPDATE {table} SET name = 'saved' WHERE id = 1")],
+                Boundary::Save,
+            )
+            .await;
+            let read = statement(
+                driver.clone(),
+                Arc::downgrade(&owner),
+                format!("SELECT * FROM {table} WHERE missing_column = 1"),
+            )
+            .await;
+            let refused = apply(
+                driver.clone(),
+                Arc::downgrade(&owner),
+                DbDriverKind::Postgres,
+                "In transaction".into(),
+                vec![format!("UPDATE {table} SET name = 'late' WHERE id = 1")],
+                Boundary::Commit,
+            )
+            .await;
+            let committed = apply(
+                driver.clone(),
+                Arc::downgrade(&owner),
+                DbDriverKind::Postgres,
+                "In transaction".into(),
+                vec![],
+                Boundary::Commit,
+            )
+            .await;
+            let stored = run_other(format!("SELECT name FROM {table} WHERE id = 1"))
+                .await
+                .unwrap()
+                .pager
+                .unwrap()
+                .get_cell(0, 0);
+            owner.close();
+            run_other(format!("DROP TABLE {table}")).await.unwrap();
+            other.close();
+
+            assert!(saved.error.is_none(), "{:?}", saved.error);
+            assert_eq!(saved.state, "In transaction");
+            assert!(read.unwrap_err().contains("missing_column"));
+            assert_eq!(stored.as_deref(), Some(b"original".as_slice()));
+            assert!(
+                committed
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.contains("not saved")),
+                "Commit was rolled back by the server but returned state {:?}, error {:?}",
+                committed.state,
+                committed.error
+            );
+            assert_eq!(committed.state, "Idle");
+            assert!(refused.error.is_some());
+            assert_eq!(
+                refused.state,
+                super::super::transaction_mode::FAILED_TRANSACTION_STATE
+            );
+        });
     }
 }
