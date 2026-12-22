@@ -68,6 +68,7 @@ mod query_plan;
 mod query_result_edit;
 mod record_view;
 mod result_search;
+mod run_source;
 mod schema_action_modal;
 mod script_files;
 mod script_lines;

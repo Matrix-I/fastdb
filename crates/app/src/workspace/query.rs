@@ -106,6 +106,7 @@ impl Workspace {
             return;
         }
         if self.tabs[index].is_script() {
+            self.tabs[index].track_active_statement();
             let sql = self.tabs[index].editor.active_statement();
             let params = sql_intel::extract_parameters_with_dialect(
                 &sql,
@@ -196,6 +197,9 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let buffer = &self.tabs[index].editor.buffer;
+        let source = super::run_source::RunSource::new(buffer.revision(), 0..buffer.len());
+        self.tabs[index].run_source = Some(source);
         if driver.supports_script_session() {
             let parsed = super::sql_script::split_for_provider(
                 &self.tabs[index].editor.buffer.text(),

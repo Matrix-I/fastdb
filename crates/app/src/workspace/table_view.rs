@@ -483,7 +483,7 @@ impl Workspace {
 
                 if active_subtab == TableSubTab::Data
                     && let Some(message) = self.tabs[active_tab_idx].current_result.last_error.clone() {
-                        center_col = center_col.child(self.render_error_banner(&message));
+                        center_col = center_col.child(self.render_error_banner(active_tab_idx, &message, cx));
                     }
 
                 // D. Main View Body depending on active_subtab

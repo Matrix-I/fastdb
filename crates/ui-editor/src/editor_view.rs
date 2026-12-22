@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use sql_intel::{
     CompletionItem, CompletionKind, SchemaCache, SqlParser, expects_table_alias, get_completions,
@@ -40,6 +41,8 @@ pub struct SqlEditorView {
     /// Quote put around completed names that are not plain lowercase identifiers:
     /// `"` for PostgreSQL and SQLite, a backtick for MySQL
     pub identifier_quote: char,
+    /// Bytes underlined as the failed statement; the owner clears it when the text changes
+    pub error_range: Option<std::ops::Range<usize>>,
     layout: EditorLayout,
     line_drag_anchor: Option<usize>,
 }
@@ -59,6 +62,7 @@ impl SqlEditorView {
             caret_moved: true,
             scroll_handle: ScrollHandle::new(),
             identifier_quote: '"',
+            error_range: None,
             layout: EditorLayout::default(),
             line_drag_anchor: None,
         }
@@ -132,29 +136,37 @@ impl SqlEditorView {
             .move_selection(true, |buffer| buffer.set_cursor_offset(end));
     }
 
-    /// Returns the SQL statement at the current cursor offset
-    pub fn active_statement(&mut self) -> String {
+    /// Bytes of what Execute runs: the selection, else the statement at the caret, else the
+    /// whole text. `None` when there is no SQL.
+    pub fn active_statement_range(&mut self) -> Option<std::ops::Range<usize>> {
+        if let Some(selected) = self.buffer.selection() {
+            return Some(selected);
+        }
         let text = self.buffer.text();
         let offset = self.buffer.cursor_offset();
-        if let Some(selected) = self.buffer.selected_text() {
-            return selected;
-        }
-
         if let Some(ref mut parser) = self.parser
-            && let Some((_, _, stmt)) = parser.statement_at_offset(&text, offset)
+            && let Some((start, end, _)) = parser.statement_at_offset(&text, offset)
+            && let Some(range) = sql_range(&text, start..end)
         {
-            let trimmed = stmt.trim();
-            if !trimmed.trim_matches(';').trim().is_empty() {
-                return trimmed.to_string();
-            }
+            return Some(range);
         }
+        sql_range(&text, 0..text.len())
+    }
 
-        let trimmed_text = text.trim();
-        if !trimmed_text.trim_matches(';').trim().is_empty() {
-            trimmed_text.to_string()
-        } else {
-            String::new()
-        }
+    /// Returns the SQL statement at the current cursor offset
+    pub fn active_statement(&mut self) -> String {
+        self.active_statement_range()
+            .map(|range| self.buffer.text()[range].to_string())
+            .unwrap_or_default()
+    }
+
+    /// Puts the caret at `offset` and scrolls it into view on the next render
+    pub fn go_to(&mut self, offset: usize) {
+        self.line_drag_anchor = None;
+        self.buffer
+            .move_selection(false, |buffer| buffer.set_cursor_offset(offset));
+        self.caret_moved = true;
+        self.hide_completions();
     }
 
     pub fn insert_text(&mut self, s: &str) {
@@ -438,6 +450,9 @@ impl SqlEditorView {
                     let start = self.buffer.line_start_offset(l);
                     range.start.saturating_sub(start)..range.end.saturating_sub(start)
                 }),
+                self.error_range.as_ref().and_then(|range| {
+                    range_in_line(range, self.buffer.line_start_offset(l), content.len())
+                }),
                 &on_pick,
                 &theme,
                 content_width,
@@ -659,6 +674,7 @@ fn render_line(
     content: &str,
     caret: Option<(usize, bool)>,
     selection: Option<std::ops::Range<usize>>,
+    error: Option<std::ops::Range<usize>>,
     on_pick: &EditorPick,
     theme: &Theme,
     content_width: f32,
@@ -711,6 +727,11 @@ fn render_line(
                         crate::line_input::selection_color()
                     } else {
                         rgba(0x00000000)
+                    })
+                    .when(error.as_ref().is_some_and(|r| r.contains(&byte)), |cell| {
+                        cell.underline()
+                            .text_decoration_2()
+                            .text_decoration_color(theme.text_error)
                     })
                     .child(glyph.to_string())
                     .child(half(col, false))
@@ -765,6 +786,27 @@ fn render_line(
         )
         .child(code)
         .into_any_element()
+}
+
+/// `range` without surrounding whitespace, or `None` when it holds nothing but semicolons
+fn sql_range(text: &str, range: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+    let part = &text[range.clone()];
+    if part.trim().trim_matches(';').trim().is_empty() {
+        return None;
+    }
+    let start = range.start + (part.len() - part.trim_start().len());
+    Some(start..start + part.trim().len())
+}
+
+/// The part of a buffer range on a line of `len` bytes starting at `line_start`
+fn range_in_line(
+    range: &std::ops::Range<usize>,
+    line_start: usize,
+    len: usize,
+) -> Option<std::ops::Range<usize>> {
+    let start = range.start.saturating_sub(line_start);
+    let end = range.end.saturating_sub(line_start).min(len);
+    (start < end).then_some(start..end)
 }
 
 impl TextTarget for SqlEditorView {
@@ -1232,6 +1274,41 @@ mod tests {
         assert_eq!(ed.active_statement(), "SELECT 1;");
         ed.buffer.set_cursor_line_col(1, 2);
         assert_eq!(ed.active_statement(), "SELECT 2;");
+    }
+
+    #[test]
+    fn active_statement_range_covers_the_statement_the_selection_or_the_script() {
+        let text = "SELECT 1;\n\n  SELECT 2;\n";
+        let mut ed = editor(text);
+        ed.buffer.set_cursor_line_col(2, 4);
+        let range = ed.active_statement_range().unwrap();
+        assert_eq!(&text[range], "SELECT 2;");
+        ed.buffer.set_cursor_offset(2);
+        ed.buffer
+            .move_selection(true, |buffer| buffer.set_cursor_offset(8));
+        assert_eq!(ed.active_statement_range(), Some(2..8));
+        assert_eq!(editor(" ; ").active_statement_range(), None);
+        assert_eq!(editor("").active_statement_range(), None);
+    }
+
+    #[test]
+    fn ranges_are_cut_to_the_line_they_are_drawn_on() {
+        // "ab\ncdé\nf": lines start at 0, 3 and 8
+        assert_eq!(super::range_in_line(&(1..5), 0, 2), Some(1..2));
+        assert_eq!(super::range_in_line(&(1..5), 3, 4), Some(0..2));
+        assert_eq!(super::range_in_line(&(1..5), 8, 1), None);
+        assert_eq!(super::range_in_line(&(3..7), 0, 2), None);
+    }
+
+    #[test]
+    fn go_to_places_the_caret_clears_the_selection_and_scrolls_to_it() {
+        let mut ed = editor("SELECT 1;\nSELECT 2;");
+        ed.select_all();
+        assert!(!ed.caret_moved);
+        ed.go_to(10);
+        assert_eq!(ed.buffer.cursor_offset(), 10);
+        assert_eq!(ed.buffer.selection(), None);
+        assert!(ed.caret_moved);
     }
 
     #[test]

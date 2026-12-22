@@ -40,6 +40,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         const SETTINGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        self.tabs[index].run_source = None;
         self.start_pinned_execution(
             index,
             driver,
@@ -58,6 +59,7 @@ impl Workspace {
         schema: String,
         cx: &mut Context<Self>,
     ) {
+        self.tabs[index].run_source = None;
         self.start_pinned_execution(
             index,
             driver,
@@ -236,6 +238,8 @@ impl Workspace {
         if let Some(driver) = self.tab_session(index).driver.clone()
             && driver.supports_script_session()
         {
+            // This SQL is not in the editor
+            self.tabs[index].run_source = None;
             self.start_pinned_script(index, driver, vec![sql.into()], cx);
         }
     }
@@ -350,9 +354,11 @@ impl Workspace {
                         tab.execution_log
                             .start("Execution stopped / session feedback");
                     }
-                    tab.apply_stream_event(StreamEvent::Error(message.clone()));
+                    tab.finish_failed_run(message, blames_statement(&outcome));
+                } else {
+                    tab.run_source = None;
+                    tab.script_status = Some(message);
                 }
-                tab.script_status = Some(message);
                 self.operations.finish(run);
             }
         }
@@ -413,6 +419,12 @@ fn outcome_message(outcome: &ScriptOutcome) -> String {
     message
 }
 
+/// Whether the statement that was running is at fault. A timeout sets both `error` and
+/// `cancelled`; a cancel by the user sets no error.
+fn blames_statement(outcome: &ScriptOutcome) -> bool {
+    outcome.error.is_some()
+}
+
 fn plan_tab_transactions(
     provider: DbDriverKind,
     manual: bool,
@@ -471,6 +483,31 @@ mod tests {
     use db_wire::StreamEvent;
     use db_wire::script::{ScriptControl, ScriptOutcome};
     use db_wire::sql_observer::{RedactionRules, redact_error};
+
+    #[test]
+    fn errors_and_timeouts_blame_the_statement_but_a_cancel_does_not() {
+        let outcome = |error: Option<&str>, cancelled, cleanup: Option<&str>| ScriptOutcome {
+            error: error.map(Into::into),
+            cancelled,
+            cleanup_error: cleanup.map(Into::into),
+        };
+        assert!(super::blames_statement(&outcome(
+            Some("no such column"),
+            false,
+            None
+        )));
+        assert!(super::blames_statement(&outcome(
+            Some("timed out"),
+            true,
+            None
+        )));
+        assert!(!super::blames_statement(&outcome(None, true, None)));
+        assert!(!super::blames_statement(&outcome(
+            None,
+            false,
+            Some("rollback failed")
+        )));
+    }
 
     #[test]
     fn failed_state_offers_savepoint_recovery_only_where_the_provider_has_it() {

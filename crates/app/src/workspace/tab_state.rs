@@ -72,9 +72,18 @@ pub struct TabState {
     pub(super) file_busy: bool,
     pub(super) export: super::export::ExportState,
     pub(super) saved_params: std::collections::HashMap<String, (sql_intel::ParamType, String)>,
+    /// Set when SQL is started from the editor; taken when the run ends
+    pub(super) run_source: Option<super::run_source::RunSource>,
 }
 
 const SCRIPT_RESULT_LIMIT: usize = 20;
+
+/// The statement whose failure a result shows
+pub(crate) struct FailedStatement {
+    revision: u64,
+    range: std::ops::Range<usize>,
+    message: String,
+}
 
 pub(crate) struct ResultState {
     pub(crate) grid: VirtualDataGrid,
@@ -84,6 +93,7 @@ pub(crate) struct ResultState {
     /// Statement used by fetch next for a script result.
     pub(crate) script_sql: Option<String>,
     pub(crate) last_error: Option<String>,
+    pub(crate) failed_statement: Option<FailedStatement>,
     pub(crate) execution_time_ms: Option<u64>,
     pub(crate) affected_rows: Option<Option<u64>>,
     pub(crate) query_plan: Option<db_wire::query_plan::QueryPlan>,
@@ -105,6 +115,7 @@ impl ResultState {
             },
             script_sql: None,
             last_error: None,
+            failed_statement: None,
             execution_time_ms: None,
             affected_rows: None,
             query_plan: None,
@@ -387,6 +398,7 @@ impl TabState {
             file_busy: false,
             export: Default::default(),
             saved_params: Default::default(),
+            run_source: None,
         }
     }
 
@@ -543,9 +555,47 @@ impl TabState {
         plan_requested: bool,
     ) {
         self.execution_log.start(logged_sql);
+        if let Some(source) = &mut self.run_source
+            && source.revision == self.editor.buffer.revision()
+        {
+            source.start_statement(|| self.editor.buffer.text(), logged_sql, plan_requested);
+        }
         self.new_script_result(sql);
         self.begin_fetch(false, false);
         self.plan_requested = plan_requested;
+    }
+
+    /// Remembers which part of the script Execute or Explain is about to run
+    pub(super) fn track_active_statement(&mut self) {
+        let revision = self.editor.buffer.revision();
+        self.run_source = self
+            .editor
+            .active_statement_range()
+            .map(|range| super::run_source::RunSource::new(revision, range));
+    }
+
+    /// Ends a run that failed or was cancelled. `blame` marks the statement that was running.
+    pub(super) fn finish_failed_run(&mut self, message: String, blame: bool) {
+        let source = self.run_source.take();
+        self.apply_stream_event(StreamEvent::Error(message.clone()));
+        // The error banner shows the message; a status copy would repeat it twice
+        self.script_status = None;
+        self.current_result.failed_statement = source
+            .filter(|_| blame)
+            .and_then(|source| Some((source.revision, source.current()?)))
+            .map(|(revision, range)| FailedStatement {
+                revision,
+                range,
+                message,
+            });
+    }
+
+    /// Where the shown error's statement stands, while the text is still the one that ran
+    pub(super) fn failed_range(&self) -> Option<std::ops::Range<usize>> {
+        let failed = self.current_result.failed_statement.as_ref()?;
+        (failed.revision == self.editor.buffer.revision()
+            && self.current_result.last_error.as_deref() == Some(failed.message.as_str()))
+        .then(|| failed.range.clone())
     }
 
     /// Filter and header ordering of a table fetch starting at `offset`: a next page reads what
@@ -623,6 +673,9 @@ impl TabState {
                 total_rows,
                 elapsed_ms,
             } => {
+                if let Some(source) = &mut self.run_source {
+                    source.complete_statement();
+                }
                 if let Err(e) = self.copy_appended_rows() {
                     return self.fail_fetch(e);
                 }
@@ -1353,6 +1406,139 @@ mod script_result_tests {
             Arc::new(SchemaCache::new().unwrap()),
         )
     }
+    #[test]
+    fn a_failed_statement_is_marked_until_the_text_changes_or_sql_runs_again() {
+        use crate::workspace::run_source::RunSource;
+        let mut tab = tab();
+        tab.editor
+            .buffer
+            .replace_range(0, tab.editor.buffer.len(), "SELECT 1;\nSELECT x;");
+        let revision = tab.editor.buffer.revision();
+        let start = |tab: &mut TabState| {
+            tab.run_source = Some(RunSource::new(tab.editor.buffer.revision(), 0..19));
+            for sql in ["SELECT 1", "SELECT x"] {
+                tab.begin_session_statement(sql.into(), sql, false);
+            }
+        };
+        start(&mut tab);
+        assert_eq!(tab.failed_range(), None);
+        tab.script_status = Some("Running script on a dedicated session…".into());
+        tab.finish_failed_run("SQL stopped: no such column: x".into(), true);
+        // The copy of the script goes with the run
+        assert!(tab.run_source.is_none());
+        assert_eq!(tab.failed_range(), Some(10..18));
+        assert_eq!(
+            tab.current_result.last_error.as_deref(),
+            Some("SQL stopped: no such column: x")
+        );
+        // The banner is the only full copy of the message
+        assert_eq!(tab.script_status, None);
+        // Another message on the same result is not about the statement
+        tab.current_result.last_error = Some("Save or Cancel result edits".into());
+        assert_eq!(tab.failed_range(), None);
+
+        start(&mut tab);
+        assert_eq!(tab.failed_range(), None);
+        tab.finish_failed_run("again".into(), true);
+        assert!(tab.failed_range().is_some());
+        tab.editor.insert_text(" ");
+        assert_ne!(tab.editor.buffer.revision(), revision);
+        assert_eq!(tab.failed_range(), None);
+    }
+
+    #[test]
+    fn a_cancelled_run_or_a_text_changed_while_running_marks_nothing() {
+        use crate::workspace::run_source::RunSource;
+        let mut tab = tab();
+        tab.editor
+            .buffer
+            .replace_range(0, tab.editor.buffer.len(), "SELECT x");
+        let revision = tab.editor.buffer.revision();
+        tab.run_source = Some(RunSource::new(revision, 0..8));
+        tab.begin_session_statement("SELECT x".into(), "SELECT x", false);
+        tab.finish_failed_run("Script cancelled".into(), false);
+        // The copy of the script goes with the run
+        assert!(tab.run_source.is_none());
+        assert_eq!(tab.failed_range(), None);
+        assert_eq!(
+            tab.current_result.last_error.as_deref(),
+            Some("Script cancelled")
+        );
+
+        tab.run_source = Some(RunSource::new(revision, 0..8));
+        tab.editor.insert_text("-- ");
+        tab.begin_session_statement("SELECT x".into(), "SELECT x", false);
+        tab.finish_failed_run("failed".into(), true);
+        assert_eq!(tab.failed_range(), None);
+    }
+
+    #[test]
+    fn execute_and_explain_track_the_statement_they_are_about_to_run() {
+        let mut tab = tab();
+        let text = "SELECT 1;\nSELECT x;";
+        tab.editor
+            .buffer
+            .replace_range(0, tab.editor.buffer.len(), text);
+        let ran = |tab: &mut TabState, sql: &str, is_plan: bool| {
+            tab.track_active_statement();
+            tab.begin_session_statement(sql.into(), sql, is_plan);
+            tab.finish_failed_run("failed".into(), true);
+            tab.failed_range()
+        };
+        tab.editor.go_to(12);
+        assert_eq!(ran(&mut tab, "SELECT x", false), Some(10..18));
+        assert_eq!(
+            ran(&mut tab, "EXPLAIN QUERY PLAN SELECT x", true),
+            Some(10..19)
+        );
+        tab.editor.go_to(0);
+        tab.editor
+            .buffer
+            .move_selection(true, |buffer| buffer.set_cursor_offset(8));
+        assert_eq!(ran(&mut tab, "SELECT 1", false), Some(0..8));
+        tab.editor.buffer.replace_range(0, text.len(), "");
+        tab.track_active_statement();
+        assert!(tab.run_source.is_none());
+    }
+
+    #[test]
+    fn a_parameterised_statement_is_found_by_its_template() {
+        use crate::workspace::run_source::RunSource;
+        let mut tab = tab();
+        let template = "SELECT * FROM t WHERE id = :id";
+        tab.editor
+            .buffer
+            .replace_range(0, tab.editor.buffer.len(), template);
+        tab.run_source = Some(RunSource::new(
+            tab.editor.buffer.revision(),
+            0..template.len(),
+        ));
+        tab.begin_session_statement(
+            "SELECT * FROM t WHERE id = 'secret'".into(),
+            template,
+            false,
+        );
+        tab.finish_failed_run("failed".into(), true);
+        assert_eq!(tab.failed_range(), Some(0..template.len()));
+    }
+
+    #[test]
+    fn a_failure_after_a_statement_finished_does_not_blame_that_statement() {
+        use crate::workspace::run_source::RunSource;
+        let mut tab = tab();
+        tab.editor
+            .buffer
+            .replace_range(0, tab.editor.buffer.len(), "SELECT 1; SELECT 2");
+        tab.run_source = Some(RunSource::new(tab.editor.buffer.revision(), 0..18));
+        tab.begin_session_statement("SELECT 1".into(), "SELECT 1", false);
+        tab.apply_stream_event(db_wire::StreamEvent::Completed {
+            total_rows: 0,
+            elapsed_ms: 0,
+        });
+        tab.finish_failed_run("Native transaction state is unknown".into(), true);
+        assert_eq!(tab.failed_range(), None);
+    }
+
     #[test]
     fn retained_results_move_the_whole_payload_and_keep_the_latest_twenty() {
         let mut tab = TabState::blank(1);
