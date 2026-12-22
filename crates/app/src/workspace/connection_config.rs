@@ -227,6 +227,20 @@ pub(super) fn write_connections_config(
     std::fs::rename(&tmp, path)
 }
 
+fn default_connection_name(driver: &str, database: &str) -> String {
+    if driver == "Sqlite" {
+        std::path::Path::new(database)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or(database)
+            .to_string()
+    } else if !database.is_empty() {
+        format!("{database}-local")
+    } else {
+        format!("{driver}-conn")
+    }
+}
+
 pub(super) struct ConnectionRepository {
     pub path: std::path::PathBuf,
     pub legacy_path: std::path::PathBuf,
@@ -275,23 +289,18 @@ impl ConnectionRepository {
 
         if let Some(arr) = v["connections"].as_array() {
             for (idx, item) in arr.iter().enumerate() {
+                // A blank database is a usable profile: the server picks its default. Only an
+                // entry without the field, which no version has written, is not a connection.
+                let Some(d) = item["database"].as_str().map(str::to_owned) else {
+                    tracing::warn!(index = idx, "Skipped a malformed saved connection entry");
+                    continue;
+                };
                 let id = item["id"]
                     .as_str()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("conn_{}", idx + 1));
-                let d = item["database"].as_str().unwrap_or("").to_string();
                 let drv_str = item["driver"].as_str().unwrap_or("Postgres").to_string();
-                let default_name = if drv_str == "Sqlite" {
-                    std::path::Path::new(&d)
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .unwrap_or(&d)
-                        .to_string()
-                } else if !d.is_empty() {
-                    format!("{}-local", d)
-                } else {
-                    format!("{}-conn", drv_str)
-                };
+                let default_name = default_connection_name(&drv_str, &d);
                 let name = item["name"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
@@ -315,51 +324,52 @@ impl ConnectionRepository {
                 let pw = item["password"].as_str().map(|s| s.to_string());
                 let sock = item["use_unix_socket"].as_bool().unwrap_or(false);
 
-                if !d.is_empty() || drv_str == "Sqlite" {
-                    connections.push(SavedConnection {
-                        id,
-                        name,
-                        driver: drv_str,
-                        host: h,
-                        port: p,
-                        database: d,
-                        user: u,
-                        password: pw,
-                        password_unavailable: item["keychain_password"].as_bool().unwrap_or(false),
-                        use_unix_socket: sock,
-                        tls_enabled: item["tls_enabled"].as_bool().unwrap_or(false),
-                        tls_ca_cert: item["tls_ca_cert"]
+                connections.push(SavedConnection {
+                    id,
+                    name,
+                    driver: drv_str,
+                    host: h,
+                    port: p,
+                    database: d,
+                    user: u,
+                    password: pw,
+                    password_unavailable: item["keychain_password"].as_bool().unwrap_or(false),
+                    use_unix_socket: sock,
+                    tls_enabled: item["tls_enabled"].as_bool().unwrap_or(false),
+                    tls_ca_cert: item["tls_ca_cert"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned),
+                    ssh: SavedSsh::read(&item["ssh"]),
+                    client_identity: SavedClientIdentity::read(&item["client_identity"]),
+                    read_only: item["read_only"].as_bool().unwrap_or(false),
+                    application_name: item["application_name"].as_str().map(str::to_owned),
+                    appearance: ConnectionAppearance {
+                        group: item["group"]
                             .as_str()
-                            .filter(|s| !s.trim().is_empty())
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
                             .map(str::to_owned),
-                        ssh: SavedSsh::read(&item["ssh"]),
-                        client_identity: SavedClientIdentity::read(&item["client_identity"]),
-                        read_only: item["read_only"].as_bool().unwrap_or(false),
-                        application_name: item["application_name"].as_str().map(str::to_owned),
-                        appearance: ConnectionAppearance {
-                            group: item["group"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|value| !value.is_empty())
-                                .map(str::to_owned),
-                            color: item["color"]
-                                .as_str()
-                                .and_then(|color| ConnectionAppearance::parse("", color).ok())
-                                .and_then(|appearance| appearance.color),
-                        },
-                        connect_timeout_secs: item["connect_timeout_secs"]
-                            .as_u64()
-                            .and_then(|seconds| u16::try_from(seconds).ok())
-                            .filter(|seconds| (1..=MAX_CONNECT_TIMEOUT_SECS).contains(seconds))
-                            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
-                    });
-                }
+                        color: item["color"]
+                            .as_str()
+                            .and_then(|color| ConnectionAppearance::parse("", color).ok())
+                            .and_then(|appearance| appearance.color),
+                    },
+                    connect_timeout_secs: item["connect_timeout_secs"]
+                        .as_u64()
+                        .and_then(|seconds| u16::try_from(seconds).ok())
+                        .filter(|seconds| (1..=MAX_CONNECT_TIMEOUT_SECS).contains(seconds))
+                        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS),
+                });
             }
         } else {
             // Legacy single connection format migration
-            let d = v["database"].as_str().unwrap_or("").to_string();
-            let has = v["has_saved_connection"].as_bool().unwrap_or(!d.is_empty());
-            if has && !d.is_empty() {
+            // The flag was only written after a successful connect, so it vouches for a blank
+            // database; without it, blank means nothing was saved.
+            let saved_database = v["database"]
+                .as_str()
+                .filter(|d| v["has_saved_connection"].as_bool().unwrap_or(!d.is_empty()));
+            if let Some(d) = saved_database.map(str::to_owned) {
                 let drv_str = v["driver"].as_str().unwrap_or("Postgres").to_string();
                 let h = v["host"].as_str().unwrap_or("localhost").to_string();
                 let p = if let Some(n) = v["port"].as_u64() {
@@ -378,15 +388,7 @@ impl ConnectionRepository {
                 let u = v["user"].as_str().unwrap_or("postgres").to_string();
                 let pw = v["password"].as_str().map(|s| s.to_string());
                 let sock = v["use_unix_socket"].as_bool().unwrap_or(false);
-                let name = if drv_str == "Sqlite" {
-                    std::path::Path::new(&d)
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .unwrap_or(&d)
-                        .to_string()
-                } else {
-                    format!("{}-local", d)
-                };
+                let name = default_connection_name(&drv_str, &d);
 
                 connections.push(SavedConnection {
                     id: "conn_1".to_string(),
@@ -1305,6 +1307,119 @@ mod credential_tests {
         assert!(warning.is_some());
         assert_eq!(loaded, profiles);
         assert!(loaded[0].ssh.as_ref().unwrap().secret.is_none());
+    }
+
+    #[test]
+    fn blank_database_profiles_survive_save_and_reload() {
+        for (driver, port) in [("MySql", 3307), ("Postgres", 5433)] {
+            let (mut profiles, _) = ConnectionRepository::load_saved_connections_from_str(
+                r#"{"connections":[{"id":"blank","database":"db"}]}"#,
+            );
+            let profile = &mut profiles[0];
+            profile.name = format!("{driver}-conn");
+            profile.driver = driver.into();
+            profile.host = "db.internal".into();
+            profile.port = port;
+            profile.database = String::new();
+            profile.user = "app".into();
+            profile.tls_enabled = true;
+            profile.tls_ca_cert = Some("/certs/root.pem".into());
+            profile.ssh = Some(SavedSsh {
+                host: "jump.internal".into(),
+                port: 2222,
+                user: "operator".into(),
+                fingerprint: "SHA256:fixture".into(),
+                key_path: Some("/keys/operator".into()),
+                secret: None,
+                secret_unavailable: false,
+            });
+            let json = ConnectionRepository::serialize_connections_config(&profiles, Some("blank"));
+            let (loaded, active) = ConnectionRepository::load_saved_connections_from_str(&json);
+            assert_eq!(
+                loaded.len(),
+                1,
+                "{driver} profile with a blank database was dropped on load"
+            );
+            let loaded = &loaded[0];
+            assert_eq!(loaded.database, "");
+            assert_eq!(loaded.driver, driver);
+            assert_eq!(loaded.host, "db.internal");
+            assert_eq!(loaded.port, port);
+            assert_eq!(loaded.user, "app");
+            assert!(loaded.tls_enabled);
+            assert_eq!(loaded.tls_ca_cert.as_deref(), Some("/certs/root.pem"));
+            assert_eq!(loaded.ssh, profiles[0].ssh);
+            assert_eq!(loaded, &profiles[0]);
+            assert_eq!(active.as_deref(), Some("blank"));
+        }
+    }
+
+    #[test]
+    fn blank_database_profile_survives_repeated_saves_and_deletes_its_password() {
+        let (_temp, repo, store) = setup();
+        let (mut profiles, _) = ConnectionRepository::load_saved_connections_from_str(PLAINTEXT);
+        profiles[0].database = String::new();
+        repo.save(&profiles, Some("a")).unwrap();
+        for _ in 0..2 {
+            let (loaded, active, warning) = repo.load_saved_connections();
+            assert!(warning.is_none());
+            assert_eq!(active.as_deref(), Some("a"));
+            assert_eq!(loaded, profiles);
+            repo.save(&loaded, active.as_deref()).unwrap();
+        }
+        assert_eq!(store.get("a").unwrap().as_deref(), Some("test-secret"));
+        repo.save(&[], None).unwrap();
+        assert_eq!(store.get("a").unwrap(), None);
+    }
+
+    #[test]
+    fn plaintext_migration_keeps_blank_database_profiles() {
+        let (_temp, repo, store) = setup();
+        std::fs::write(
+            &repo.path,
+            r#"{"connections":[{"id":"a","database":"db","password":"test-secret"},{"id":"blank","database":"","password":"blank-secret"}]}"#,
+        )
+        .unwrap();
+        let (loaded, _, warning) = repo.load_saved_connections();
+        assert!(warning.is_none());
+        let ids: Vec<_> = loaded.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a", "blank"]);
+        assert_eq!(store.get("blank").unwrap().as_deref(), Some("blank-secret"));
+        assert!(
+            !std::fs::read_to_string(&repo.path)
+                .unwrap()
+                .contains("blank-secret")
+        );
+        assert_eq!(repo.load_saved_connections().0, loaded);
+    }
+
+    #[test]
+    fn malformed_connection_entries_are_skipped() {
+        let (loaded, active) = ConnectionRepository::load_saved_connections_from_str(
+            r#"{"connections":[null,5,{},{"id":"no-db"},{"id":"null-db","database":null},{"id":"number-db","database":7},{"database":""}]}"#,
+        );
+        let ids: Vec<_> = loaded.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["conn_7"]);
+        assert_eq!(active.as_deref(), Some("conn_7"));
+    }
+
+    #[test]
+    fn legacy_blank_database_needs_an_explicit_saved_flag() {
+        let (loaded, _) = ConnectionRepository::load_saved_connections_from_str(
+            r#"{"has_saved_connection":true,"driver":"MySql","database":""}"#,
+        );
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "MySql-conn");
+        assert_eq!(loaded[0].database, "");
+        for nothing_saved in [
+            r#"{"database":""}"#,
+            r#"{"has_saved_connection":false,"database":""}"#,
+            r#"{"has_saved_connection":true}"#,
+            r#"{"has_saved_connection":true,"connections":null}"#,
+        ] {
+            let (loaded, _) = ConnectionRepository::load_saved_connections_from_str(nothing_saved);
+            assert!(loaded.is_empty(), "{nothing_saved}");
+        }
     }
 
     #[test]
