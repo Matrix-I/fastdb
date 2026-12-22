@@ -735,6 +735,29 @@ mod tests {
     }
 
     #[test]
+    fn loopback_profile_on_another_port_stays_on_tcp() -> Result<()> {
+        let config = ConnectionConfig {
+            driver: DbDriverKind::MySql,
+            host: "127.0.0.1".into(),
+            port: 3307,
+            use_unix_socket: true,
+            ..Default::default()
+        };
+        let connection = db_wire::get_runtime().block_on(MysqlConnection::new(&config))?;
+        let command = connection.command(Path::new("/fixtures/mysql"));
+        let args: Vec<_> = command.get_args().collect();
+        for expected in ["--protocol=TCP", "--host=127.0.0.1", "--port=3307"] {
+            assert!(args.contains(&std::ffi::OsStr::new(expected)), "{args:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("--socket="))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn private_option_file_keeps_password_out_of_command_arguments() -> Result<()> {
         let config = ConnectionConfig {
             driver: DbDriverKind::MySql,

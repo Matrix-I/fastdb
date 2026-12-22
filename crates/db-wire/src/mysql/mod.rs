@@ -101,13 +101,17 @@ impl MySqlDriver {
         } else if let Some(sock_path) = socket {
             builder = builder.socket(Some(sock_path.to_string_lossy().to_string()));
         } else {
-            builder = builder
-                .ip_or_hostname(self.config.host.clone())
-                .tcp_port(self.config.port);
+            // Socket discovery treats an empty host as localhost; TCP has to agree with it.
+            let host = match self.config.host.as_str() {
+                "" => "localhost",
+                host => host,
+            };
+            builder = builder.ip_or_hostname(host).tcp_port(self.config.port);
         }
 
-        // Disable mysql_async's implicit TCP-to-socket upgrade when TLS is requested.
-        builder = builder.prefer_socket(use_socket);
+        // mysql_async would otherwise replace a TCP connection with one to the server's
+        // `@@socket` path, which can belong to another server on this machine.
+        builder = builder.prefer_socket(false);
         if self.config.tls_enabled {
             let mut ssl = SslOpts::default();
             if let Some(path) = &self.config.tls_ca_cert {
@@ -1000,6 +1004,54 @@ mod tls_tests {
         .get_opts(None, None);
         assert!(opts.ssl_opts().is_none());
         assert!(!opts.prefer_socket());
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn tcp_profiles_stay_on_their_configured_host_and_port() {
+        for (host, port) in [
+            ("127.0.0.1", 3307),
+            ("127.0.0.1", 3306),
+            ("::1", 3307),
+            ("::1", 3306),
+            ("localhost", 3307),
+            ("db.example.com", 3306),
+        ] {
+            let opts = MySqlDriver::new(ConnectionConfig {
+                host: host.into(),
+                port,
+                use_unix_socket: true,
+                ..ConnectionConfig::default()
+            })
+            .get_opts(None, None);
+            assert_eq!(opts.socket(), None, "{host}:{port} chose a socket");
+            assert_eq!(opts.ip_or_hostname(), host);
+            assert_eq!(opts.tcp_port(), port);
+            // mysql_async would otherwise replace the TCP connection with one to the
+            // server's `@@socket` path, which can belong to another server on this machine.
+            assert!(
+                !opts.prefer_socket(),
+                "{host}:{port} lets mysql_async leave the configured port"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_host_means_localhost_over_tcp() {
+        let opts = MySqlDriver::new(ConnectionConfig {
+            host: String::new(),
+            port: 3307,
+            use_unix_socket: true,
+            ..ConnectionConfig::default()
+        })
+        .get_opts(None, None);
+        assert_eq!(opts.socket(), None);
+        assert_eq!(opts.ip_or_hostname(), "localhost");
+        assert_eq!(opts.tcp_port(), 3307);
     }
 }
 
