@@ -2,6 +2,7 @@
 
 Protocol: [full-feature test plan](../plans/2026-11-23-full-feature-test-plan.md).
 Defects found during the pass are recorded here and were not fixed during it.
+Fixes merged since then are listed in [Fixes awaiting retest](#fixes-awaiting-retest).
 
 ## Run: Linux x86_64, automated phases
 
@@ -42,12 +43,12 @@ Defects found during the pass are recorded here and were not fixed during it.
 
 | ID | Case | Severity | Status |
 | --- | --- | --- | --- |
-| F-01 | C6 | Major | Open |
-| F-02 | APP-04, UPD-02 | Major (needs GUI confirmation) | Open |
-| F-03 | A2 | Minor | Open |
-| F-04 | B2 | Minor | Open |
+| F-01 | C6 | Major | Fixed in `b706cb5` (#42); retest with `sqlite3` 3.45 pending |
+| F-02 | APP-04, UPD-02 | Major (confirmed in the GUI) | Open: the menu bar added in `bac6628` (#43) is macOS-only |
+| F-03 | A2 | Minor | Fixed in `b706cb5` (#42): the listed dependencies were removed |
+| F-04 | B2 | Minor | Partly fixed in `b706cb5` (#42): the missing-minisign test isolates `PATH`; no CI job runs the file |
 | F-05 | C6 | Test infrastructure | Open |
-| F-06 | C3 | Minor | Open |
+| F-06 | C3 | Minor | Fixed in `b706cb5` (#42) |
 
 ### F-01 — SQLite restore into an existing empty file fails with `sqlite3` 3.45.1
 
@@ -232,3 +233,26 @@ records seven required failures.
 | PERF-01 | SKIPPED | This benchmark requires macOS on a fixed display. The current acceptance scope is Linux. |
 | PERF-02 | BLOCKED | Xvfb and the current Wayland session do not match the recorded X11 display configuration. [Performance evidence](2026-11-22-full-feature-acceptance-results.md#linux-release-performance) |
 | PERF-03 | PASS | One private native Wayland run completed the million-row workload and all 300 scroll intervals. Seven exceeded 100 ms, with a 171.79 ms maximum. The scroll watchdog did not trigger. [Wayland evidence](2026-11-22-full-feature-acceptance-results.md#linux-wayland-benchmark-smoke) |
+
+## Fixes awaiting retest
+
+Recorded on 2026-12-22 from the merged commits. The results above still describe
+the tested candidate and stay unchanged until a new candidate is retested.
+Failed cases not listed here have no fix identified in this review.
+
+| Cases | Fix | Still open after the fix |
+| --- | --- | --- |
+| E0 X04, GRID-13 | `bda03c7` (#32) preserves MySQL BLOB bytes in table transfers | X04 cancel cleanup timeout |
+| E0 R01, APP-03 | `2916749` (#33) restores the hidden Navigator on relaunch | R01 column order and visibility, Timeout preset |
+| E0 W02, NAV-03 | `ecb9ec8` (#34) restores the catalog browser row | |
+| NAV-04 | `b29ea51` (#35) reveals objects hidden by the search filter | |
+| APP-10 | `d52322a` (#36) reports CSV import file picker errors | SQL copy and Value Editor file controls |
+| CON-03 | `86edc13` (#37) connects to the discovered PostgreSQL Unix socket | |
+| NAV-05 | `3cffc20` (#38) adds Refresh to the Views folder and view menus | |
+| GRID-15 | `5a86edc` (#39) fits headings in exported ER diagrams | |
+| GRID-03 | `91c84ba` (#40) keeps cancelled search results out of the dialog; `9f4cc2e` (#41) keeps table search visible at the default width | |
+| E0 L03 | `b706cb5` (#42) clears the guard banner when the draft is discarded | |
+| E0 W04 | `b706cb5` (#42) redacts bound parameter values from SQL logs and history | |
+| E0 D03 | `b706cb5` (#42) hides Rename View on SQLite | Index and constraint creation controls |
+| APP-12 | `b706cb5` (#42) isolates the Linux spill directory per user | |
+| Minimal DEB startup | `b706cb5` (#42) declares `libfontconfig1` in the package | |

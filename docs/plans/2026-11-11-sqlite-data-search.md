@@ -1,5 +1,7 @@
 # SQLite table data search implementation plan
 
+**Status (2026-12-22):** Implemented and merged. Live checks and desktop acceptance are recorded under P2-04 in the [roadmap](../ROADMAP.md). Steps still unchecked have no recorded evidence in this plan; they are not open implementation work.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: development-superpowers:subagent-driven-development or executing-plans-strict. Steps use `- [ ]`.
 
 **Goal / Architecture / Tech Stack / Branch:** Extend P2-04 to SQLite table values through the shared GPUI scope picker and native rusqlite driver. Worktree is on main. Commit policy is explicit authorization only.
@@ -66,9 +68,9 @@ async fn sqlite_data_search_returns_captured_keyless_and_without_rowid_matches()
 }
 ```
 
-- [ ] Extract a private SQLite `run_catalog_read` worker from the definition adapter. It takes the database, owned handle, cancellation receiver, operation label and synchronous query callback. Keep the existing read-only flags, bounded waits and progress cleanup.
-- [ ] Store existing PostgreSQL fields as `DataRowIdentity::Postgres(PostgresRowLocator)`. Add `DataRowIdentity::Sqlite(DataRowPreview)` and return its captured preview on selection.
-- [ ] Add the SQLite search module below and wire both existing driver methods.
+- [x] Extract a private SQLite `run_catalog_read` worker from the definition adapter. It takes the database, owned handle, cancellation receiver, operation label and synchronous query callback. Keep the existing read-only flags, bounded waits and progress cleanup.
+- [x] Store existing PostgreSQL fields as `DataRowIdentity::Postgres(PostgresRowLocator)`. Add `DataRowIdentity::Sqlite(DataRowPreview)` and return its captured preview on selection.
+- [x] Add the SQLite search module below and wire both existing driver methods.
 
 ```rust
 use super::*;
@@ -249,7 +251,7 @@ fn display_text(row: &rusqlite::Row<'_>, index: usize) -> Result<Option<String>>
 
 ## Task 2 — Verification and docs
 
-- [ ] Update navigator guide, provider guide, remaining features and roadmap.
+- [x] Update navigator guide, provider guide, remaining features and roadmap.
 - [ ] Review full diff and untracked files. Run formatter, workspace Clippy, workspace tests and app build. Inspect EXPLAIN QUERY PLAN on a large SQLite fixture and smoke the app process.
 - [ ] Obtain independent review and rerun final gate after changes. Report manual GUI acceptance pending.
 

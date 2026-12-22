@@ -855,7 +855,7 @@ impl ResidentCache {
   - `benchmarks/README.md:66`: change `default 1,024-page cache` to `default 64 MiB resident page budget`.
   - Architecture plan lines 214 and 216: change `- [ ]` to `- [x]` and append " Done in [pager copies and resident bytes](2026-12-18-pager-copies-and-resident-bytes.md)."
   - Architecture plan, directly after the P2-05 line (216), add one unchecked follow-up bullet: "- [ ] **P2-03/P2-05 follow-ups.** Same `with_cell` swap for the grid selection copy (`ui-grid/src/selection.rs`), the full-export SQL path (`db-wire/src/transfer/export.rs`), and the JSON and Markdown/HTML exports (`app/src/workspace/export/json.rs`, `markup.rs`); row-wise page access in export loops; bound the spill file's growth on disk."
-- [ ] **Final gate (project and global CLAUDE.md):**
+- [ ] **Final gate (project and global CLAUDE.md):** Merged as `dc421db` (#44). The interactive app launch in step 4 is still pending.
   1. Read the full diff with untracked files. Nothing unrelated, no debug output, TODOs, commented-out code or secrets. The docs edits from `docs/menu-status-bar-followups` must not be in this branch.
   2. Run and quote `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build`.
   3. CI runs `cargo test --workspace` on macOS and Ubuntu, so the new unit tests run in CI. The example is built by `cargo clippy --all-targets`, but CI does not run it; say so in the PR.
@@ -868,4 +868,4 @@ impl ResidentCache {
   P2-05 benchmark (final gate step 5, binary at f14cf7f + Task 4, before review fix 1): medians `peak_rss_mib` 178.984, `scroll_p95_ms` 17.137, `query_ms` 1569.091; exit 0 against pager-baseline.json. Not re-run after review fix 1 (error path and saturating multiplication only). Final gate step 4 (interactive app launch): NOT RUNNABLE in this session (no GUI tool); the benchmark ran the release app end to end.
   Review fix 1 supersedes Task 4's Interfaces and Technical Default 6 on one point: `evict_over_budget` and `insert_sealed_page` return `Result<()>` (Err = the spill error) instead of `bool`, and the rollover refusal attaches that cause with `with_context`.
   Review 2 (code-review-strict, opus): Approved, 0 Critical / 0 Important, 6 Minor (two of them plan notes, recorded above).
-- [ ] **Ready to commit:** `docs/development/architecture.md benchmarks/README.md docs/plans/2026-11-03-codebase-architecture-improvements.md` — "docs: describe the pager's resident byte budget"
+- [x] **Ready to commit:** `docs/development/architecture.md benchmarks/README.md docs/plans/2026-11-03-codebase-architecture-improvements.md` — "docs: describe the pager's resident byte budget"
