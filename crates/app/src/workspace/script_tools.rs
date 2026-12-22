@@ -36,9 +36,10 @@ pub(super) fn tool(label: &'static str) -> Stateful<Div> {
         .child(label)
 }
 
-struct ScriptToolTip(String);
+/// Tooltip of a toolbar button
+pub(super) struct ToolTip(pub(super) String);
 
-impl Render for ScriptToolTip {
+impl Render for ToolTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .px_2()
@@ -170,7 +171,7 @@ pub(super) fn rail_tool(label: &'static str) -> Stateful<Div> {
         }
     }
 
-    btn.tooltip(move |_, cx| cx.new(|_| ScriptToolTip(rail_explanation(label))).into())
+    btn.tooltip(move |_, cx| cx.new(|_| ToolTip(rail_explanation(label))).into())
         .child(rail_symbol(label))
 }
 

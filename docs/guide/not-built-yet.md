@@ -4,7 +4,7 @@
 
 - **Navigator bulk actions.** Shift+click range selection and Escape clearing are implemented; the user accepted the selection behavior. Context-menu actions still apply only to the clicked target; bulk context-menu actions are not implemented.
 
-- **Transaction log acceptance.** The split transaction toolbar selector (`T`/arrow for the mode menu, `Auto`/`Manual` label for the session-only Transaction log) and bounded disk-backed log modal have automated coverage; manual GUI acceptance is pending.
+- **Transaction log acceptance.** The transaction toolbar controls (`T`/arrow for the mode menu, `Auto`/`Manual` box and clock button for the session-only Transaction log) and bounded disk-backed log modal have automated coverage; manual GUI acceptance is pending.
 
 - **Workflow acceptance.** The SQLite, PostgreSQL and MySQL data paths have automated coverage. The PostgreSQL Linux X11 smoke verified the staged-edit guards, script autosave, and GUI save-failure recovery. Native macOS Quit and About cases and the full PostgreSQL release acceptance remain pending. See the [desktop case record](../WORKFLOW_ACCEPTANCE.md#postgresql-desktop-smoke-follow-up-2026-11-23).
 
