@@ -1,5 +1,7 @@
 # MySQL table data search implementation plan
 
+**Status (2026-12-22):** Implemented and merged. The remaining unchecked step is the initial failing test run, which was not recorded; the test itself exists as `mysql_data_search_matches_literals_and_opens_captured_rows`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: development-superpowers:subagent-driven-development or executing-plans-strict. Steps use `- [ ]`.
 
 **Goal / Architecture / Tech Stack / Branch:** Add MySQL data search to the existing GPUI scope picker using Rust and mysql_async. The worktree is on main and no commit is authorized.
@@ -68,8 +70,8 @@ fn mysql_data_search_matches_literals_and_opens_captured_rows() {
 }
 ```
 
-- [ ] Extract the existing MySQL definition search timeout/cancel runner as `run_catalog_search`, accepting a static label and a boxed async operation over the checked-out connection. Preserve existing behavior for definition search.
-- [ ] Add the SQLite-equivalent captured preview variant `DataRowIdentity::MySql(DataRowPreview)` and the following driver module.
+- [x] Extract the existing MySQL definition search timeout/cancel runner as `run_catalog_search`, accepting a static label and a boxed async operation over the checked-out connection. Preserve existing behavior for definition search.
+- [x] Add the SQLite-equivalent captured preview variant `DataRowIdentity::MySql(DataRowPreview)` and the following driver module.
 
 ```rust
 use super::*;

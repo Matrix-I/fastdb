@@ -1,5 +1,7 @@
 # PostgreSQL Navigator Delete Implementation Plan
 
+**Status (2026-12-22):** Implemented, merged and accepted on Linux X11. The verification step below stays unchecked because its independent review and full gate have no recorded evidence here.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: development-superpowers:subagent-driven-development or executing-plans-strict. Steps use `- [ ]`.
 
 **Goal / Architecture / Tech Stack / Branch** — Add PostgreSQL Delete entries to the database and schema menus. Use a workspace-owned confirmation dialog and the existing driver factory and DDL executor. Rust, GPUI and Tokio. Work in the current checkout without committing.
@@ -39,4 +41,4 @@ Files: `crates/app/src/workspace/{nav_context_menu,mod,keyboard,connection_state
 ## Verification & Docs
 
 - [ ] Update `docs/guide/navigator-and-tables.md` and `docs/guide/not-built-yet.md`. Inspect the complete diff, run the workspace verification commands, and get an independent review. Re-run the final gate after any change.
-- [ ] On an isolated PostgreSQL server, exercise a schema with a dependent table and a disposable database. Verify RESTRICT fails, CASCADE removes the dependent table, a wrong confirmation sends no request, a second session blocks database deletion, and the target database stops accepting connections after a successful drop. During desktop acceptance, confirm that the saved profile remains listed and disconnected. Report live and GUI gaps.
+- [x] On an isolated PostgreSQL server, exercise a schema with a dependent table and a disposable database. Verify RESTRICT fails, CASCADE removes the dependent table, a wrong confirmation sends no request, a second session blocks database deletion, and the target database stops accepting connections after a successful drop. During desktop acceptance, confirm that the saved profile remains listed and disconnected. Report live and GUI gaps. Done: see the [catalog drop retest](../testing/2026-11-22-full-feature-acceptance-results.md#postgresql-catalog-drop-retest) and [desktop catalog deletion](../testing/2026-11-22-full-feature-acceptance-results.md#postgresql-desktop-catalog-deletion).
