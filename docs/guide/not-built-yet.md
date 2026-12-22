@@ -69,7 +69,7 @@ The [audited roadmap](../ROADMAP.md) separates working paths, partial features, 
 
 - **SQL action rail acceptance.** Vertical icon buttons beside the line numbers, hover explanations, independent scrolling and Execute/Cancel presentation await manual desktop acceptance.
 
-- **SQL editor command menu and Value Editor acceptance.** The ⋯ menu's entries and enabled states, `Cmd/Ctrl + F`, `Cmd/Ctrl + /` and the rule for which cells the **Value editor** button opens have automated coverage; desktop acceptance is pending.
+- **SQL editor command menu and Value Editor acceptance.** The ⋯ menu's entries and enabled states, the key mapping of `Cmd/Ctrl + F` and `Cmd/Ctrl + /`, and the rule for which cells the **Value editor** button opens have automated coverage; desktop acceptance is pending.
 
 - **Result rail label and icon acceptance.** Explicit label sizing, unmirrored glyph coordinates, left/right reading directions and the grid-and-gear Panels asset have automated coverage; the user confirmed the labels and Panels icon during desktop acceptance.
 
