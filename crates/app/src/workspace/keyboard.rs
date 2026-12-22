@@ -208,6 +208,14 @@ impl Workspace {
             }
             return;
         }
+        // Before the text handlers: Escape closes the popup and keeps the editor's selection
+        if self.menus.script_menu.is_some() {
+            if event.keystroke.key == "escape" {
+                self.menus.script_menu = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.navigator_filter_key(&event.keystroke, cx) {
             return;
         }

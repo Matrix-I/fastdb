@@ -129,6 +129,7 @@ impl Workspace {
             || self.menus.column_menu.is_some()
             || self.menus.grid_context_menu.is_some()
             || self.menus.tx_menu.is_some()
+            || self.menus.script_menu.is_some()
             || self.navigator_filter.menu_open
             || self.navigator_filter.field_focused
             || self

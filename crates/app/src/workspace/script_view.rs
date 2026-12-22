@@ -28,6 +28,8 @@ impl Workspace {
                 | DbDriverKind::MariaDb
                 | DbDriverKind::SqlServer
         );
+        let menu_tab_id = self.tabs[tab_idx].id;
+        let more_bounds = ScrollHandle::new();
         let toolbar = div()
             .id("script-toolbar")
             .overflow_y_scroll()
@@ -43,6 +45,12 @@ impl Workspace {
             .border_r_1()
             .border_color(theme.border)
             .cursor_default()
+            // The popup is anchored to a button that scrolling moves away
+            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                if this.menus.script_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(
                 tool(if is_running_query {
                     "Cancel execution"
@@ -81,7 +89,27 @@ impl Workspace {
                 toolbar.child(tool("Open plan JSON…").on_click(
                     cx.listener(move |this, _, _, cx| this.open_plan_file(tab_idx, false, cx)),
                 ))
-            });
+            })
+            .child(
+                tool("More…")
+                    .id("btn-script-more")
+                    .track_scroll(&more_bounds)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let more_bounds = more_bounds.clone();
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_script_menu(
+                                    menu_tab_id,
+                                    more_bounds.bounds(),
+                                    window.viewport_size(),
+                                );
+                                cx.notify();
+                            }
+                        }),
+                    ),
+            );
 
         let pick = self.script_editor_pick(tab_idx, cx);
         let tab = &mut self.tabs[tab_idx];
@@ -107,7 +135,9 @@ impl Workspace {
             .cursor_text()
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Left {
-                    this.focus_script_editor(true);
+                    if this.focus_script_editor(true) {
+                        this.blur_navigator_filter();
+                    }
                     window.focus(&this.focus_handle);
                     cx.notify();
                 }
@@ -489,6 +519,14 @@ impl Workspace {
             }
         }
         true
+    }
+
+    /// Takes the keyboard from the Connections search field, which gets keys before the
+    /// editor and its dialogs. Call it for clicks only: a drag that starts in that field and
+    /// crosses the editor must leave the keyboard where it is.
+    pub(super) fn blur_navigator_filter(&mut self) {
+        self.navigator_filter.field_focused = false;
+        self.navigator_filter.menu_open = false;
     }
 
     /// Click handler for the characters of a script tab's editor
