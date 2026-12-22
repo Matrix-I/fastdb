@@ -79,8 +79,8 @@ Scores are out of 10, given by the pass that reviewed the area, against the goal
 | [H-03](#h-03) | Data | A PostgreSQL COMMIT that the server rolled back is reported as success | M | Read + challenged | Fixed in a6873e4 (#74) |
 | [H-04](#h-04) | Data | MySQL and SQLite binary columns are treated as text | M | Read + challenged | Open |
 | [H-05](#h-05) | Data | SQL export and Copy as SQL INSERT corrupt binary values without a warning | S | Reproduced | Open |
-| [H-06](#h-06) | Connections | A MySQL localhost profile ignores its port and can reach another server | S | Read + challenged | Open |
-| [H-07](#h-07) | Connections | A connection saved with a blank database name is dropped at the next launch | S | Read + challenged | Open |
+| [H-06](#h-06) | Connections | A MySQL localhost profile ignores its port and can reach another server | S | Read + challenged | Fixed on `main`, 2026-12-22 |
+| [H-07](#h-07) | Connections | A connection saved with a blank database name is dropped at the next launch | S | Read + challenged | Fixed on `main`, 2026-12-22 |
 | [H-08](#h-08) | UI performance | The SQL editor is not virtualized | L | Read + challenged | Open |
 | [H-09](#h-09) | UI performance | The navigator tree is not virtualized | L | Read + challenged | Open |
 | [H-10](#h-10) | Features | No input-method (IME) support | L | Read + challenged | Open |
