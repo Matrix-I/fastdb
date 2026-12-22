@@ -1,3 +1,4 @@
+use crate::alias::is_word_char;
 use crate::schema_cache::SchemaCache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,13 +76,30 @@ const SQL_FUNCTIONS: &[&str] = &[
     "DATE_TRUNC",
 ];
 
+/// Whether `after_dot` is still the name being typed right after a dot: a bare word or a
+/// quoted name not closed yet. Otherwise an earlier dot (`u.id`, `public.users`, `1.5`)
+/// would hide every other suggestion for the rest of the script.
+fn is_name_in_progress(after_dot: &str) -> bool {
+    let close = match after_dot.chars().next() {
+        Some(quote @ ('"' | '`')) => quote,
+        Some('[') => ']',
+        _ => return after_dot.chars().all(is_word_char),
+    };
+    // A doubled closing quote is an escaped one and does not close the name
+    !after_dot[1..]
+        .replace(&format!("{close}{close}"), "")
+        .contains(close)
+}
+
 pub fn get_completions(query: &str, cursor_pos: usize, cache: &SchemaCache) -> Vec<CompletionItem> {
     let prefix = &query[..cursor_pos.min(query.len())];
     let mut items = Vec::new();
 
     // Check if cursor follows a dot (e.g. `table.`, `users.`)
-    if let Some(last_dot_pos) = prefix.rfind('.') {
-        let after_dot = &prefix[last_dot_pos + 1..];
+    if let Some(last_dot_pos) = prefix.rfind('.')
+        && let after_dot = &prefix[last_dot_pos + 1..]
+        && is_name_in_progress(after_dot)
+    {
         // A quoted name ("apiClient" or `apiClient`) loses its closing quote here
         let before_dot = prefix[..last_dot_pos]
             .trim_end()
@@ -233,6 +251,115 @@ mod tests {
         ] {
             let res = get_completions(sql, sql.len(), &cache);
             assert!(res.iter().any(|item| item.label == "clientId"), "{sql}");
+        }
+    }
+
+    fn users_cache() -> SchemaCache {
+        let cache = SchemaCache::new().unwrap();
+        cache.add_table("public", "users", "BASE TABLE").unwrap();
+        for column in ["id", "flagName", "a$b"] {
+            cache
+                .add_column("public", "users", column, "varchar", false)
+                .unwrap();
+        }
+        cache
+    }
+
+    /// Suggestions with the caret at the end of `sql`
+    fn complete(sql: &str) -> Vec<(CompletionKind, String)> {
+        get_completions(sql, sql.len(), &users_cache())
+            .into_iter()
+            .map(|item| (item.kind, item.label))
+            .collect()
+    }
+
+    fn assert_suggests(sql: &str, kind: CompletionKind, label: &str) {
+        let items = complete(sql);
+        assert!(
+            items.contains(&(kind, label.to_string())),
+            "{sql:?} should suggest {label}, got {items:?}"
+        );
+    }
+
+    #[test]
+    fn test_keywords_after_an_earlier_dot() {
+        for (sql, keyword) in [
+            ("SELECT u.id FROM users u; SEL", "SELECT"),
+            ("SELECT * FROM public.users; SEL", "SELECT"),
+            ("SELECT * FROM t WHERE x > 1.5 AN", "AND"),
+        ] {
+            assert_suggests(sql, CompletionKind::Keyword, keyword);
+        }
+    }
+
+    #[test]
+    fn test_functions_after_an_earlier_dot() {
+        for sql in [
+            "SELECT u.id FROM users u; SELECT COU",
+            "SELECT * FROM public.users; SELECT COU",
+            "SELECT 1.5, COU",
+        ] {
+            assert_suggests(sql, CompletionKind::Function, "COUNT()");
+        }
+    }
+
+    #[test]
+    fn test_tables_after_an_earlier_dot() {
+        for sql in [
+            "SELECT u.id FROM users u; SELECT * FROM use",
+            "SELECT * FROM public.users; SELECT * FROM use",
+            "SELECT 1.5 FROM use",
+        ] {
+            assert_suggests(sql, CompletionKind::Table, "users");
+        }
+    }
+
+    #[test]
+    fn test_keywords_after_a_finished_quoted_column() {
+        for sql in [
+            "SELECT * FROM users u WHERE u.\"id\" AN",
+            "SELECT * FROM users u WHERE u.[id] AN",
+        ] {
+            assert_suggests(sql, CompletionKind::Keyword, "AND");
+        }
+    }
+
+    #[test]
+    fn test_only_columns_right_after_a_dot() {
+        let columns = |labels: &[&str]| -> Vec<(CompletionKind, String)> {
+            labels
+                .iter()
+                .map(|label| (CompletionKind::Column, label.to_string()))
+                .collect()
+        };
+        for (sql, expected) in [
+            (
+                "SELECT * FROM users u WHERE u.",
+                columns(&["a$b", "flagName", "id"]),
+            ),
+            ("SELECT * FROM users u WHERE u.fl", columns(&["flagName"])),
+            (
+                "SELECT x.id FROM public.t x; SELECT * FROM users u WHERE u.fl",
+                columns(&["flagName"]),
+            ),
+            ("SELECT \"users\".fl", columns(&["flagName"])),
+            ("SELECT * FROM users t WHERE t.a$", columns(&["a$b"])),
+        ] {
+            assert_eq!(complete(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_unfinished_quoted_column_suggests_nothing_else() {
+        for sql in [
+            "SELECT * FROM users u WHERE u.\"fl",
+            "SELECT * FROM users u WHERE u.`fl",
+            "SELECT * FROM users u WHERE u.\"flag name",
+            "SELECT * FROM users u WHERE u.\"a\"\"b",
+            "SELECT * FROM users u WHERE u.[sel",
+            "SELECT * FROM users u WHERE u.[a]]sel",
+        ] {
+            assert_eq!(complete(sql), vec![], "{sql}");
         }
     }
 }
