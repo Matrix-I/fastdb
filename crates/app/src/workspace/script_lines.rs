@@ -1,8 +1,7 @@
 //! Line operations on local SQL text; these commands never execute SQL.
-#![allow(dead_code)]
 use ui_editor::buffer::RopeyBuffer;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LineCommand {
     Comment,
     Indent,

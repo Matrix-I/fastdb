@@ -4,13 +4,15 @@ Double-click the FastDB title or an empty area of the top bar to maximize the
 window. Double-click again to restore its previous size. Tabs, close buttons,
 the + SQL button and the update badge keep their normal click actions.
 
-The same commands are in the macOS menu bar; see [Menus and status bar](menus-and-status-bar.md).
+Many of these commands are also in the macOS menu bar; see [Menus and status bar](menus-and-status-bar.md).
 
 | macOS | Linux | Action |
 | :--- | :--- | :--- |
 | `Cmd + Enter` | `Ctrl + Enter` | Run the active tab's query (in a SQL script: selection or statement under the caret) |
 | `Cmd + Shift + Enter` | `Ctrl + Shift + Enter` | Run the whole SQL script sequentially |
 | `Cmd + Shift + F` | `Ctrl + Shift + F` | Format selected SQL or the whole script |
+| `Cmd + F` | `Ctrl + F` | Find / Replace (while the SQL editor has the keyboard) |
+| `Cmd + /` | `Ctrl + /` | Comment / Uncomment (while the SQL editor has the keyboard) |
 | `Shift` + navigation / click | same | Extend editor text selection |
 | `Cmd + ]` | `Ctrl + ]` | Open the latest SQL script of the connection (or choose one) |
 | `←` `→` `↑` `↓`, `Home`, `End` | same | Move the caret in the SQL editor |

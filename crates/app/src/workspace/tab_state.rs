@@ -48,7 +48,6 @@ pub struct TabState {
     pub editor_focused: bool,
     /// File a script tab is saved to
     pub script_path: Option<PathBuf>,
-    #[allow(dead_code)]
     pub script_file_dialog_busy: bool,
     /// Saved connection a script tab runs on
     pub connection_id: Option<String>,
@@ -272,7 +271,6 @@ impl TabState {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn database_script(
         id: u64,
         connection_id: String,

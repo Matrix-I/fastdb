@@ -84,6 +84,7 @@ fn rail_symbol(label: &str) -> &'static str {
         "Analyze (executes SQL)" => "⚡",
         "Rename" => "✎",
         "Delete" => "×",
+        "More…" => "⋯",
         _ => "?",
     }
 }
@@ -128,6 +129,7 @@ fn rail_explanation(label: &str) -> String {
         }
         "Rename" => "Rename the current script file",
         "Delete" => "Delete script: confirm moving the file to .trash",
+        "More…" => "More commands: find, comment, snippets, history, log, timeout and script files",
         _ => label,
     }
     .to_owned()
@@ -173,7 +175,6 @@ pub(super) fn rail_tool(label: &'static str) -> Stateful<Div> {
 }
 
 impl Workspace {
-    #[allow(dead_code)]
     pub(super) fn edit_script_lines(
         &mut self,
         command: super::script_lines::LineCommand,
@@ -228,9 +229,11 @@ impl Workspace {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub(super) fn toggle_history(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active_tab).filter(|t| t.is_script()) else {
+            return;
+        };
+        let Some(connection_id) = tab.connection_id.clone() else {
             return;
         };
         tab.show_history = !tab.show_history;
@@ -239,7 +242,7 @@ impl Workspace {
             return;
         }
         let id = tab.id;
-        let receiver = self.query_history.list(tab.connection_id.clone().unwrap());
+        let receiver = self.query_history.list(connection_id);
         cx.spawn(async move |this, cx| {
             let result = receiver
                 .recv_async()
@@ -260,6 +263,13 @@ impl Workspace {
     }
 
     pub(super) fn recall_history(&mut self, index: usize, cx: &mut Context<Self>) {
+        // A cell editor can be open below the list: commit it first and insert nothing when
+        // that fails, so keys and text stay together.
+        if !self.focus_script_editor(true) {
+            cx.notify();
+            return;
+        }
+        self.blur_navigator_filter();
         let Some(tab) = self.tabs.get_mut(self.active_tab).filter(|t| !t.file_busy) else {
             return;
         };
@@ -274,7 +284,6 @@ impl Workspace {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn open_script_action(&mut self, delete: bool, cx: &mut Context<Self>) {
         if self.operations.is_running() {
             return;
@@ -538,6 +547,7 @@ mod rail_tests {
             "Analyze (executes SQL)",
             "Rename",
             "Delete",
+            "More…",
         ];
         for label in labels {
             let symbol = rail_symbol(label);

@@ -25,4 +25,5 @@ pub(super) struct WorkspaceMenus {
     pub column_menu: Option<ColumnMenu>,
     pub grid_context_menu: Option<super::grid_clipboard::GridContextMenu>,
     pub tx_menu: Option<super::TransactionMenu>,
+    pub script_menu: Option<super::script_menu::ScriptMenu>,
 }

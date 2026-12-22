@@ -70,6 +70,7 @@ mod result_search;
 mod schema_action_modal;
 mod script_files;
 mod script_lines;
+mod script_menu;
 mod script_search;
 mod script_tabs;
 mod script_tools;
@@ -372,6 +373,7 @@ impl Workspace {
                 column_menu: None,
                 grid_context_menu: None,
                 tx_menu: None,
+                script_menu: None,
             },
         };
 
@@ -625,6 +627,9 @@ impl Render for Workspace {
         }
         if let Some(menu) = self.menus.tx_menu.clone() {
             root = root.child(self.render_transaction_menu(menu, window, cx));
+        }
+        if let Some(menu) = self.menus.script_menu.clone() {
+            root = root.child(self.render_script_menu(menu, window, cx));
         }
 
         // 4. Modal Dialog: Database Connection Setup
