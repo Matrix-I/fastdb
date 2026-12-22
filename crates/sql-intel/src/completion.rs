@@ -1,3 +1,4 @@
+use crate::alias::is_word_char;
 use crate::schema_cache::SchemaCache;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,13 +76,30 @@ const SQL_FUNCTIONS: &[&str] = &[
     "DATE_TRUNC",
 ];
 
+/// Whether `after_dot` is still the name being typed right after a dot: a bare word or a
+/// quoted name not closed yet. Otherwise an earlier dot (`u.id`, `public.users`, `1.5`)
+/// would hide every other suggestion for the rest of the script.
+fn is_name_in_progress(after_dot: &str) -> bool {
+    let close = match after_dot.chars().next() {
+        Some(quote @ ('"' | '`')) => quote,
+        Some('[') => ']',
+        _ => return after_dot.chars().all(is_word_char),
+    };
+    // A doubled closing quote is an escaped one and does not close the name
+    !after_dot[1..]
+        .replace(&format!("{close}{close}"), "")
+        .contains(close)
+}
+
 pub fn get_completions(query: &str, cursor_pos: usize, cache: &SchemaCache) -> Vec<CompletionItem> {
     let prefix = &query[..cursor_pos.min(query.len())];
     let mut items = Vec::new();
 
     // Check if cursor follows a dot (e.g. `table.`, `users.`)
-    if let Some(last_dot_pos) = prefix.rfind('.') {
-        let after_dot = &prefix[last_dot_pos + 1..];
+    if let Some(last_dot_pos) = prefix.rfind('.')
+        && let after_dot = &prefix[last_dot_pos + 1..]
+        && is_name_in_progress(after_dot)
+    {
         // A quoted name ("apiClient" or `apiClient`) loses its closing quote here
         let before_dot = prefix[..last_dot_pos]
             .trim_end()
@@ -298,11 +316,12 @@ mod tests {
 
     #[test]
     fn test_keywords_after_a_finished_quoted_column() {
-        assert_suggests(
+        for sql in [
             "SELECT * FROM users u WHERE u.\"id\" AN",
-            CompletionKind::Keyword,
-            "AND",
-        );
+            "SELECT * FROM users u WHERE u.[id] AN",
+        ] {
+            assert_suggests(sql, CompletionKind::Keyword, "AND");
+        }
     }
 
     #[test]
@@ -337,6 +356,8 @@ mod tests {
             "SELECT * FROM users u WHERE u.`fl",
             "SELECT * FROM users u WHERE u.\"flag name",
             "SELECT * FROM users u WHERE u.\"a\"\"b",
+            "SELECT * FROM users u WHERE u.[sel",
+            "SELECT * FROM users u WHERE u.[a]]sel",
         ] {
             assert_eq!(complete(sql), vec![], "{sql}");
         }
